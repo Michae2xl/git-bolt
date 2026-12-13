@@ -793,6 +793,7 @@ pub fn validate_tag_prefix(prefix: &str) -> Result<(), String> {
     if prefix.is_empty()
         || prefix.starts_with('-')
         || prefix.starts_with('/')
+        || prefix.starts_with("refs/")
         || prefix.ends_with('/')
         || prefix.ends_with('.')
         || prefix.ends_with(".lock")

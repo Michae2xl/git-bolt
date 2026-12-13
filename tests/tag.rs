@@ -143,7 +143,13 @@ fn create_format_verify_and_verify_all_tags_fail_closed() {
     assert!(verify_all_bolt_tags(&mut repo, true).is_err());
     run_git_ok(&repo_dir, &home, &["tag", "-d", &forged]);
 
-    // 6. Plain (non-carrying) commit is rejected fail-closed by format_bolt_tag & create_bolt_tag.
+    // 6. Full refname prefixes like `refs/tags/...` are rejected fail-closed without creating nested refs.
+    assert!(validate_tag_prefix("refs/tags/v1.3.0").is_err(), "refs/ prefix must be rejected");
+    assert!(create_bolt_tag(&mut repo, "refs/tags/v1.3.0", "HEAD", None, true).is_err());
+    let stray = run_git_ok(&repo_dir, &home, &["for-each-ref", "refs/tags/refs/"]);
+    assert!(stray.trim().is_empty(), "must not create stray nested refs/tags/refs/ ref");
+
+    // 7. Plain (non-carrying) commit is rejected fail-closed by format_bolt_tag & create_bolt_tag.
     fs::write(repo_dir.join("plain.txt"), b"unstamped\n").unwrap();
     run_git_ok(&repo_dir, &home, &["add", "."]);
     run_git_ok(&repo_dir, &home, &["commit", "-m", "plain commit"]);

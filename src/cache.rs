@@ -539,6 +539,15 @@ impl DiskCache {
         fp.mtime_sec < self.index.scan_started_sec && fp.ctime_sec < self.index.scan_started_sec
     }
 
+    /// Loose-object disk caching relies on kernel-enforced inode change time (`ctime`)
+    /// so in-place edits with restored `mtime` cannot false-hit. Windows `MetadataExt`
+    /// only exposes `creation_time` (not NTFS `ChangeTime`), so Windows restricts disk
+    /// caching to content-addressed packfiles (`blobs_pack`, `trees_pack`, `verified_commits`).
+    #[inline]
+    fn supports_loose_disk_cache() -> bool {
+        !cfg!(windows)
+    }
+
     pub fn put_blob(&mut self, oid: GitOid, dig: B3Digest) -> Option<PackDeps> {
         match self.index.locate(&oid) {
             ObjectLocation::UniquePack(pack_idx) => {
@@ -552,7 +561,7 @@ impl DiskCache {
                 // Classic racy-git smudge rule: only cache loose files whose mtime and ctime
                 // strictly precede the wall-clock second of this scan so sub-tick inode reuse
                 // on coarse-timer filesystems cannot alias a freshly replaced loose object.
-                if self.fp_is_racily_clean(&fp) && self.blobs_loose.get(&oid).is_none_or(|&(f, d)| f != fp || d != dig) {
+                if Self::supports_loose_disk_cache() && self.fp_is_racily_clean(&fp) && self.blobs_loose.get(&oid).is_none_or(|&(f, d)| f != fp || d != dig) {
                     self.blobs_loose.insert(oid, (fp, dig));
                     self.dirty = true;
                 }
@@ -651,7 +660,7 @@ impl DiskCache {
         // 3. Loose blobs
         let blobs_loose = read_section(&mut r, MAX_CACHE_ENTRIES, &mut dropped_any, |r| {
             let (oid, fp, dig) = (r.oid(fmt)?, FileFingerprint::decode(r)?, r.arr::<32>()?);
-            let live = self.index.locate(&oid) == ObjectLocation::UniqueLoose(fp) && self.fp_is_racily_clean(&fp);
+            let live = Self::supports_loose_disk_cache() && self.index.locate(&oid) == ObjectLocation::UniqueLoose(fp) && self.fp_is_racily_clean(&fp);
             Some(live.then_some((oid, (fp, dig))))
         })?;
 
