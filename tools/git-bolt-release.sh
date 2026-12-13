@@ -110,7 +110,7 @@ x86_64-pc-windows-gnu)
 		dlls=$(x86_64-w64-mingw32-objdump -p "$staged_bin" | sed -n 's/^[[:space:]]*DLL Name:[[:space:]]*//p')
 		echo "PE imports:"
 		printf '%s\n' "$dlls"
-		bad=$(printf '%s\n' "$dlls" | grep -iEv '^(kernel32|ntdll|msvcrt|ucrtbase|bcrypt|advapi32|userenv|ws2_32|dbghelp|api-ms-win-.*)\.dll$' || true)
+		bad=$(printf '%s\n' "$dlls" | grep -iEv '^(kernel32|ntdll|msvcrt|ucrtbase|bcrypt|bcryptprimitives|advapi32|userenv|ws2_32|dbghelp|api-ms-win-.*)\.dll$' || true)
 		if [ -n "$bad" ]; then
 			echo "git-bolt-release: unexpected non-OS DLL import(s) in $name: $bad" >&2
 			exit 1

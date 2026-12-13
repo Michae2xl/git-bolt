@@ -16,6 +16,9 @@ fn release_toolchain_and_script_reject_invalid_targets_and_options() {
     assert!(tc.lines().any(|l| l.starts_with("apt-snapshot ")), "toolchain must pin apt-snapshot");
     assert!(tc.lines().any(|l| l.starts_with("image ubuntu:26.04@sha256:")), "toolchain must pin container image by sha256 digest");
 
+    let script_txt = fs::read_to_string(root.join("tools/git-bolt-release.sh")).expect("read release script");
+    assert!(script_txt.contains("bcryptprimitives"), "Windows OS DLL allowlist must allow bcryptprimitives.dll (Rust std ProcessPrng)");
+
     #[cfg(unix)]
     {
         use std::process::Command;

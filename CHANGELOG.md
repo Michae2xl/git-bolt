@@ -2,6 +2,49 @@
 
 All notable changes to `git-bolt` are documented in this file.
 
+## 1.3.0 — 2026-12-13
+
+Minor release promoting Windows x86-64 to a first-class platform alongside Linux and
+macOS, upgrading to `blake3-servil-core 0.20.0` (dropping the Windows `blake3` `pure`
+fallback and all 10 Windows `cargo-vet` exemptions — zero third-party dependencies),
+adding native `git bolt tag` and reproducible cross-compiled Windows `.exe` release
+binaries, fixing `~` expansion and error surfacing for `gpg.*.program`, and folding in
+whole-repository and cumulative two-family high-reasoning audit hardenings. Preserves
+100% of the frozen `git-bolt-blake3-v1` format and `1.x` public library API.
+
+### Added
+- **First-class Windows x86-64 support (`#97`, `#102`, `#103`):**
+  - Switched all platforms unconditionally to `blake3-servil-core = "=0.20.0"` (Z3-proved
+    SSE4.1/AVX2/AVX-512 and NEON assembly via `core::arch::global_asm!`, zero C compiler),
+    eliminating the Windows `blake3 1.8.9` `pure` fallback and all 10 Windows `cargo-vet`
+    exemptions (`Cargo.lock` holds 3 packages total: `git-bolt`, `blake3-servil-core`,
+    `blake3-servil-version`).
+  - Enabled `#![forbid(unsafe_code)]` pack-bound `.git/bolt-cache` on Windows (`#97`, `#104`,
+    restricting Windows disk caching to content-addressed packfiles since `MetadataExt` lacks
+    NTFS `ChangeTime`).
+  - Added reproducible container release-binary pipeline (`tools/git-bolt-release.toolchain`,
+    `tools/git-bolt-release.sh`, `tools/git-bolt-release-container.sh`, and
+    `.github/workflows/release-artifacts.yml`) building static Linux `x86_64`/`aarch64`,
+    macOS `aarch64`, and cross-compiled `x86_64-pc-windows-gnu.exe` verified byte-for-byte
+    across independent `ubuntu-24.04` and `ubuntu-24.04-arm` builders.
+- **Native `git bolt tag` subcommand (`#91`, `#97`, `#104`):** creates and verifies
+  digest-bound `<prefix>+blake3-<64-hex>` tags directly, failing closed on plain commits
+  and rejecting invalid or `refs/`-prefixed tag names before creating any ref.
+- **Shared library seams for `jj-bolt` (`c40379f`):** exposed shared policy, Git, ref, and
+  typed-stamp seams while preserving 100% `1.x` API compatibility.
+
+### Fixed & Hardened
+- **`gpg.*.program` tilde expansion and spawn error surfacing (`#100`, `#101`, thanks `@huitseeker`):**
+  expands leading `~` in `gpg.ssh.program`, `gpg.openpgp.program`, `gpg.program`,
+  `gpg.x509.program`, and `gpgsm.program` via `git config --type=path` (plus `~/` / `~\` in
+  `gpg.ssh.defaultKeyCommand`) and surfaces underlying spawn/verify errors directly instead
+  of masking them as signature-verification failures.
+- **Whole-repository two-family security and simplicity passes (`#98`, `#99`, `#104`):**
+  hardened local-branch verification, parent-chain verification before stamping, bodyless
+  commit re-signing, Windows verbatim `\\?\` hook paths, non-UTF-8 submodule paths/refs,
+  and `read_bounded_stdin(usize::MAX)` overflow checks; simplified hex codecs (`as_chunks::<2>`),
+  `gpgsig` header detection, and `PlainTreeMemo`/`CommitMemo` state types.
+
 ## 1.2.1 — 2026-12-03
 
 Patch release fixing global `git clone` under Git 2.56+ native hooks, adding an end-to-end

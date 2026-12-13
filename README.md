@@ -57,7 +57,7 @@ Git's native SHA-256 format is now supported on GitHub, while existing SHA-1 rep
 - **Stronger options when you want them.** Strict missing-header enforcement, digest-bound (`+blake3-<64>`) and signet-bound (`.blincs-<52>`) identifiers, and SHA-1 shutdown are documented in [ADVANCED.md](ADVANCED.md).
 - **A path to a faster, SHA-1-free Git.** Every commit already carries a BLAKE3 identity, so a team that chooses to drop SHA-1 compatibility can move to a pure-BLAKE3 store. In the companion benchmark prototype [git-bolt-b3](https://github.com/jasonhadler25/git-bolt-b3), `zstd -3` + BLAKE3 runs initial commits 10–24× faster and full `fsck` 6–23× faster than stock Git across `ripgrep`, `git/git`, `cpython`, and `torvalds/linux`.
 
-Status: **Official 1.x** (current release: **`1.2.1`**, Servil Software Factory). The `git-bolt-blake3-v1` header format and BLAKE3 context strings are frozen as of 1.0 (see `DESIGN.md`, "Frozen decisions for 1.0"). Commit IDs recorded now remain valid across future 1.x releases and across SHA-1 → SHA-256 repository migrations. git-bolt was written mostly by AI agents under the direction of Jason Hadler. It has been audited in repeated cross-family AI audit rounds, with Lean machine-checked proofs of the canonical core. It has not yet been audited by a human security auditor (see `QUALITY.md`).
+Status: **Official 1.x** (current release: **`1.3.0`**, Servil Software Factory). The `git-bolt-blake3-v1` header format and BLAKE3 context strings are frozen as of 1.0 (see `DESIGN.md`, "Frozen decisions for 1.0"). Commit IDs recorded now remain valid across future 1.x releases and across SHA-1 → SHA-256 repository migrations. git-bolt was written mostly by AI agents under the direction of Jason Hadler. It has been audited in repeated cross-family AI audit rounds, with Lean machine-checked proofs of the canonical core. It has not yet been audited by a human security auditor (see `QUALITY.md`).
 
 ## How it works on a real team: Maya, Sam, and Dana
 
@@ -102,7 +102,7 @@ Prerequisites:
   - **Git `< 2.56` workaround:** `git bolt enable` intentionally requires Git 2.56+ rather than rewriting `core.hooksPath`; if you cannot upgrade Git yet, you can still invoke `git-bolt __hook-post-commit`, `__hook-post-merge`, `__hook-post-rewrite`, and `__hook-reference-transaction` directly from your existing hook runner.
 - Platforms tested: macOS (Apple Silicon), Linux (`x86_64` and `aarch64`), and Windows (`x86_64-pc-windows-msvc`, including native `.git/bolt-cache` and clean-`$HOME` Git 2.56+ hook smoke tests).
 
-Install from crates.io (or download a SHA-256-verified Linux `x86_64`/`aarch64` binary from [GitHub Releases](https://github.com/servil-software-factory/git-bolt/releases)):
+Install from crates.io (or download a SHA-256/BLAKE3-verified Linux `x86_64`/`aarch64`, macOS `aarch64`, or reproducible Windows `x86_64-pc-windows-gnu.exe` binary from [GitHub Releases](https://github.com/servil-software-factory/git-bolt/releases)):
 
 ```sh
 cargo install git-bolt --locked
