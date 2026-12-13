@@ -188,6 +188,43 @@ fn normalize_armor(s: &str) -> String {
     s.replace("\r\n", "\n").trim_end_matches('\n').to_owned()
 }
 
+fn expand_home_tilde(raw: &str) -> String {
+    let rest = if let Some(r) = raw.strip_prefix("~/") {
+        Some(r)
+    } else if cfg!(windows) {
+        raw.strip_prefix("~\\")
+    } else {
+        None
+    };
+    let Some(rest) = rest else {
+        return raw.to_owned();
+    };
+    let home =
+        env::var_os("HOME").filter(|h| !h.is_empty()).or_else(|| if cfg!(windows) { env::var_os("USERPROFILE").filter(|h| !h.is_empty()) } else { None });
+    match home {
+        Some(h) => PathBuf::from(h).join(rest).to_string_lossy().into_owned(),
+        None => raw.to_owned(),
+    }
+}
+
+fn cfg_program(repo: &GitRepo, key: &str) -> Result<Option<String>, String> {
+    let Some(raw) = cfg_nonempty(repo, key)? else {
+        return Ok(None);
+    };
+    if !raw.starts_with('~') {
+        return Ok(Some(raw));
+    }
+    let out = repo.run_output(["config", "--type=path", "--get", "--", key])?;
+    if out.status.success() {
+        let expanded = String::from_utf8(out.stdout).map_err(|_| format!("non-UTF-8 {key} path"))?.trim_end_matches(['\r', '\n']).to_owned();
+        if expanded.is_empty() {
+            return Err(format!("empty {key} path"));
+        }
+        return Ok(Some(expanded));
+    }
+    Err(format!("git config --type=path --get {key} failed: {}", String::from_utf8_lossy(&out.stderr).trim()))
+}
+
 fn scrubbed_signer_cmd(program: &str) -> Command {
     let mut cmd = Command::new(program);
     for (k, _) in env::vars_os() {
@@ -339,7 +376,8 @@ fn resolve_ssh_key(repo: &GitRepo) -> Result<(String, bool), String> {
             let Some((prog, args)) = parts.split_first() else {
                 return Err("empty gpg.ssh.defaultKeyCommand".into());
             };
-            let out = scrubbed_signer_cmd(prog).args(args).output().map_err(|e| format!("gpg.ssh.defaultKeyCommand: {e}"))?;
+            let prog = expand_home_tilde(prog);
+            let out = scrubbed_signer_cmd(&prog).args(args).output().map_err(|e| format!("gpg.ssh.defaultKeyCommand: {e}"))?;
             if !out.status.success() {
                 return Err(format!("gpg.ssh.defaultKeyCommand failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
             }
@@ -386,13 +424,12 @@ fn cfg_nonempty(repo: &GitRepo, key: &str) -> Result<Option<String>, String> {
 
 fn sign_ssh(repo: &GitRepo, stripped: &StrippedSig, unsigned: &[u8]) -> Result<String, String> {
     let orig_pk = extract_ssh_sig_pubkey(&stripped.orig_armor)?;
-    let program = cfg_nonempty(repo, "gpg.ssh.program")?.unwrap_or_else(|| "ssh-keygen".to_owned());
+    let program = cfg_program(repo, "gpg.ssh.program")?.unwrap_or_else(|| "ssh-keygen".to_owned());
     let (key_val, is_literal) = resolve_ssh_key(repo)?;
 
     with_private_temp_dir(&repo.git_dir, |tmp_dir| {
-        if verify_ssh_sig(&program, &tmp_dir, "orig", &stripped.unsigned_raw, &stripped.orig_armor).is_err() {
-            return Err("original SSH commit signature did not verify over unsigned commit payload".into());
-        }
+        verify_ssh_sig(&program, &tmp_dir, "orig", &stripped.unsigned_raw, &stripped.orig_armor)
+            .map_err(|e| format!("original SSH commit signature did not verify over unsigned commit payload ({e})"))?;
         let payload_path = tmp_dir.join("payload");
         write_private_file(&payload_path, unsigned)?;
 
@@ -469,8 +506,8 @@ fn sign_gpg_like(repo: &GitRepo, format: GpgLike, stripped: &StrippedSig, unsign
     // Validate single-block / single-packet wire structure (and bounded ASN.1 depth for X.509).
     format.validate_wire(&stripped.orig_armor)?;
     let program = match format {
-        GpgLike::OpenPgp => cfg_nonempty(repo, "gpg.openpgp.program")?.or(cfg_nonempty(repo, "gpg.program")?).unwrap_or_else(|| "gpg".to_owned()),
-        GpgLike::X509 => cfg_nonempty(repo, "gpg.x509.program")?.or(cfg_nonempty(repo, "gpgsm.program")?).unwrap_or_else(|| "gpgsm".to_owned()),
+        GpgLike::OpenPgp => cfg_program(repo, "gpg.openpgp.program")?.or(cfg_program(repo, "gpg.program")?).unwrap_or_else(|| "gpg".to_owned()),
+        GpgLike::X509 => cfg_program(repo, "gpg.x509.program")?.or(cfg_program(repo, "gpgsm.program")?).unwrap_or_else(|| "gpgsm".to_owned()),
     };
     let key = match cfg_nonempty(repo, "user.signingkey")? {
         Some(k) => k,
@@ -482,7 +519,7 @@ fn sign_gpg_like(repo: &GitRepo, format: GpgLike, stripped: &StrippedSig, unsign
 
     with_private_temp_dir(&repo.git_dir, |tmp_dir| {
         let orig_fpr = verify_gpg_like_sig(&program, &tmp_dir, "orig", &stripped.unsigned_raw, &stripped.orig_armor)
-            .map_err(|_| format!("original {} commit signature did not verify over unsigned commit payload", format.as_str()))?;
+            .map_err(|e| format!("original {} commit signature did not verify over unsigned commit payload ({e})", format.as_str()))?;
 
         let mut cmd = scrubbed_signer_cmd(&program);
         cmd.args(["--status-fd=2", "-bsa", "-u", &key]);

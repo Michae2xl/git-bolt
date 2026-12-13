@@ -804,3 +804,50 @@ fn multi_signature_openpgp_armor_is_rejected_and_subpacket_len_224_accepted() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+#[cfg_attr(not(unix), ignore = "mock signer is an executable Unix shell script")]
+fn ssh_program_with_tilde_path_expands_and_missing_program_surfaces_spawn_error() {
+    let (root, home, repo_dir, _key_path, _) = init_ssh_repo("tilde-prog");
+    let bin_dir = home.join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let shim = bin_dir.join("custom-ssh-keygen");
+    fs::write(&shim, "#!/bin/sh\nexec ssh-keygen \"$@\"\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    // 1. gpg.ssh.program starting with `~/` must expand against $HOME and re-sign cleanly (#100).
+    run_git_ok(&repo_dir, &home, &["config", "gpg.ssh.program", "~/bin/custom-ssh-keygen"]);
+    fs::write(repo_dir.join("tilde.txt"), "tilde signer\n").unwrap();
+    run_git_ok(&repo_dir, &home, &["add", "tilde.txt"]);
+    let c1 = run_git_ok(&repo_dir, &home, &["commit", "-m", "signed via ~/bin/custom-ssh-keygen"]);
+    let c1_stderr = String::from_utf8_lossy(&c1.stderr);
+    assert!(!c1_stderr.contains("could not re-sign"), "expected tilde gpg.ssh.program to re-sign cleanly, got:\n{c1_stderr}");
+    let raw = String::from_utf8(run_git_ok(&repo_dir, &home, &["cat-file", "-p", "HEAD"]).stdout).unwrap();
+    assert!(raw.contains("\nbolt-tree "), "commit must carry bolt-tree header:\n{raw}");
+    assert!(raw.contains("\ngpgsig "), "commit must retain gpgsig header:\n{raw}");
+    let chk = run_bolt(&repo_dir, &home, &["check", "HEAD"]);
+    assert!(chk.status.success(), "git-bolt check failed:\n{}", String::from_utf8_lossy(&chk.stderr));
+    let verify = run_git_ok(&repo_dir, &home, &["verify-commit", "HEAD"]);
+    assert!(verify.status.success());
+
+    // 2. When gpg.ssh.program fails to spawn, the warning must surface the underlying spawn error (#100).
+    let dis = run_bolt(&repo_dir, &home, &["disable", "--local"]);
+    assert!(dis.status.success(), "disable failed: {}", String::from_utf8_lossy(&dis.stderr));
+    fs::write(repo_dir.join("missing.txt"), "missing signer\n").unwrap();
+    run_git_ok(&repo_dir, &home, &["add", "missing.txt"]);
+    run_git_ok(&repo_dir, &home, &["commit", "-m", "signed then missing prog"]);
+    run_git_ok(&repo_dir, &home, &["config", "gpg.ssh.program", "~/bin/does-not-exist-signer"]);
+    let hook = run_bolt(&repo_dir, &home, &["__hook-post-commit"]);
+    assert!(hook.status.success());
+    let stderr = String::from_utf8_lossy(&hook.stderr);
+    assert!(
+        stderr.contains("spawn ") && stderr.contains("does-not-exist-signer"),
+        "expected spawn error to be surfaced instead of opaque verify-failure text, got:\n{stderr}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

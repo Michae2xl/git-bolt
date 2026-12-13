@@ -67,8 +67,8 @@ CONTROLS = [
     (
         "skip_orig_ssh_sig_verify",
         "src/sign.rs",
-        'if verify_ssh_sig(&program, &tmp_dir, "orig", &stripped.unsigned_raw, &stripped.orig_armor).is_err() {',
-        'if false && verify_ssh_sig(&program, &tmp_dir, "orig", &stripped.unsigned_raw, &stripped.orig_armor).is_err() {',
+        'verify_ssh_sig(&program, &tmp_dir, "orig", &stripped.unsigned_raw, &stripped.orig_armor)',
+        'Ok::<(), String>(())',
     ),
     (
         "skip_tip_digest_compare",
