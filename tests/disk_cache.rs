@@ -1,8 +1,6 @@
 include!("../tools/require_nextest.rs");
 
-#[cfg(not(windows))]
 use blake3_servil_core::throughput::context_key;
-#[cfg(not(windows))]
 use blake3_servil_core::{Mode, convenience, initialize};
 use git_bolt::canonical::ContextKeys;
 use git_bolt::chain::{DigestCache, GitlinkMap, add_blake3_headers_to_commit, compute_commit_digest, insert_bolt_headers, parse_commit, verify_commit_chain};
@@ -83,14 +81,9 @@ fn resign_cache(cache_path: &Path, mutate: impl FnOnce(&mut [u8])) {
     let body_len = raw.len() - 32;
     mutate(&mut raw[..body_len]);
     let context = "git-bolt 2026-12-01 local-cache-v1";
-    #[cfg(not(windows))]
-    let new_mac = {
-        initialize();
-        let key = context_key(context);
-        *convenience::hash_with(Mode::DeriveKeyWith(&key), &raw[..body_len]).as_bytes()
-    };
-    #[cfg(windows)]
-    let new_mac = blake3::derive_key(context, &raw[..body_len]);
+    initialize();
+    let key = context_key(context);
+    let new_mac = *convenience::hash_with(Mode::DeriveKeyWith(&key), &raw[..body_len]).as_bytes();
     raw[body_len..].copy_from_slice(&new_mac);
     fs::write(cache_path, &raw).unwrap();
 }

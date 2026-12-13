@@ -34,6 +34,12 @@ criteria = "agent-safe-to-deploy"
 version = "0.14.0+e639307ba389f1531b964764405094269eee6373"
 notes = "First-party Servil Software Factory release v0.14.0+blake3-9cc96b60fb87d75ad7773a848680f1e1b60ecca152222879ff8a91cdc77b60a7 (commit 820e7fddc709; byte-reproducible .crate SHA-256 0504c8f18e7c9afe86c77986087e3c953fdfc3a5aee76abd0208edf6ab3f863b, BLAKE3 a0eaa46ddc774db31cc81c6c1ffc8541bfee01d5444b753bc126733ab8dfbd21): two-family cumulative RC delta audited (gpt-6.2-astra + claude-opus-5.5), Z3-proved assembly kernels, 0 undocumented unsafe, 8/8 landing gates green."
 
+[[audits.blake3-servil-core]]
+who = "John Servil <johnservil@users.noreply.github.com>"
+criteria = "agent-safe-to-deploy"
+version = "0.20.0+5d7c17810c5c5d1cd4ccf6d8df2e6f29d504d822"
+notes = "First-party Servil Software Factory release v0.20.0+blake3-fe0acd928abee9e8997d74321e5a7ed944fb6a87e2ded43b677803d089d38ac1 (commit b11ce5e5f980; byte-reproducible .crate SHA-256 7c228752fe5d5886ec5c7ac3b915c969931eb6e5cb340631e3348f8f281726dc, BLAKE3 ccbc34176ddc8bfd5f5c85e650fdfc710618525db65cc99431077bb3c3391109): Tier 1 Windows x86-64 (zero C compiler, Win64 COFF SEH unwind, guard-page tests, zeus benchmarks), 20/20 long-proofs, 13/13 release-check, two-family cumulative high-reasoning audits (Gemini 3.1 Pro + GPT-5.4), 0 undocumented unsafe."
+
 [[audits.blake3-servil-version]]
 who = "John Servil <johnservil@users.noreply.github.com>"
 criteria = "agent-safe-to-deploy"
@@ -51,3 +57,9 @@ who = "John Servil <johnservil@users.noreply.github.com>"
 criteria = "agent-safe-to-deploy"
 version = "0.14.0+e639307ba389f1531b964764405094269eee6373"
 notes = "First-party Servil Software Factory zero-unsafe no_std version-metadata crate for v0.14.0 (byte-reproducible .crate SHA-256 72286b40038707c0d3440858172171bfca38efc9b2432d10fa40133f2174774d, BLAKE3 df6daea2facb69b2a3cdace0b0b926b594acf302d8b024b05e22daf9a97b3bcb)."
+
+[[audits.blake3-servil-version]]
+who = "John Servil <johnservil@users.noreply.github.com>"
+criteria = "agent-safe-to-deploy"
+version = "0.20.0+5d7c17810c5c5d1cd4ccf6d8df2e6f29d504d822"
+notes = "First-party Servil Software Factory zero-unsafe no_std version-metadata crate for v0.20.0 (byte-reproducible .crate SHA-256 925ffc479a6f7190cda725b45a2794895a695a5486fc216d61e6c6e897cbae16, BLAKE3 ac40d1b0ff464930e94830dcc6bd088a578c197e9630e783d58fb534cc7e6228)."

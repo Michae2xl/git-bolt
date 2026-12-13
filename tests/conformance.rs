@@ -358,7 +358,6 @@ fn conformance_vectors_v1_match_profile_and_reject_invalid() {
 /// Audit C10 (#22): validate `blake3-servil-core` in `derive_key` mode across official BLAKE3
 /// test vectors and confirm all 3 hashing paths (`on_this_core`, incremental `Hasher`, and
 /// `TreeHasher`) agree bit-for-bit across block and chunk boundaries.
-#[cfg(not(windows))]
 #[test]
 fn audit_c10_blake3_servil_core_three_path_differential_and_official_derive_key() {
     use blake3_servil_core::throughput::{TreeHasher, context_key};
