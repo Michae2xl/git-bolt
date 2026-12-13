@@ -4,7 +4,7 @@
     python3 tools/cargo_lock_hashsets.py            # verify fetched .crate files against Cargo.lock [metadata]
     python3 tools/cargo_lock_hashsets.py --write    # compute and write hashsets into Cargo.lock [metadata]
 
-Uses `tools/blake3.py` (stdlib only, no `b3sum` required) after `cargo fetch --locked`.
+Uses `tools/blake3_ref.py` (stdlib only, no `b3sum` required) after `cargo fetch --locked`.
 """
 
 import base64
@@ -17,7 +17,7 @@ import tomllib
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOCK = os.path.join(ROOT, "Cargo.lock")
 sys.path.insert(0, os.path.join(ROOT, "tools"))
-import blake3  # noqa: E402
+import blake3_ref  # noqa: E402
 
 
 def b32(raw):
@@ -44,7 +44,7 @@ def main():
         sha256 = hashlib.sha256(raw).digest()
         if sha256.hex() != p["checksum"]:
             sys.exit(f"{p['name']} {p['version']}: .crate file does not match Cargo.lock checksum")
-        b3 = blake3.hash(raw)
+        b3 = blake3_ref.hash(raw)
         want[f"hashset {p['name']} {p['version']} ({source})"] = f"blake3-{b32(b3)}.sha256-{b32(sha256)}"
 
     metadata = lock.get("metadata", {})

@@ -19,10 +19,16 @@ fn release_toolchain_and_script_reject_invalid_targets_and_options() {
     let script_txt = fs::read_to_string(root.join("tools/git-bolt-release.sh")).expect("read release script");
     assert!(script_txt.contains("bcryptprimitives"), "Windows OS DLL allowlist must allow bcryptprimitives.dll (Rust std ProcessPrng)");
 
+    assert!(!root.join("tools/release.toolchain").exists(), "duplicate tools/release.toolchain must stay removed in favor of tools/git-bolt-release.toolchain");
+    assert!(root.join("tools/blake3_ref.py").is_file(), "tools/blake3_ref.py must exist");
+    let crates_rel = fs::read_to_string(root.join("tools/crates-release.sh")).expect("read crates-release.sh");
+    assert!(crates_rel.contains("tools/git-bolt-release.toolchain"), "crates-release.sh must read tools/git-bolt-release.toolchain");
+    assert!(crates_rel.contains("blake3_ref"), "crates-release.sh must import blake3_ref");
+
     #[cfg(unix)]
     {
         use std::process::Command;
-        for script in ["tools/git-bolt-release.sh", "tools/git-bolt-release-container.sh"] {
+        for script in ["tools/git-bolt-release.sh", "tools/git-bolt-release-container.sh", "tools/crates-release.sh", "tools/ci-tools.sh"] {
             let st = Command::new("sh").arg("-n").arg(root.join(script)).status().expect("sh -n");
             assert!(st.success(), "{script} failed POSIX sh -n syntax check");
         }

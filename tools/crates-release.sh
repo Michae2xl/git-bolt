@@ -1,8 +1,8 @@
 #!/bin/sh
 # Build a reproducible git-bolt crate archive from a fresh clone of HEAD,
-# using the exact rustc/cargo pinned in tools/release.toolchain and the
+# using the exact rustc/cargo pinned in tools/git-bolt-release.toolchain and the
 # committed Cargo.lock (--frozen). Writes dist/git-bolt-VERSION.crate along
-# with .sha256 and .b3 digest sidecars (using tools/blake3.py).
+# with .sha256 and .b3 digest sidecars (using tools/blake3_ref.py).
 #
 #     sh tools/crates-release.sh [--no-verify]
 #
@@ -37,9 +37,9 @@ elif [ "${RELEASE_ANY_COMMIT:-}" != 1 ]; then
 fi
 
 have=$(cd "$stage/checkout" && echo "rustc $(rustc -V | cut -d' ' -f2)")
-want=$(grep '^rustc ' "$stage/checkout/tools/release.toolchain")
+want=$(grep '^rustc ' "$stage/checkout/tools/git-bolt-release.toolchain")
 if [ "$have" != "$want" ]; then
-	echo "crates-release: host has $have, but tools/release.toolchain pins $want" >&2
+	echo "crates-release: host has $have, but tools/git-bolt-release.toolchain pins $want" >&2
 	exit 1
 fi
 
@@ -73,9 +73,9 @@ cp "$stage"/target/package/*.crate "$stage/out/"
 		python3 - "$stage/checkout/tools" "$base" > "$base.b3" <<'PY'
 import pathlib, sys
 sys.path.insert(0, sys.argv[1])
-import blake3
+import blake3_ref
 data = pathlib.Path(sys.argv[2]).read_bytes()
-print(f"{blake3.hash(data).hex()}  {sys.argv[2]}")
+print(f"{blake3_ref.hash(data).hex()}  {sys.argv[2]}")
 PY
 		cat "$base.sha256" "$base.b3"
 	done

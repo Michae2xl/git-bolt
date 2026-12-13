@@ -12,13 +12,13 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CONTROLS = [
     (
         "skip_bolt_tree_compare",
-        "src/chain.rs",
+        "src/chain/verify.rs",
         "if actual_tree != *expected_tree {",
         "if false && actual_tree != *expected_tree {",
     ),
     (
         "skip_bolt_parent_compare",
-        "src/chain.rs",
+        "src/chain/verify.rs",
         "if actual_p != *exp_p {",
         "if false && actual_p != *exp_p {",
     ),
@@ -36,7 +36,7 @@ CONTROLS = [
     ),
     (
         "disable_no_shallow_enforcement",
-        "src/chain.rs",
+        "src/chain/verify.rs",
         "let is_graft = allow_shallow && repo.is_shallow_graft(&oid);",
         "let is_graft = repo.is_shallow_graft(&oid);",
     ),
@@ -72,13 +72,13 @@ CONTROLS = [
     ),
     (
         "skip_tip_digest_compare",
-        "src/chain.rs",
+        "src/chain/verify.rs",
         "(Some(exp), Some(actual)) if actual != exp => (",
         "(Some(exp), Some(actual)) if false && actual != exp => (",
     ),
     (
         "skip_unmatched_gitlink_reject",
-        "src/chain.rs",
+        "src/chain/hash.rs",
         "if need_digest && matched_gitlinks.len() != gitlinks.len() {",
         "if false && need_digest && matched_gitlinks.len() != gitlinks.len() {",
     ),
@@ -90,13 +90,13 @@ CONTROLS = [
     ),
     (
         "skip_tag_type_check",
-        "src/chain.rs",
+        "src/chain/hash.rs",
         "if let Some(exp) = expected_kind\n            && kind != exp",
         "if false && let Some(exp) = expected_kind\n            && kind != exp",
     ),
     (
         "skip_dup_bolt_tree_reject",
-        "src/chain.rs",
+        "src/chain/parse.rs",
         "if st.tree_claim.is_some() {",
         "if false && st.tree_claim.is_some() {",
     ),

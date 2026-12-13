@@ -27,7 +27,7 @@ verify_sha256() {
 verify_blake3() {
   expected=$1
   file=$2
-  actual=$(python3 -c 'import pathlib, sys; sys.path.insert(0, sys.argv[1]); import blake3; print(blake3.hash(pathlib.Path(sys.argv[2]).read_bytes()).hex())' "$SCRIPT_DIR" "$file")
+  actual=$(python3 -c 'import pathlib, sys; sys.path.insert(0, sys.argv[1]); import blake3_ref; print(blake3_ref.hash(pathlib.Path(sys.argv[2]).read_bytes()).hex())' "$SCRIPT_DIR" "$file")
   if [ "$actual" != "$expected" ]; then
     echo "ci-tools: BLAKE3 mismatch for $file: expected $expected, got $actual" >&2
     exit 1

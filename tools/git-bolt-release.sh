@@ -2,7 +2,7 @@
 # Build a reproducible git-bolt release binary from a fresh clone of HEAD,
 # using the exact toolchain pinned in tools/git-bolt-release.toolchain and
 # the committed Cargo.lock (--locked). Writes dist/git-bolt-TARGET[.exe]
-# alongside .sha256 and .b3 digest sidecars (computed via tools/blake3.py).
+# alongside .sha256 and .b3 digest sidecars (computed via tools/blake3_ref.py).
 #
 #     sh tools/git-bolt-release.sh [--target TARGET]
 #
@@ -128,9 +128,9 @@ esac
 	python3 - "$build/source/tools" "$name" > "$name.b3" <<'PY'
 import pathlib, sys
 sys.path.insert(0, sys.argv[1])
-import blake3
+import blake3_ref
 data = pathlib.Path(sys.argv[2]).read_bytes()
-print(f"{blake3.hash(data).hex()}  {sys.argv[2]}")
+print(f"{blake3_ref.hash(data).hex()}  {sys.argv[2]}")
 PY
 )
 

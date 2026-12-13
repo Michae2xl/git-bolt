@@ -3,7 +3,7 @@
 
 Expected canonical bytes/digests are computed here, in Python, directly from
 SPEC.md §2 (mirroring src/canonical.rs semantics line by line) with the
-repo's pure-Python BLAKE3 (tools/blake3.py) — not by running the Rust code —
+repo's pure-Python BLAKE3 (tools/blake3_ref.py) — not by running the Rust code —
 so the vectors remain an independent check on the Rust implementation.
 """
 import hashlib
@@ -12,7 +12,7 @@ import pathlib
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).parent))
-import blake3
+import blake3_ref
 
 CTX_FILE = "git-bolt 2026-11-28 file"
 CTX_DIR = "git-bolt 2026-11-28 directory"
@@ -28,15 +28,15 @@ def obj(kind: str, raw: bytes) -> dict:
 
 
 def b3_blob(raw: bytes) -> bytes:
-    return blake3.derive_key(CTX_FILE, raw)
+    return blake3_ref.derive_key(CTX_FILE, raw)
 
 
 def b3_tree(canon: bytes) -> bytes:
-    return blake3.derive_key(CTX_DIR, canon)
+    return blake3_ref.derive_key(CTX_DIR, canon)
 
 
 def b3_commit(canon: bytes) -> bytes:
-    return blake3.derive_key(CTX_COMMIT, canon)
+    return blake3_ref.derive_key(CTX_COMMIT, canon)
 
 
 STRIPPED = (b"tree ", b"parent ", b"bolt-tree ", b"bolt-parent ", b"bolt-gitlink ",
