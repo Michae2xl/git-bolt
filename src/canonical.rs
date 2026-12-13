@@ -449,5 +449,5 @@ pub fn build_canonical_commit(tree_b3: &B3Digest, parent_b3s: &[B3Digest], raw_c
 /// Return `true` if `raw_commit` carries a `gpgsig` or `gpgsig-sha256` signature header.
 pub fn has_gpgsig_header(raw_commit: &[u8]) -> bool {
     let (header_bytes, _) = split_header_body(raw_commit);
-    header_bytes.split(|&b| b == b'\n').any(|line| GPGSIG_PREFIXES.iter().any(|p| line.starts_with(p)))
+    HeaderBlocks::new(header_bytes).any(|b| b.first.is_some_and(|line| GPGSIG_PREFIXES.iter().any(|p| line.starts_with(p))))
 }

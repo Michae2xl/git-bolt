@@ -9,20 +9,21 @@ pub fn is_lower_hex(s: &str) -> bool {
 }
 
 pub fn to_hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        use std::fmt::Write;
-        write!(&mut out, "{b:02x}").unwrap();
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = vec![0u8; bytes.len() * 2];
+    for (dst, &b) in out.as_chunks_mut::<2>().0.iter_mut().zip(bytes) {
+        dst[0] = HEX[(b >> 4) as usize];
+        dst[1] = HEX[(b & 0xf) as usize];
     }
-    out
+    // Every byte is ASCII hex from `HEX`.
+    String::from_utf8(out).expect("HEX lookup table produces valid ASCII")
 }
 
 pub fn decode_lower_hex<const N: usize>(s: &str) -> Result<[u8; N], String> {
     if s.len() != 2 * N {
         return Err(format!("expected {} lowercase hex chars, got {}", 2 * N, s.len()));
     }
-    let b = s.as_bytes();
-    let hex_nibble = |c: u8| -> Result<u8, String> {
+    let nibble = |c: u8| -> Result<u8, String> {
         match c {
             b'0'..=b'9' => Ok(c - b'0'),
             b'a'..=b'f' => Ok(c - b'a' + 10),
@@ -30,8 +31,8 @@ pub fn decode_lower_hex<const N: usize>(s: &str) -> Result<[u8; N], String> {
         }
     };
     let mut out = [0u8; N];
-    for i in 0..N {
-        out[i] = (hex_nibble(b[2 * i])? << 4) | hex_nibble(b[2 * i + 1])?;
+    for (dst, &[hi, lo]) in out.iter_mut().zip(s.as_bytes().as_chunks::<2>().0) {
+        *dst = (nibble(hi)? << 4) | nibble(lo)?;
     }
     Ok(out)
 }

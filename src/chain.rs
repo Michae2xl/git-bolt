@@ -41,16 +41,26 @@ fn gitlinks_to_sha1_map(gl: &GitlinkOidMap) -> Result<GitlinkMap, String> {
 
 #[derive(Clone, Debug)]
 struct PlainTreeMemo {
-    digest: Option<B3Digest>,
     height: usize,
     legacy_gitlinks: usize,
-    deps: Option<PackDeps>,
+    /// `Some((digest, deps))` once canonical tree digesting ran; `None` for coverage-only scans.
+    digested: Option<(B3Digest, Option<PackDeps>)>,
+}
+
+impl PlainTreeMemo {
+    fn digest(&self) -> Option<B3Digest> {
+        self.digested.as_ref().map(|(d, _)| *d)
+    }
+
+    fn deps(&self) -> Option<PackDeps> {
+        self.digested.as_ref().and_then(|(_, deps)| deps.clone())
+    }
 }
 
 #[derive(Clone, Debug, Default)]
 struct CommitMemo {
-    digest: Option<B3Digest>,
-    digest_deps: Option<PackDeps>,
+    /// `Some((digest, deps))` once the commit's canonical BLAKE3 digest has been computed.
+    digest: Option<(B3Digest, Option<PackDeps>)>,
     verified: Option<VerifiedCommitInfo>,
 }
 
@@ -105,7 +115,7 @@ impl DigestCache {
 
     pub fn get_tree_plain_oid(&self, oid: &GitOid) -> Option<(B3Digest, usize)> {
         if let Some(m) = self.trees_plain.get(oid)
-            && let Some(d) = m.digest
+            && let Some(d) = m.digest()
         {
             return Some((d, m.height));
         }
@@ -119,12 +129,12 @@ impl DigestCache {
     fn get_plain_tree_memo(&mut self, oid: &GitOid) -> Option<PlainTreeMemo> {
         let existing = self.trees_plain.get(oid).cloned();
         if let Some(ref m) = existing
-            && m.digest.is_some()
+            && m.digested.is_some()
         {
             return existing;
         }
         if let Some((d, h, legacy, deps)) = self.disk.as_ref().and_then(|disk| disk.get_tree_plain(oid)) {
-            let memo = PlainTreeMemo { digest: Some(d), height: h, legacy_gitlinks: legacy, deps: Some(deps) };
+            let memo = PlainTreeMemo { height: h, legacy_gitlinks: legacy, digested: Some((d, Some(deps))) };
             self.trees_plain.insert(*oid, memo.clone());
             return Some(memo);
         }
@@ -138,7 +148,7 @@ impl DigestCache {
     }
 
     pub fn get_commit_oid(&self, oid: &GitOid) -> Option<B3Digest> {
-        self.commits.get(oid)?.digest
+        self.commits.get(oid)?.digest.as_ref().map(|(d, _)| *d)
     }
 
     pub fn get_commit(&self, oid: &Oid) -> Option<B3Digest> {
@@ -146,8 +156,7 @@ impl DigestCache {
     }
 
     fn get_commit_with_deps(&self, oid: &GitOid) -> Option<(B3Digest, Option<PackDeps>)> {
-        let m = self.commits.get(oid)?;
-        Some((m.digest?, m.digest_deps.clone()))
+        self.commits.get(oid)?.digest.clone()
     }
 
     fn get_verified(&self, oid: &GitOid) -> Option<&VerifiedCommitInfo> {
@@ -165,20 +174,18 @@ impl DigestCache {
     }
 
     fn put_tree_plain(&mut self, oid: GitOid, memo: PlainTreeMemo) {
-        if let Some(dig) = memo.digest {
+        if let Some((dig, ref deps)) = memo.digested {
             if let Some(disk) = self.disk.as_mut() {
-                disk.put_tree_plain(oid, memo.deps.as_ref(), dig, memo.height, memo.legacy_gitlinks);
+                disk.put_tree_plain(oid, deps.as_ref(), dig, memo.height, memo.legacy_gitlinks);
             }
             self.trees_plain.insert(oid, memo);
-        } else if self.trees_plain.get(&oid).is_none_or(|m| m.digest.is_none()) {
+        } else if self.trees_plain.get(&oid).is_none_or(|m| m.digested.is_none()) {
             self.trees_plain.insert(oid, memo);
         }
     }
 
     fn put_commit_digest(&mut self, oid: GitOid, dig: B3Digest, deps: Option<PackDeps>) {
-        let entry = self.commits.entry(oid).or_default();
-        entry.digest = Some(dig);
-        entry.digest_deps = deps;
+        self.commits.entry(oid).or_default().digest = Some((dig, deps));
     }
 
     fn put_verified(&mut self, oid: GitOid, info: VerifiedCommitInfo) {
@@ -778,9 +785,9 @@ fn walk_tree(
     let use_plain_cache = gitlinks.is_empty();
     if use_plain_cache
         && let Some(m) = cache.get_plain_tree_memo(root_oid)
-        && (!need_digest || m.digest.is_some())
+        && (!need_digest || m.digested.is_some())
     {
-        return Ok((m.digest, SubmoduleCoverage { legacy_sha1_gitlinks: m.legacy_gitlinks, asserted_blake3_gitlinks: 0, verified_submodules: 0 }, m.deps));
+        return Ok((m.digest(), SubmoduleCoverage { legacy_sha1_gitlinks: m.legacy_gitlinks, asserted_blake3_gitlinks: 0, verified_submodules: 0 }, m.deps()));
     }
 
     let mut stack = vec![load_tree_frame(repo, cache, *root_oid, None, "tree", need_digest, use_plain_cache)?];
@@ -810,12 +817,12 @@ fn walk_tree(
                 }
             } else if e.is_dir {
                 let cached = if use_plain_cache {
-                    cache.get_plain_tree_memo(&e.oid).filter(|m| !need_digest || m.digest.is_some()).map(|m| TreeChildResult {
-                        digest: m.digest,
+                    cache.get_plain_tree_memo(&e.oid).filter(|m| !need_digest || m.digested.is_some()).map(|m| TreeChildResult {
+                        digest: m.digest(),
                         height: m.height,
                         legacy_gl: m.legacy_gitlinks,
                         asserted_gl: 0,
-                        deps: m.deps,
+                        deps: m.deps(),
                     })
                 } else {
                     local_trees.get(&e.oid).map(|&(digest, height, legacy_gl, asserted_gl)| TreeChildResult {
@@ -855,10 +862,7 @@ fn walk_tree(
             };
             let height = done.max_child_height + 1;
             if use_plain_cache {
-                cache.put_tree_plain(
-                    done.oid,
-                    PlainTreeMemo { digest: dig_opt, height, legacy_gitlinks: done.legacy_gl, deps: dig_opt.and_then(|_| done.deps.clone()) },
-                );
+                cache.put_tree_plain(done.oid, PlainTreeMemo { height, legacy_gitlinks: done.legacy_gl, digested: dig_opt.map(|d| (d, done.deps.clone())) });
             } else {
                 local_trees.insert(done.oid, (dig_opt, height, done.legacy_gl, done.asserted_gl));
             }
