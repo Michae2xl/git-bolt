@@ -6,9 +6,10 @@
 //!
 //! Security invariants:
 //! 1. **Immutable-storage binding:** every cached blob digest is bound to either a specific
-//!    `.pack`+`.idx` pair (`pack_hash` + both files' `(dev, ino, size, mtime, ctime)`) or a
-//!    specific loose object's `(dev, ino, size, mtime, ctime)`. Any newly fetched packfile or
-//!    pruned-and-recreated loose object is a guaranteed cache miss.
+//!    `.pack`+`.idx` pair (`pack_hash` + both files' fingerprints) or a specific loose object's
+//!    fingerprint — `(dev, ino, size, mtime, ctime)` on Unix, and `(file_attributes, size,
+//!    100ns last_write_time, 100ns creation_time)` tagged with high-bit sentinel on Windows.
+//!    Any newly fetched packfile or pruned-and-recreated loose object is a guaranteed cache miss.
 //! 2. **Ambiguity fails closed:** if an OID exists in more than one place (two packs, or both
 //!    loose and packed), `locate` returns `ObjectLocation::Ambiguous` (guaranteed cache miss).
 //! 3. **Whole-store disjointness for composites:** cached plain trees and verified carrying
@@ -65,6 +66,19 @@ pub struct FileFingerprint {
     pub ctime_nsec: i64,
 }
 
+/// Convert a Windows `FILETIME` (100-nanosecond ticks since 1601-01-01 UTC)
+/// into Unix epoch `(seconds, nanoseconds)` with Euclidean division so
+/// `0 <= nsec < 1_000_000_000` even for pre-1970 timestamps.
+#[cfg(any(windows, test))]
+fn windows_filetime_to_unix(ticks_100ns: u64) -> Option<(i64, i64)> {
+    const WINDOWS_TO_UNIX_EPOCH_TICKS: i128 = 116_444_736_000_000_000;
+    const TICKS_PER_SEC: i128 = 10_000_000;
+    let diff = i128::from(ticks_100ns) - WINDOWS_TO_UNIX_EPOCH_TICKS;
+    let sec = i64::try_from(diff.div_euclid(TICKS_PER_SEC)).ok()?;
+    let nsec = i64::try_from(diff.rem_euclid(TICKS_PER_SEC) * 100).ok()?;
+    Some((sec, nsec))
+}
+
 impl FileFingerprint {
     #[cfg(unix)]
     fn from_regular_file(path: &Path) -> Option<Self> {
@@ -84,7 +98,29 @@ impl FileFingerprint {
         })
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    fn from_regular_file(path: &Path) -> Option<Self> {
+        use std::os::windows::fs::MetadataExt;
+        let meta = fs::symlink_metadata(path).ok()?;
+        if !meta.file_type().is_file() {
+            return None;
+        }
+        let (mtime_sec, mtime_nsec) = windows_filetime_to_unix(meta.last_write_time())?;
+        let (ctime_sec, ctime_nsec) = windows_filetime_to_unix(meta.creation_time())?;
+        Some(Self {
+            // High bit separates Windows attribute-tagged fingerprints from Unix `(dev, ino)`
+            // entries so a repository shared across WSL and native Windows can never false-hit.
+            dev: (1u64 << 63) | u64::from(meta.file_attributes()),
+            ino: 0,
+            size: meta.file_size(),
+            mtime_sec,
+            mtime_nsec,
+            ctime_sec,
+            ctime_nsec,
+        })
+    }
+
+    #[cfg(not(any(unix, windows)))]
     fn from_regular_file(_path: &Path) -> Option<Self> {
         None
     }
@@ -872,7 +908,19 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(unix), ignore = "disk cache requires Unix file fingerprints")]
+    fn windows_filetime_conversion_handles_epoch_subsecond_and_pre_1970() {
+        assert_eq!(windows_filetime_to_unix(116_444_736_000_000_000), Some((0, 0)));
+        // 2026-12-13T00:00:00.1234567Z -> 1_797_120_000s + 123_456_700ns
+        let ticks = 116_444_736_000_000_000u64 + 1_797_120_000u64 * 10_000_000 + 1_234_567;
+        assert_eq!(windows_filetime_to_unix(ticks), Some((1_797_120_000, 123_456_700)));
+        // 100ns before Unix epoch: sec = -1, nsec = 999_999_900.
+        assert_eq!(windows_filetime_to_unix(116_444_735_999_999_999), Some((-1, 999_999_900)));
+        // Year 1601 tick 0 and u64::MAX must both convert cleanly without overflow.
+        assert_eq!(windows_filetime_to_unix(0), Some((-11_644_473_600, 0)));
+        assert!(windows_filetime_to_unix(u64::MAX).is_some());
+    }
+
+    #[test]
     fn idx_parser_rejects_malformed_inputs_and_loose_shadow_marks_ambiguous() {
         let root = temp_objects_dir("idx-strict");
         let pack_hash = GitOid::Sha1([0x11u8; 20]);

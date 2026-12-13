@@ -146,11 +146,11 @@ fn sha256_repo_full_lifecycle_hooks_cli_cache_and_tamper_rejection() {
     git_ok(&repo, &home, &["add", "d.txt"]);
     git_ok(&repo, &home, &["commit", "-m", "post-gc commit"]);
     let cache_path = repo.join(".git/bolt-cache");
-    if cfg!(unix) {
+    if cfg!(any(unix, windows)) {
         let cache_bytes = fs::read(cache_path).expect("bolt-cache must be written for SHA-256 repo");
         assert_eq!(&cache_bytes[..8], b"GBC2\0\0\0\x01", "SHA-256 disk cache must carry GBC2 magic");
     } else {
-        assert!(!cache_path.exists(), "disk cache must stay disabled without Unix file fingerprints");
+        assert!(!cache_path.exists(), "disk cache must stay disabled without OS file fingerprints");
     }
 
     // Fetch verification: honest fetch succeeds, forged bolt-tree fetch MUST be rejected!

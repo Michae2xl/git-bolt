@@ -3,8 +3,9 @@ use git_bolt::chain::{peel_to_commit_oid, verify_commit_chain_oid};
 use git_bolt::git::GitRepo;
 use git_bolt::hex::{decode_lower_hex, to_hex};
 use git_bolt::hooks::{
-    coverage_report_verbose, disable_bolt, enable_bolt, format_verify_report_oid_human, format_verify_report_oid_json, fsck_repo_with_options,
-    inspect_revision_oid, run_post_commit_hook, run_post_merge_hook, run_post_rewrite_hook, run_reference_transaction_hook, set_missing_policy,
+    coverage_report_verbose, create_bolt_tag, disable_bolt, enable_bolt, format_bolt_tag, format_verify_report_oid_human, format_verify_report_oid_json,
+    fsck_repo_with_options, inspect_revision_oid, run_post_commit_hook, run_post_merge_hook, run_post_rewrite_hook, run_reference_transaction_hook,
+    set_missing_policy, verify_all_bolt_tags, verify_bolt_tag,
 };
 use std::env;
 use std::process::ExitCode;
@@ -18,6 +19,8 @@ Commands:
   git bolt coverage [--verbose]                  report how many ref tips carry BLAKE3 headers
   git bolt policy --missing ignore|warn|error [--global | --local]   set missing-header policy (default: --local)
   git bolt id [<rev>]                            print a commit's canonical 64-hex BLAKE3 ID
+  git bolt tag <prefix> [<rev>] [-m <msg> | --lightweight] [--format]  create or format a digest-bound tag (<prefix>+blake3-<64-hex>)
+  git bolt tag --verify <tag> | --verify-all [--only-digest-bound]     cryptographically verify digest-bound tag(s)
   git bolt check|verify [<rev>] [--expect <64-hex>] [--no-shallow] [--strict] [--verify-submodules] [--json]  verify a revision's BLAKE3 chain
   git bolt fsck [--no-shallow]                   verify all refs in the repository
   git bolt version
@@ -40,6 +43,7 @@ fn main() -> ExitCode {
         "policy" => cmd_policy(&args[1..]),
         "coverage" => cmd_coverage(&args[1..]),
         "id" => cmd_id(&args[1..]),
+        "tag" => cmd_tag(&args[1..]),
         "check" | "verify" => cmd_check(&args[1..]),
         "fsck" => cmd_fsck(&args[1..]),
         "-V" | "--version" | "version" => {
@@ -212,5 +216,97 @@ fn cmd_fsck(args: &[String]) -> Result<(), String> {
     }
     let mut repo = GitRepo::open(None)?;
     println!("{}", fsck_repo_with_options(&mut repo, !no_shallow)?);
+    Ok(())
+}
+
+fn cmd_tag(args: &[String]) -> Result<(), String> {
+    const TAG_USAGE: &str = "\
+usage:
+  git bolt tag <prefix> [<rev>] [-m <msg> | --lightweight] [--format]
+  git bolt tag --verify <tag>
+  git bolt tag --verify-all [--only-digest-bound]";
+
+    let mut verify_one: Option<String> = None;
+    let mut verify_all = false;
+    let mut only_digest_bound = false;
+    let mut format_only = false;
+    let mut lightweight = false;
+    let mut message: Option<String> = None;
+    let mut positionals: Vec<String> = Vec::new();
+
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--verify" => {
+                if verify_one.is_some() {
+                    return Err("--verify specified more than once".into());
+                }
+                let t = it.next().ok_or("--verify requires a tag name")?;
+                verify_one = Some(t.clone());
+            }
+            "--verify-all" => verify_all = true,
+            "--only-digest-bound" => only_digest_bound = true,
+            "--format" => format_only = true,
+            "--lightweight" => lightweight = true,
+            "-m" | "--message" => {
+                if message.is_some() {
+                    return Err("-m/--message specified more than once".into());
+                }
+                let m = it.next().ok_or("-m/--message requires a tag message")?;
+                message = Some(m.clone());
+            }
+            other if other.starts_with('-') => return Err(format!("unknown option for tag: {other}\n{TAG_USAGE}")),
+            other => positionals.push(other.to_owned()),
+        }
+    }
+
+    let mode_count = usize::from(verify_one.is_some()) + usize::from(verify_all) + usize::from(format_only);
+    if mode_count > 1 {
+        return Err(format!("cannot combine --verify, --verify-all, and --format\n{TAG_USAGE}"));
+    }
+    if only_digest_bound && !verify_all {
+        return Err(format!("--only-digest-bound is only valid with --verify-all\n{TAG_USAGE}"));
+    }
+
+    let mut repo = GitRepo::open(None)?;
+
+    if let Some(tag) = verify_one {
+        if !positionals.is_empty() || lightweight || message.is_some() {
+            return Err(format!("unexpected arguments with --verify\n{TAG_USAGE}"));
+        }
+        let dig = verify_bolt_tag(&mut repo, &tag)?;
+        println!("OK {} ({})", tag.strip_prefix("refs/tags/").unwrap_or(&tag), to_hex(&dig));
+        return Ok(());
+    }
+
+    if verify_all {
+        if !positionals.is_empty() || lightweight || message.is_some() {
+            return Err(format!("unexpected arguments with --verify-all\n{TAG_USAGE}"));
+        }
+        let count = verify_all_bolt_tags(&mut repo, only_digest_bound)?;
+        println!("OK: verified {count} digest-bound tag(s).");
+        return Ok(());
+    }
+
+    if positionals.is_empty() || positionals.len() > 2 {
+        return Err(TAG_USAGE.into());
+    }
+    let prefix = &positionals[0];
+    let rev = positionals.get(1).map_or("HEAD", String::as_str);
+
+    if format_only {
+        if lightweight || message.is_some() {
+            return Err(format!("cannot combine --format with -m/--message or --lightweight\n{TAG_USAGE}"));
+        }
+        let (tag, _, _) = format_bolt_tag(&mut repo, prefix, rev)?;
+        println!("{tag}");
+        return Ok(());
+    }
+
+    if lightweight && message.is_some() {
+        return Err(format!("cannot combine --lightweight with -m/--message\n{TAG_USAGE}"));
+    }
+    let tag = create_bolt_tag(&mut repo, prefix, rev, message.as_deref(), lightweight)?;
+    println!("{tag}");
     Ok(())
 }

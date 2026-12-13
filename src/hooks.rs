@@ -774,3 +774,118 @@ pub fn coverage_report_verbose(repo: &mut GitRepo, verbose: bool) -> Result<Stri
     }
     Ok(out)
 }
+
+/// Validate a digest-bound tag prefix (`<prefix>` in `<prefix>+blake3-<64-hex>`).
+/// Fails closed on empty prefixes, leading `-`/`/`, trailing `/`/`.`, `.lock`,
+/// consecutive `//` or `..`, `@{`, whitespace, ASCII control chars, Git ref
+/// metacharacters, or an existing `+blake3-` suffix.
+pub fn validate_tag_prefix(prefix: &str) -> Result<(), String> {
+    if prefix.is_empty()
+        || prefix.starts_with('-')
+        || prefix.starts_with('/')
+        || prefix.ends_with('/')
+        || prefix.ends_with('.')
+        || prefix.ends_with(".lock")
+        || prefix.contains("//")
+        || prefix.contains("..")
+        || prefix.contains("@{")
+    {
+        return Err(format!("invalid tag prefix {:?}", sanitize_for_tty(prefix)));
+    }
+    if prefix.contains("+blake3-") {
+        return Err(format!("tag prefix must not already contain '+blake3-': {:?}", sanitize_for_tty(prefix)));
+    }
+    if prefix.bytes().any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')) {
+        return Err(format!("tag prefix contains whitespace, control, or ref-metacharacters: {:?}", sanitize_for_tty(prefix)));
+    }
+    for component in prefix.split('/') {
+        if component.is_empty() || component.starts_with('.') || component.ends_with(".lock") {
+            return Err(format!("invalid path component in tag prefix {:?}", sanitize_for_tty(prefix)));
+        }
+    }
+    Ok(())
+}
+
+/// Parse a digest-bound tag name `<prefix>+blake3-<64-lower-hex>` strictly.
+pub fn parse_digest_bound_tag_name(tag: &str) -> Result<(&str, B3Digest), String> {
+    let bare = tag.strip_prefix("refs/tags/").unwrap_or(tag);
+    let Some((prefix, hex_part)) = bare.rsplit_once("+blake3-") else {
+        return Err(format!("tag {:?} is not digest-bound (expected <prefix>+blake3-<64-hex>)", sanitize_for_tty(bare)));
+    };
+    validate_tag_prefix(prefix)?;
+    let dig = crate::hex::decode_lower_hex::<32>(hex_part).map_err(|e| format!("invalid BLAKE3 digest in tag {:?}: {e}", sanitize_for_tty(bare)))?;
+    Ok((prefix, dig))
+}
+
+/// Strictly verify `rev` (`--strict --no-shallow`) and format `<prefix>+blake3-<64-hex>`.
+pub fn format_bolt_tag(repo: &mut GitRepo, prefix: &str, rev: &str) -> Result<(String, GitOid, B3Digest), String> {
+    validate_tag_prefix(prefix)?;
+    let report = inspect_revision_oid(repo, rev, None, true, false)?;
+    let dig = report.require_verified()?;
+    let tag = format!("{prefix}+blake3-{}", to_hex(&dig));
+    Ok((tag, report.commit_oid, dig))
+}
+
+/// Verify that `refs/tags/<tag>` exists, carries a strictly formatted
+/// `<prefix>+blake3-<64-hex>` suffix, and resolves to a commit whose strictly
+/// verified (`--strict --no-shallow`) canonical BLAKE3 ID equals `<64-hex>`.
+pub fn verify_bolt_tag(repo: &mut GitRepo, tag: &str) -> Result<B3Digest, String> {
+    let bare = tag.strip_prefix("refs/tags/").unwrap_or(tag);
+    let (_, expected) = parse_digest_bound_tag_name(bare)?;
+    let full_ref = format!("refs/tags/{bare}");
+    let out = repo.run_output(["rev-parse", "--verify", "--quiet", &full_ref])?;
+    if !out.status.success() {
+        return Err(format!("tag {:?} does not exist", sanitize_for_tty(bare)));
+    }
+    let report = inspect_revision_oid(repo, &full_ref, Some(&expected), true, false)?;
+    report.require_verified()
+}
+
+/// Create (or verify if already pointing to the exact same commit) a digest-bound
+/// Git tag `<prefix>+blake3-<64-hex>` on `rev`, after strictly verifying `rev`.
+/// Creates an annotated tag by default (with message `message` or
+/// `"<prefix> (blake3:<64-hex>)"`), or a lightweight tag when `lightweight` is true.
+pub fn create_bolt_tag(repo: &mut GitRepo, prefix: &str, rev: &str, message: Option<&str>, lightweight: bool) -> Result<String, String> {
+    let (tag, commit_oid, dig) = format_bolt_tag(repo, prefix, rev)?;
+    let full_ref = format!("refs/tags/{tag}");
+    let existing = repo.run_output(["rev-parse", "--verify", "--quiet", &full_ref])?;
+    if existing.status.success() {
+        let existing_oid = repo.rev_parse_oid(&full_ref)?;
+        let existing_commit = peel_to_commit_oid(repo, &existing_oid)?;
+        if existing_commit != commit_oid {
+            return Err(format!("tag {:?} already exists on commit {} (requested {})", sanitize_for_tty(&tag), existing_commit.to_hex(), commit_oid.to_hex()));
+        }
+        let _ = verify_bolt_tag(repo, &tag)?;
+        return Ok(tag);
+    }
+
+    let commit_hex = commit_oid.to_hex();
+    let out = if lightweight {
+        repo.run_output(["tag", "--", &tag, &commit_hex])?
+    } else {
+        let default_msg = format!("{prefix} (blake3:{})", to_hex(&dig));
+        let msg = message.unwrap_or(&default_msg);
+        repo.run_output(["tag", "-a", "-m", msg, "--", &tag, &commit_hex])?
+    };
+    if !out.status.success() {
+        return Err(format!("git tag failed for {:?}: {}", sanitize_for_tty(&tag), String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    let _ = verify_bolt_tag(repo, &tag)?;
+    Ok(tag)
+}
+
+/// Verify every tag under `refs/tags/` (or only `+blake3-` tags when
+/// `only_digest_bound` is true), returning the number of tags verified.
+pub fn verify_all_bolt_tags(repo: &mut GitRepo, only_digest_bound: bool) -> Result<usize, String> {
+    let tags = repo.for_each_ref_oid(Some("refs/tags"))?;
+    let mut verified = 0usize;
+    for (refname, _) in tags {
+        let bare = refname.strip_prefix("refs/tags/").unwrap_or(&refname);
+        if only_digest_bound && !bare.contains("+blake3-") {
+            continue;
+        }
+        let _ = verify_bolt_tag(repo, bare)?;
+        verified += 1;
+    }
+    Ok(verified)
+}

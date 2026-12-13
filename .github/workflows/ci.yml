@@ -70,6 +70,27 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & (Join-Path $root 'bin\git-bolt.exe') --version
 
+      - name: Build release Windows binary and SHA-256 sidecar
+        run: |
+          cargo build --release --locked --bin git-bolt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $dst = 'dist\git-bolt-x86_64-pc-windows-msvc.exe'
+          Copy-Item 'target\release\git-bolt.exe' $dst
+          & $dst --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $h = (Get-FileHash $dst -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$h  git-bolt-x86_64-pc-windows-msvc.exe" | Set-Content -NoNewline -Encoding Ascii "$dst.sha256"
+          Get-Content "$dst.sha256"
+
+      - name: Upload Windows release binary artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: git-bolt-x86_64-pc-windows-msvc
+          path: |
+            dist/git-bolt-x86_64-pc-windows-msvc.exe
+            dist/git-bolt-x86_64-pc-windows-msvc.exe.sha256
+
   check:
     name: check (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

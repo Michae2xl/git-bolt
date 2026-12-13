@@ -100,7 +100,7 @@ Prerequisites:
   - **macOS:** stock Apple Git may be `< 2.56`; install Homebrew Git (`brew install git`) and ensure `/opt/homebrew/bin` precedes `/usr/bin` on `PATH`.
   - **Linux:** if your distro ships Git `< 2.56`, install Git 2.56+ from a current package repository or build a SHA-256-verified `git-2.56.x` tarball into `~/.local` (`make -j4 prefix=$HOME/.local NO_GETTEXT=1 NO_TCLTK=1 NO_PERL=1 install`).
   - **Git `< 2.56` workaround:** `git bolt enable` intentionally requires Git 2.56+ rather than rewriting `core.hooksPath`; if you cannot upgrade Git yet, you can still invoke `git-bolt __hook-post-commit`, `__hook-post-merge`, `__hook-post-rewrite`, and `__hook-reference-transaction` directly from your existing hook runner.
-- Platforms tested: macOS (Apple Silicon) and Linux (`x86_64`). Windows is untested.
+- Platforms tested: macOS (Apple Silicon), Linux (`x86_64` and `aarch64`), and Windows (`x86_64-pc-windows-msvc`, including native `.git/bolt-cache` and clean-`$HOME` Git 2.56+ hook smoke tests).
 
 Install from crates.io (or download a SHA-256-verified Linux `x86_64`/`aarch64` binary from [GitHub Releases](https://github.com/servil-software-factory/git-bolt/releases)):
 
@@ -141,6 +141,8 @@ Collaborators with `write`, `maintain`, or `admin` permission comment `/bolt-mer
 ```sh
 git bolt enable [--global | --local]    # install native Git hooks (default: --global)
 git bolt disable [--global | --local]   # remove git-bolt hooks (default: --global)
+git bolt tag <prefix> [<rev>] [-m <msg> | --lightweight] [--format]  # create/format <prefix>+blake3-<64-hex> tag
+git bolt tag --verify <tag> | --verify-all [--only-digest-bound]     # verify digest-bound tag(s)
 git bolt fsck                           # verify BLAKE3 chains across all refs in the repo
 git bolt version
 ```

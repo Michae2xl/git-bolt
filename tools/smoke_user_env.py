@@ -224,13 +224,19 @@ def run_smoke(bin_path: Path) -> None:
         run(["git", "bolt", "fsck", "--no-shallow"], clone_non_repo, env)
         print("  [8/11] git worktree add + commit + fsck: OK")
 
-        # 9. Digest-bound tag acceptance & mismatched-pin rejection.
+        # 9. Native `git bolt tag` + digest-bound tag acceptance & mismatched-pin rejection.
         tip_b3 = run(["git", "bolt", "id", "HEAD"], upstream, env).stdout.decode().strip()
         require(len(tip_b3) == 64, f"expected 64-hex BLAKE3 id, got {tip_b3!r}")
+        fmt_tag = run(["git", "bolt", "tag", "v1.0.0", "--format"], upstream, env).stdout.decode().strip()
         good_tag = f"v1.0.0+blake3-{tip_b3}"
-        run(["git", "tag", good_tag, "HEAD"], upstream, env)
+        require(fmt_tag == good_tag, f"expected formatted tag {good_tag!r}, got {fmt_tag!r}")
+        created_tag = run(["git", "bolt", "tag", "v1.0.0", "-m", "Release v1.0.0"], upstream, env).stdout.decode().strip()
+        require(created_tag == good_tag, f"expected created tag {good_tag!r}, got {created_tag!r}")
+        run(["git", "bolt", "tag", "--verify", good_tag], upstream, env)
+        run(["git", "bolt", "tag", "--verify-all"], upstream, env)
         run(["git", "fetch", "--tags", "origin"], clone_non_repo, env)
         run(["git", "bolt", "verify", good_tag, "--strict", "--no-shallow"], clone_non_repo, env)
+        run(["git", "bolt", "tag", "--verify", good_tag], clone_non_repo, env)
 
         wrong_b3 = ("f" if tip_b3[0] != "f" else "0") + tip_b3[1:]
         bad_tag = f"v1.0.1+blake3-{wrong_b3}"
@@ -240,7 +246,7 @@ def run_smoke(bin_path: Path) -> None:
             bad_tag_res.returncode != 0 and "BLAKE3 digest mismatch" in bad_tag_err,
             f"global hook MUST reject mismatched digest-bound tag with mismatch diagnostic, got:\n{bad_tag_err}",
         )
-        print("  [9/11] digest-bound tag accepted & mismatched pin rejected: OK")
+        print("  [9/11] native git bolt tag accepted & mismatched pin rejected: OK")
 
         # 10. Native SHA-256 repository: commit, clone from SHA-1 repo, rebase.
         up256 = tmp / "upstream-sha256"
