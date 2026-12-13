@@ -330,15 +330,24 @@ impl GitRepo {
         if !out.status.success() {
             return Err(format!("not a git repository: {}", String::from_utf8_lossy(&out.stderr).trim()));
         }
-        let text = String::from_utf8(out.stdout).map_err(|_| "non-UTF-8 git rev-parse output".to_string())?;
-        let lines: Vec<&str> = text.lines().collect();
-        if lines.len() != 4 {
-            return Err(format!("unexpected git rev-parse output ({} lines)", lines.len()));
+        let stdout = out.stdout.strip_suffix(b"\n").unwrap_or(&out.stdout);
+        let raw_lines: Vec<&[u8]> = stdout.split(|&b| b == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l)).collect();
+        if raw_lines.len() != 4 {
+            return Err(format!("unexpected git rev-parse output ({} lines)", raw_lines.len()));
         }
-        let git_dir = PathBuf::from(lines[0]);
-        let common_dir = PathBuf::from(lines[1]);
-        let is_bare = lines[2] == "true";
-        let object_format = match lines[3] {
+        #[cfg(unix)]
+        let path_from_bytes = |b: &[u8]| -> Result<PathBuf, String> {
+            use std::os::unix::ffi::OsStrExt;
+            Ok(PathBuf::from(std::ffi::OsStr::from_bytes(b)))
+        };
+        #[cfg(not(unix))]
+        let path_from_bytes =
+            |b: &[u8]| -> Result<PathBuf, String> { std::str::from_utf8(b).map(PathBuf::from).map_err(|_| "non-UTF-8 git rev-parse output".to_string()) };
+        let git_dir = path_from_bytes(raw_lines[0])?;
+        let common_dir = path_from_bytes(raw_lines[1])?;
+        let is_bare = raw_lines[2] == b"true";
+        let fmt_str = std::str::from_utf8(raw_lines[3]).map_err(|_| "non-UTF-8 git object format".to_string())?;
+        let object_format = match fmt_str {
             "sha1" => ObjectFormat::Sha1,
             "sha256" => ObjectFormat::Sha256,
             other => return Err(format!("unsupported git object format {other:?}; git-bolt supports sha1 and sha256")),

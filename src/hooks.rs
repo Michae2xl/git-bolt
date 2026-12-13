@@ -2,8 +2,8 @@
 
 use crate::canonical::{B3Digest, CANONICAL_PROFILE_ID, ContextKeys, sanitize_for_tty};
 use crate::chain::{
-    AncestryCoverageOid, ChainErrorKind, CommitClassOid, CommitmentStatus, DigestCache, ParsedCommitOid, StampOutcome, VerifyReport, VerifyReportOid,
-    VerifySession, inspect_commit_chain_oid, parse_commit_oid, peel_to_commit_oid, stamp_commit_in_cache, stamp_parsed_commit_in_cache,
+    AncestryCoverageOid, ChainErrorKind, CommitmentStatus, DigestCache, ParsedCommitOid, StampOutcome, VerifyReport, VerifyReportOid, VerifySession,
+    inspect_commit_chain_oid, parse_commit_oid, peel_to_commit_oid, stamp_commit_in_cache, stamp_parsed_commit_in_cache,
     verify_checked_out_submodules_oid_with_options, verify_commit_chain_in_session_oid,
 };
 use crate::git::{GitOid, GitRepo, MAX_METADATA_OBJECT_BYTES, ObjKind, ObjectFormat, Oid, resolve_real_git, scrubbed_git_cmd};
@@ -55,10 +55,21 @@ pub fn enforce_missing_policy(policy: MissingPolicy, refname: &str) -> Result<Op
 
 const HOOK_EVENTS: [&str; 4] = ["post-commit", "post-merge", "post-rewrite", "reference-transaction"];
 
+fn normalize_hook_exe_path(raw: &str, windows_style: bool) -> String {
+    if !windows_style {
+        return raw.to_owned();
+    }
+    let stripped = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") { format!(r"\\{unc}") } else { raw.strip_prefix(r"\\?\").unwrap_or(raw).to_owned() };
+    // Git for Windows executes hook commands through MSYS2 sh; stripping the
+    // verbatim `\\?\` prefix and using forward slashes avoids shell failures.
+    stripped.replace('\\', "/")
+}
+
 fn current_exe_str() -> Result<String, String> {
     let exe = env::current_exe().map_err(|e| format!("locate git-bolt executable: {e}"))?;
     let canon = fs::canonicalize(&exe).unwrap_or(exe);
-    canon.to_str().map(|s| s.to_owned()).ok_or_else(|| "non-UTF-8 executable path".to_string())
+    let s = canon.to_str().ok_or_else(|| "non-UTF-8 executable path".to_string())?;
+    Ok(normalize_hook_exe_path(s, cfg!(windows)))
 }
 
 fn global_git_cmd() -> Result<Command, String> {
@@ -336,7 +347,7 @@ pub fn verify_single_ref(
     refname: &str,
     new_oid: &GitOid,
     missing_policy: MissingPolicy,
-    skip_local_when_ignore: bool,
+    _skip_local_when_ignore: bool,
     session: &mut VerifySession,
 ) -> Result<Option<bool>, String> {
     let b3_pin: Option<B3Digest> = extract_blake3_pin_from_refname(refname)?;
@@ -353,20 +364,10 @@ pub fn verify_single_ref(
         Err(e) => return Err(format!("ref {}: {}", sanitize_for_tty(refname), e.message)),
     };
 
-    // M3: Under `bolt.missing=ignore` on local operational/branch refs with no pin,
-    // fast-skip ONLY genuinely plain (non-carrying) commits in O(1); if the tip carries
-    // `bolt-*` headers (e.g. a tampered carrying commit fetched directly onto a local
-    // branch via `git fetch origin bad:refs/heads/bad` or `git pull <url> <branch>`),
-    // or carries malformed/stale headers, verify the full chain!
-    if skip_local_when_ignore && is_local_ref && b3_pin.is_none() && missing_policy == MissingPolicy::Ignore {
-        let (_, raw) = repo.read_object_oid(&commit_oid).map_err(|e| format!("ref {}: {}", sanitize_for_tty(refname), e.message))?;
-        if let Ok(parsed) = parse_commit_oid(raw, repo.object_format)
-            && matches!(parsed.class, CommitClassOid::Plain)
-        {
-            return Ok(None);
-        }
-    }
-
+    // Always verify reachable carrying ancestors even when a local ref's tip is
+    // plain under `bolt.missing=ignore`: a plain tip commit must never mask a
+    // tampered carrying ancestor fetched directly onto a local branch.
+    // Previously verified ancestors stay O(1) via `session`'s DiskCache.
     let report = verify_commit_chain_in_session_oid(repo, ctx, &commit_oid, b3_pin.as_ref(), false, session)
         .map_err(|e| format!("ref {}: {}", sanitize_for_tty(refname), e.message))?;
 
@@ -446,29 +447,38 @@ fn parse_ref_tx_token(tok: &str, label: &str, detected: &mut Option<ObjectFormat
 }
 
 fn parse_ref_tx_lines(stdin_bytes: &[u8], expected: Option<ObjectFormat>) -> Result<(Vec<RefUpdateOid>, Option<ObjectFormat>), String> {
-    let text = std::str::from_utf8(stdin_bytes).map_err(|_| "reference-transaction stdin is not valid UTF-8".to_string())?;
-    if text.is_empty() {
+    if stdin_bytes.is_empty() {
         return Ok((Vec::new(), None));
     }
-    let trimmed = text.strip_suffix('\n').unwrap_or(text);
+    let trimmed = stdin_bytes.strip_suffix(b"\n").unwrap_or(stdin_bytes);
     let mut updates = Vec::new();
     let mut detected_fmt = expected;
-    for line in trimmed.split('\n') {
+    for line in trimmed.split(|&b| b == b'\n') {
         if line.is_empty() {
             return Err("malformed reference-transaction record: empty line".into());
         }
-        let Some((old_s, rest)) = line.split_once(' ') else {
+        let Some(first_sp) = line.iter().position(|&b| b == b' ') else {
             return Err("malformed reference-transaction record: missing first ASCII space".into());
         };
-        let Some((new_s, refname)) = rest.split_once(' ') else {
+        let old_b = &line[..first_sp];
+        let rest = &line[first_sp + 1..];
+        let Some(second_sp) = rest.iter().position(|&b| b == b' ') else {
             return Err("malformed reference-transaction record: missing second ASCII space".into());
         };
-        if refname.is_empty() || refname.contains(' ') {
+        let new_b = &rest[..second_sp];
+        let refname_b = &rest[second_sp + 1..];
+        if refname_b.is_empty() || refname_b.contains(&b' ') {
             return Err("malformed reference-transaction record: invalid refname".into());
         }
+        let old_s = std::str::from_utf8(old_b).map_err(|_| "malformed reference-transaction old ID: non-UTF-8".to_string())?;
+        let new_s = std::str::from_utf8(new_b).map_err(|_| "malformed reference-transaction new ID: non-UTF-8".to_string())?;
         let _ = parse_ref_tx_token(old_s, "old ID", &mut detected_fmt)?;
         let target = parse_ref_tx_token(new_s, "new ID", &mut detected_fmt)?;
-        updates.push(RefUpdateOid { refname: refname.to_owned(), target });
+        // Git refnames are byte strings; decode lossily if non-UTF-8 so valid
+        // non-UTF-8 refnames cannot abort transactions while ASCII hex OIDs
+        // remain strictly validated.
+        let refname = String::from_utf8_lossy(refname_b).into_owned();
+        updates.push(RefUpdateOid { refname, target });
     }
     Ok((updates, detected_fmt))
 }
@@ -888,4 +898,28 @@ pub fn verify_all_bolt_tags(repo: &mut GitRepo, only_digest_bound: bool) -> Resu
         verified += 1;
     }
     Ok(verified)
+}
+
+#[cfg(test)]
+mod audit_harden_tests {
+    use super::*;
+
+    #[test]
+    fn normalize_hook_exe_path_strips_windows_verbatim_prefix() {
+        assert_eq!(normalize_hook_exe_path(r"\\?\C:\Users\john\.cargo\bin\git-bolt.exe", true), "C:/Users/john/.cargo/bin/git-bolt.exe");
+        assert_eq!(normalize_hook_exe_path(r"\\?\UNC\server\share\git-bolt.exe", true), "//server/share/git-bolt.exe");
+        assert_eq!(normalize_hook_exe_path("/usr/local/bin/git-bolt", false), "/usr/local/bin/git-bolt");
+    }
+
+    #[test]
+    fn parse_ref_tx_lines_accepts_non_utf8_refname() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"0000000000000000000000000000000000000000 ");
+        raw.extend_from_slice(b"1111111111111111111111111111111111111111 ");
+        raw.extend_from_slice(b"refs/heads/bad-\xff-utf8\n");
+        let (updates, fmt) = parse_ref_tx_lines(&raw, None).expect("non-UTF-8 refname must parse");
+        assert_eq!(fmt, Some(ObjectFormat::Sha1));
+        assert_eq!(updates.len(), 1);
+        assert!(updates[0].refname.starts_with("refs/heads/bad-"));
+    }
 }

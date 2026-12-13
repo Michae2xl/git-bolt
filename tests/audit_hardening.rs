@@ -263,7 +263,27 @@ fn m9_ancestor_carrying_tree_tamper_and_bare_repo_refs_heads_enforcement() {
         to_hex(&c1_forged)
     );
     let c2_plain = repo.hash_object_write(ObjKind::Commit, c2_plain_raw.as_bytes()).unwrap();
-    let c2_carrying = add_blake3_headers_to_commit(&mut repo, &c2_plain).unwrap();
+    // Stamping must refuse to propagate a forged carrying parent's digest.
+    let stamp_err = add_blake3_headers_to_commit(&mut repo, &c2_plain).expect_err("stamping over forged carrying parent must fail");
+    assert!(stamp_err.contains("bolt-tree mismatch"), "expected bolt-tree mismatch during stamp, got: {stamp_err}");
+
+    // Also craft carrying `c2` directly (as an external attacker would) whose
+    // `bolt-parent` matches `c1_forged`'s claimed digest — verify_commit_chain MUST
+    // still walk into `c1_forged` and catch the ancestor forgery!
+    let c1_forged_dig = git_bolt::chain::compute_commit_digest(&mut repo, &ctx, &c1_forged, &mut git_bolt::chain::DigestCache::memory_only()).unwrap();
+    let c1_tree_dig = match c1_parsed.class {
+        git_bolt::chain::CommitClass::Carrying { expected_tree, .. } => expected_tree,
+        _ => panic!("expected carrying c1"),
+    };
+    let c2_carrying_raw = format!(
+        "tree {}\nparent {}\nauthor Test <test@example.com> 1700000010 +0000\ncommitter Test <test@example.com> 1700000010 +0000\nbolt-tree blake3 {} {}\nbolt-parent blake3 {}\n\nc2 child\n",
+        to_hex(&c1_parsed.tree),
+        to_hex(&c1_forged),
+        to_hex(&c1_parsed.tree),
+        to_hex(&c1_tree_dig),
+        to_hex(&c1_forged_dig),
+    );
+    let c2_carrying = repo.hash_object_write(ObjKind::Commit, c2_carrying_raw.as_bytes()).unwrap();
 
     let err = verify_commit_chain(&mut repo, &ctx, &c2_carrying, None, true, true).expect_err("Fault A: tampered tree on carrying ancestor MUST be caught");
     assert!(err.message.contains("bolt-tree mismatch"), "expected ancestor bolt-tree mismatch, got: {}", err.message);

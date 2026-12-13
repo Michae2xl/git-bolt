@@ -146,7 +146,11 @@ pub(crate) fn attach_gpgsig_header(unsigned_carrying: &[u8], armor: &str, fmt: O
     if first.is_empty() {
         return Err("empty signature armor".into());
     }
-    let (hdr, body_opt) = split_header_body(unsigned_carrying);
+    let (mut hdr, body_opt) = split_header_body(unsigned_carrying);
+    let trailing_nl_without_body = body_opt.is_none() && hdr.ends_with(b"\n");
+    if trailing_nl_without_body {
+        hdr = &hdr[..hdr.len() - 1];
+    }
     let mut out = Vec::with_capacity(unsigned_carrying.len() + norm.len() + 32);
     out.extend_from_slice(hdr);
     out.push(b'\n');
@@ -159,6 +163,8 @@ pub(crate) fn attach_gpgsig_header(unsigned_carrying: &[u8], armor: &str, fmt: O
     if let Some(body) = body_opt {
         out.extend_from_slice(b"\n\n");
         out.extend_from_slice(body);
+    } else if trailing_nl_without_body {
+        out.push(b'\n');
     }
     Ok(out)
 }
@@ -832,4 +838,29 @@ fn decode_base64(input: &[u8]) -> Result<Vec<u8>, String> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod bodyless_sig_tests {
+    use super::*;
+    use crate::canonical::{has_gpgsig_header, split_header_body};
+
+    #[test]
+    fn attach_gpgsig_header_keeps_header_section_intact_on_bodyless_commit() {
+        let unsigned = concat!(
+            "tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\n",
+            "author A <a@b> 1700000000 +0000\n",
+            "committer A <a@b> 1700000000 +0000\n",
+            "bolt-tree blake3 4b825dc642cb6eb9a060e54bf8d69288fbee4904 ",
+            "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262\n",
+        );
+        let armor = "-----BEGIN SSH SIGNATURE-----\nAAAA\n-----END SSH SIGNATURE-----\n";
+        let signed = attach_gpgsig_header(unsigned.as_bytes(), armor, ObjectFormat::Sha1).expect("attach");
+        let (hdr, body) = split_header_body(&signed);
+        assert!(body.is_none(), "must NOT insert a blank line turning gpgsig into commit body: {:?}", String::from_utf8_lossy(&signed));
+        assert!(has_gpgsig_header(&signed), "signed body-less commit must still have gpgsig header");
+        assert!(hdr.ends_with(b"\n"), "body-less signed commit should preserve trailing newline");
+        let stripped = extract_and_strip_gpgsig(&signed, ObjectFormat::Sha1).expect("strip").expect("had sig");
+        assert_eq!(stripped.orig_armor, "-----BEGIN SSH SIGNATURE-----\nAAAA\n-----END SSH SIGNATURE-----");
+    }
 }

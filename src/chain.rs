@@ -608,10 +608,17 @@ where
             return Err(ChainError::mismatch("expected tree while scanning gitlinks"));
         }
         for e in parse_git_tree_oid(&raw, repo.object_format).map_err(ChainError::mismatch)? {
-            let Ok(name_str) = std::str::from_utf8(&e.name) else {
-                continue;
+            #[cfg(unix)]
+            let child_path = {
+                use std::os::unix::ffi::OsStrExt;
+                dir_path.join(std::ffi::OsStr::from_bytes(&e.name))
             };
-            let child_path = dir_path.join(name_str);
+            #[cfg(not(unix))]
+            let child_path = match std::str::from_utf8(&e.name) {
+                Ok(name_str) => dir_path.join(name_str),
+                Err(_) if e.is_gitlink => return Err(ChainError::malformed("non-UTF-8 submodule path cannot be verified on this platform")),
+                Err(_) => continue,
+            };
             if e.is_dir {
                 if tree_has_gitlink(repo, &e.oid, cache)? && std::fs::symlink_metadata(&child_path).is_ok_and(|m| m.file_type().is_dir()) {
                     stack.push((e.oid, child_path, depth + 1));
@@ -1241,6 +1248,36 @@ impl VerifySession {
     /// fast-skipped plain local commits).
     pub(crate) fn new_with_disk_cache(allow_shallow: bool) -> Self {
         Self { cache: DigestCache::memory_only(), allow_shallow, disk_open_pending: true, bound_repo: None }
+    }
+
+    /// Build a verification session reusing an already-opened [`DigestCache`] for `repo`,
+    /// seeding any persisted `verified_commits` when the repo has no shallow grafts.
+    pub(crate) fn from_cache(repo: &GitRepo, mut cache: DigestCache, allow_shallow: bool) -> Self {
+        if !repo.has_shallow_grafts()
+            && let Some(disk) = cache.disk.as_ref()
+        {
+            let entries = disk.verified_commits();
+            for (oid, dig, legacy_gl, deps) in entries {
+                cache.put_commit_digest(oid, dig, Some(deps.clone()));
+                cache.put_verified(
+                    oid,
+                    VerifiedCommitInfo {
+                        status: CommitmentStatus::Verified,
+                        unknown_companion_algorithms: Vec::new(),
+                        reachable_grafts: BTreeSet::new(),
+                        tip_submodules: SubmoduleCoverage { legacy_sha1_gitlinks: legacy_gl, asserted_blake3_gitlinks: 0, verified_submodules: 0 },
+                        pack_deps: Some(deps),
+                        can_cache_verified: false,
+                    },
+                );
+            }
+        }
+        let effective = repo.effective_shallow_oids();
+        Self { cache, allow_shallow, disk_open_pending: false, bound_repo: Some((repo.common_dir.clone(), repo.object_format, effective)) }
+    }
+
+    pub(crate) fn into_cache(self) -> DigestCache {
+        self.cache
     }
 
     /// Bind the session to `repo`'s `(common_dir, object_format, effective_shallow_oids)` snapshot;
@@ -1916,10 +1953,23 @@ pub(crate) fn stamp_parsed_commit_in_cache(
     let ctx = ContextKeys::new();
     let gitlinks = resolve_local_gitlinks_cached(repo, &ctx, &parsed.tree, cache)?;
     let tree_dig = compute_tree_digest_oid(repo, &ctx, &parsed.tree, &gitlinks, cache)?;
+    // Verify every parent commit chain before deriving `bolt-parent` digests so
+    // a forged syntactically-`Carrying` parent can never propagate bogus digests
+    // into new child commits. Reuses `cache` so already-verified ancestors stay O(1).
+    let mut session = VerifySession::from_cache(repo, std::mem::replace(cache, DigestCache::memory_only()), true);
     let mut parent_digs = Vec::with_capacity(parsed.parents.len());
-    for p in &parsed.parents {
-        parent_digs.push(compute_commit_digest_oid(repo, &ctx, p, cache)?);
-    }
+    let parent_res: Result<(), ChainError> = (|| {
+        for p in &parsed.parents {
+            let rep = verify_commit_chain_in_session_oid(repo, &ctx, p, None, true, &mut session)?;
+            let Some(dig) = rep.digest else {
+                return Err(ChainError::shallow_boundary(format!("cannot compute BLAKE3 digest for parent {}", p.to_hex())));
+            };
+            parent_digs.push(dig);
+        }
+        Ok(())
+    })();
+    *cache = session.into_cache();
+    parent_res?;
 
     let canon = build_canonical_commit(&tree_dig, &parent_digs, &parsed.raw);
     let b3_commit = ctx.hash_commit(&canon);
