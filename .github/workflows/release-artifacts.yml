@@ -1,0 +1,104 @@
+name: release artifacts
+
+# Builds reproducible git-bolt release artifacts on two independent Linux
+# architectures (ubuntu-24.04 x86-64 and ubuntu-24.04-arm AArch64) inside the
+# hash-pinned Ubuntu 26.04 container, plus macOS Arm64, and verifies that BOTH
+# independent Linux builders produce byte-for-byte identical:
+#   - git-bolt-*.crate
+#   - git-bolt-x86_64-pc-windows-gnu.exe
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch, tag, or commit to build reproducible release artifacts for"
+        required: false
+        default: "main"
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux-and-windows:
+    name: reproducible crate, Linux static, and Windows x86-64 (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.ref || github.ref }}
+          fetch-depth: 2
+      - name: Install pinned Rust toolchain
+        run: |
+          TOOLCHAIN=$(sed -n 's/^rustc //p' tools/git-bolt-release.toolchain)
+          rustup toolchain install "$TOOLCHAIN" --profile minimal
+          rustup default "$TOOLCHAIN"
+      - name: Package reproducible .crate archive
+        env:
+          RELEASE_ANY_COMMIT: "1"
+        run: sh tools/crates-release.sh --no-verify
+      - name: Build static Linux binary and reproducible Windows x86-64 .exe in pinned container
+        run: |
+          IMAGE=$(sed -n 's/^image //p' tools/git-bolt-release.toolchain)
+          docker run --rm -v "$PWD":/src -w /src "$IMAGE" sh tools/git-bolt-release-container.sh
+      - name: Upload artifacts (${{ matrix.os }})
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-dist-${{ matrix.os }}
+          path: dist/
+          retention-days: 14
+
+  build-macos:
+    name: macOS Arm64 release binary (macos-15)
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.ref || github.ref }}
+          fetch-depth: 2
+      - name: Install pinned Rust toolchain
+        run: |
+          TOOLCHAIN=$(sed -n 's/^rustc //p' tools/git-bolt-release.toolchain)
+          rustup toolchain install "$TOOLCHAIN" --profile minimal
+          rustup default "$TOOLCHAIN"
+      - name: Build macOS Arm64 binary
+        run: sh tools/git-bolt-release.sh
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-dist-macos-15
+          path: dist/
+          retention-days: 14
+
+  verify-reproducibility:
+    name: verify byte-for-byte parity between x86-64 and Arm64 builders
+    needs: build-linux-and-windows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-dist-ubuntu-24.04
+          path: dist-x86
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-dist-ubuntu-24.04-arm
+          path: dist-arm
+      - name: Compare .crate and Windows .exe byte-for-byte across independent builders
+        run: |
+          set -eu
+          for f in dist-x86/*.crate dist-x86/git-bolt-x86_64-pc-windows-gnu.exe; do
+            base=$(basename "$f")
+            echo "=== Comparing $base across ubuntu-24.04 vs ubuntu-24.04-arm ==="
+            sha256sum "dist-x86/$base" "dist-arm/$base"
+            cmp "dist-x86/$base" "dist-arm/$base"
+            cmp "dist-x86/$base.sha256" "dist-arm/$base.sha256"
+            cmp "dist-x86/$base.b3" "dist-arm/$base.b3"
+            echo "MATCH: $base byte-for-byte identical across x86-64 and Arm64 Linux builders"
+          done
