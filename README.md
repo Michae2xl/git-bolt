@@ -147,7 +147,7 @@ git bolt fsck                           # verify BLAKE3 chains across all refs i
 git bolt version
 ```
 
-`git bolt enable` adds four `hook.bolt-*` entries (`post-commit`, `post-merge`, `post-rewrite`, and `reference-transaction`). It leaves your existing repository hooks and hook managers (Husky, pre-commit) alone. `git bolt disable` removes those four config entries; headers already written into past commits remain harmlessly in history.
+`git bolt enable` adds four `hook.bolt-*` entries (`post-commit`, `post-merge`, `post-rewrite`, and `reference-transaction`). It leaves your existing repository hooks and hook managers (Husky, pre-commit) alone. `git bolt disable` removes those four config entries; headers already written into past commits remain harmlessly in history. Run `git bolt disable` before uninstalling git-bolt (`cargo uninstall`, deleting the binary): the hooks stay in your Git config and point at the binary's absolute path. If the binary is already gone, Git operations that write refs fail closed and the hook prints the missing path and the `git config --remove-section hook.bolt-*` commands that remove the hooks. Re-run `git bolt enable` after upgrading from a version that wrote the older hook command to get that message.
 
 Additional commands for strict policies, coverage tracking, and manual digest checks (`coverage`, `policy`, `id`, `check`) are documented in [ADVANCED.md](ADVANCED.md).
 

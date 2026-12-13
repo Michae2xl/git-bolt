@@ -108,12 +108,28 @@ pub fn enable_bolt(global: bool) -> Result<(), String> {
             .into());
     }
     let exe = current_exe_str()?;
-    let q_exe = posix_single_quote(&exe);
     for event in HOOK_EVENTS {
         run_git_config(global, &["--replace-all", &format!("hook.bolt-{event}.event"), event], &[])?;
-        run_git_config(global, &["--replace-all", &format!("hook.bolt-{event}.command"), &format!("{q_exe} __hook-{event}")], &[])?;
+        run_git_config(global, &["--replace-all", &format!("hook.bolt-{event}.command"), &hook_command(&exe, event, global)], &[])?;
     }
     Ok(())
+}
+
+/// POSIX `sh` snippet stored in `hook.bolt-<event>.command`. Git appends `"$@"` to it, so the final `exec`
+/// must stay last for the hook arguments to reach git-bolt. If the binary is gone (for example after
+/// `cargo uninstall`) the snippet fails closed and prints the path and a recovery command, which cannot be
+/// `git bolt disable` because that needs the missing binary.
+fn hook_command(exe: &str, event: &str, global: bool) -> String {
+    let q_exe = posix_single_quote(exe);
+    let scope = if global { "--global" } else { "--local" };
+    let events = HOOK_EVENTS.join(" ");
+    // The path is passed as a `printf` argument so no character in it can alter the message format.
+    let hint = format!(
+        "printf 'git-bolt: %s is missing or not executable, so this Git operation is blocked. \
+         Reinstall git-bolt, or remove its hooks with: \
+         for e in {events}; do git config {scope} --remove-section hook.bolt-$e; done\\n' {q_exe} >&2"
+    );
+    format!("[ -x {q_exe} ] || {{ {hint}; exit 1; }}; exec {q_exe} __hook-{event}")
 }
 
 /// Remove the four `hook.bolt-*` config entries.
