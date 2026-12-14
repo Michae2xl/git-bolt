@@ -77,12 +77,19 @@ pub struct PinOptions {
     /// Specific `owner/repo` slugs required to verify via publisher-signed `Bolt-Commit`
     /// tags (leaving other third-party pins on `# blake3:<64-hex>` comments).
     pub signed_tag_repos: BTreeSet<String>,
-    /// Optional SSH `allowed_signers` file passed to `git verify-tag` when checking
-    /// publisher-signed anchor tags.
+    /// Optional per-repo SSH `allowed_signers` files (`--signed-tag-repo owner/repo=<path>`),
+    /// isolating publisher keys so a key authorized for one repo cannot sign tags for another.
+    pub signed_tag_signers: BTreeMap<String, PathBuf>,
+    /// When true, check ONLY pins whose repository matches `--signed-tag-repo` (failing closed
+    /// on unpinned or unsigned refs for those repos while skipping other third-party repos).
+    pub only_signed_tag_repos: bool,
+    /// Optional default SSH `allowed_signers` file passed to `git verify-tag` when checking
+    /// publisher-signed anchor tags (overridden by `signed_tag_signers` per repo).
     pub allowed_signers: Option<PathBuf>,
     /// Optional directory for persistent bare Git mirrors (`--cache-dir` /
     /// `$GIT_BOLT_PIN_CACHE`) to avoid redundant full clones across CI runs.
-    /// Canonical BLAKE3 digests are always recomputed from raw Git objects.
+    /// Canonical BLAKE3 digests are always recomputed from raw Git objects, and
+    /// `refs/tags/*` are always refreshed with `--prune` when verifying signed tags.
     pub cache_dir: Option<PathBuf>,
 }
 
@@ -100,6 +107,14 @@ impl PinOptions {
         let norm = normalize_repo_key(repo);
         self.signed_tag_repos.iter().any(|r| normalize_repo_key(r) == norm)
     }
+
+    pub fn signers_for_repo(&self, repo: &str) -> Option<&Path> {
+        let norm = normalize_repo_key(repo);
+        if let Some((_, p)) = self.signed_tag_signers.iter().find(|(k, _)| normalize_repo_key(k) == norm) {
+            return Some(p.as_path());
+        }
+        self.allowed_signers.as_deref()
+    }
 }
 
 impl Default for PinOptions {
@@ -111,6 +126,8 @@ impl Default for PinOptions {
             allow_custom_remotes: false,
             verify_tags: false,
             signed_tag_repos: BTreeSet::new(),
+            signed_tag_signers: BTreeMap::new(),
+            only_signed_tag_repos: false,
             allowed_signers: None,
             cache_dir: std::env::var_os("GIT_BOLT_PIN_CACHE").filter(|v| !v.is_empty()).map(PathBuf::from),
         }
@@ -118,12 +135,13 @@ impl Default for PinOptions {
 }
 
 /// Summary returned by a clean [`check_pins`] run.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PinCheckReport {
     pub files_scanned: usize,
     pub pins_verified: usize,
     pub pins_unpinned: usize,
-    pub unique_commits_fetched: usize,
+    pub unique_commits_checked: usize,
+    pub verified_lines: Vec<String>,
 }
 
 /// Validate a GitHub `owner` or `repo` path segment strictly.
@@ -416,17 +434,18 @@ impl FetchedPin {
 }
 
 fn get_or_fetch_pin(
-    computed: &mut HashMap<(String, GitOid, bool), FetchedPin>,
+    computed: &mut HashMap<(String, GitOid, Option<PathBuf>, bool), FetchedPin>,
     url: &str,
     oid: GitOid,
+    signers: Option<&Path>,
     need_signed_tag: bool,
     opts: &PinOptions,
 ) -> Result<FetchedPin, String> {
-    let key = (url.to_owned(), oid, need_signed_tag);
+    let key = (url.to_owned(), oid, signers.map(Path::to_path_buf), need_signed_tag);
     if let Some(hit) = computed.get(&key) {
         return Ok(hit.clone());
     }
-    let fetched = fetch_and_verify_commit(url, oid, need_signed_tag, opts)?;
+    let fetched = fetch_and_verify_commit(url, oid, signers, need_signed_tag, opts)?;
     computed.insert(key, fetched.clone());
     Ok(fetched)
 }
@@ -505,11 +524,12 @@ fn repo_has_commit(real_git: &Path, dir: &Path, oid_hex: &str) -> bool {
 
 fn fetch_into_mirror(real_git: &Path, dir: &Path, remote_url: &str, oid_hex: &str, need_tags: bool) -> Result<(), String> {
     if need_tags {
-        // Fetch all tags (plus direct OID if needed) so publisher-signed `Bolt-Commit` tags are present.
+        // Always refresh and prune tags (`+refs/tags/*:refs/tags/*`) so deleted or newly
+        // published upstream tags give identical verdicts between warm cache and cold runs.
         let tag_fetch = scrubbed_git_cmd(real_git, None)
             .current_dir(dir)
             .env("GIT_TERMINAL_PROMPT", "0")
-            .args(["fetch", "--force", "--quiet", "--", remote_url, "refs/tags/*:refs/tags/*"])
+            .args(["fetch", "--force", "--prune", "--quiet", "--", remote_url, "+refs/tags/*:refs/tags/*"])
             .output()
             .map_err(|e| format!("git fetch tags {remote_url}: {e}"))?;
         if !tag_fetch.status.success() {
@@ -540,7 +560,7 @@ fn fetch_into_mirror(real_git: &Path, dir: &Path, remote_url: &str, oid_hex: &st
     Ok(())
 }
 
-fn fetch_and_verify_commit(remote_url: &str, oid: GitOid, need_signed_tag: bool, opts: &PinOptions) -> Result<FetchedPin, String> {
+fn fetch_and_verify_commit(remote_url: &str, oid: GitOid, signers: Option<&Path>, need_signed_tag: bool, opts: &PinOptions) -> Result<FetchedPin, String> {
     let real_git = resolve_real_git()?;
     let oid_hex = oid.to_hex();
     let _tmp_guard: Option<TempDirGuard>;
@@ -552,7 +572,9 @@ fn fetch_and_verify_commit(remote_url: &str, oid: GitOid, need_signed_tag: bool,
         _lock_guard = Some(FileLock::acquire(&mirror_path)?);
         _tmp_guard = None;
         ensure_bare_repo(&real_git, &mirror_path, oid.format())?;
-        if !repo_has_commit(&real_git, &mirror_path, &oid_hex) {
+        // When verifying signed tags, ALWAYS refresh+prune tags so warm cache == cold run;
+        // when not verifying tags, skip network fetch if commit is already in the mirror.
+        if need_signed_tag || !repo_has_commit(&real_git, &mirror_path, &oid_hex) {
             fetch_into_mirror(&real_git, &mirror_path, remote_url, &oid_hex, need_signed_tag)?;
         }
     } else {
@@ -577,18 +599,8 @@ fn fetch_and_verify_commit(remote_url: &str, oid: GitOid, need_signed_tag: bool,
         return Ok(FetchedPin { digest, verified_tag: None, tag_error: None });
     }
 
-    match verify_signed_anchor_tag_for_commit(&mut repo, &commit_oid, digest, opts.allowed_signers.as_deref()) {
+    match verify_signed_anchor_tag_for_commit(&mut repo, &commit_oid, digest, signers) {
         Ok(tag) => Ok(FetchedPin { digest, verified_tag: Some(tag), tag_error: None }),
-        Err(_) if opts.cache_dir.is_some() => {
-            // Cached mirror may be missing a newly published tag; refresh tags once and re-verify.
-            drop(repo);
-            fetch_into_mirror(&real_git, &mirror_path, remote_url, &oid_hex, true)?;
-            let mut repo2 = GitRepo::open(Some(&mirror_path))?;
-            match verify_signed_anchor_tag_for_commit(&mut repo2, &commit_oid, digest, opts.allowed_signers.as_deref()) {
-                Ok(tag) => Ok(FetchedPin { digest, verified_tag: Some(tag), tag_error: None }),
-                Err(e) => Ok(FetchedPin { digest, verified_tag: None, tag_error: Some(e) }),
-            }
-        }
         Err(e) => Ok(FetchedPin { digest, verified_tag: None, tag_error: Some(e) }),
     }
 }
@@ -616,91 +628,175 @@ pub fn collect_workflow_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String>
 }
 
 /// Verify all workflow `uses:` pins and optional `.bolt.lock` entries.
+///
+/// When `lockfile` is present, `(repo, git_oid) -> blake3` entries in `.bolt.lock`
+/// automatically supply expected BLAKE3 digests for workflow `uses:` lines that omit
+/// inline `# blake3:` comments (keeping Dependabot `# vX.Y.Z` version comments clean).
+/// If a Dependabot PR bumps a third-party SHA to a new OID not yet in `.bolt.lock`,
+/// `check_pins` reports a missing-pin error rather than a false collision alarm.
 pub fn check_pins(workflow_files: &[PathBuf], lockfile: Option<&Path>, opts: &PinOptions) -> Result<PinCheckReport, String> {
-    let mut all_pins = Vec::new();
+    let mut workflow_pins = Vec::new();
     let mut files_scanned = 0usize;
     for wf in workflow_files {
-        all_pins.extend(parse_workflow_file(wf)?);
+        workflow_pins.extend(parse_workflow_file(wf)?);
         files_scanned += 1;
     }
+
+    let mut lock_pins = Vec::new();
+    let mut lock_map: BTreeMap<(String, GitOid), B3Digest> = BTreeMap::new();
     if let Some(lf) = lockfile {
-        all_pins.extend(parse_lockfile(lf)?);
+        lock_pins = parse_lockfile(lf)?;
+        for lp in &lock_pins {
+            if let (Some(oid), Some(b3)) = (lp.git_oid, lp.expected_blake3) {
+                lock_map.insert((lp.repo.clone(), oid), b3);
+            }
+        }
         files_scanned += 1;
     }
 
-    let mut errors = Vec::new();
+    // Deduplicate/group errors cleanly by `(repo, ref)` so repeated `uses:` lines don't spam output.
+    let mut pre_errors: BTreeMap<(String, String), (Vec<String>, String)> = BTreeMap::new();
     let mut unpinned = 0usize;
-    let mut to_fetch: Vec<(usize, String, GitOid, Option<B3Digest>, bool)> = Vec::new();
+    struct PendingCheck {
+        loc: String,
+        repo: String,
+        url: String,
+        oid: GitOid,
+        expected: Option<B3Digest>,
+        source_label: &'static str,
+        need_signed_tag: bool,
+    }
+    let mut pending: Vec<PendingCheck> = Vec::new();
+    let mut seen_lock_keys: BTreeSet<(String, GitOid)> = BTreeSet::new();
 
-    for (idx, pin) in all_pins.iter().enumerate() {
+    for pin in &workflow_pins {
+        let need_signed_tag = opts.requires_signed_tag(&pin.repo);
+        if opts.only_signed_tag_repos && !need_signed_tag {
+            continue;
+        }
+        let loc = format!("{}:{}", pin.source.display(), pin.line_no);
         let Some(oid) = pin.git_oid else {
             unpinned += 1;
             if !opts.allow_unpinned {
-                errors.push(format!(
-                    "{}:{}: unpinned floating ref `{}@{}` (pin a 40/64-hex commit SHA and `# blake3:<64-hex>` or `--verify-tags`)",
-                    pin.source.display(),
-                    pin.line_no,
-                    pin.repo,
-                    sanitize_for_tty(&pin.git_ref)
-                ));
+                let msg = format!("unpinned floating ref `{}@{}` (pin a 40/64-hex commit SHA)", pin.repo, sanitize_for_tty(&pin.git_ref));
+                pre_errors.entry((pin.repo.clone(), pin.git_ref.clone())).or_insert_with(|| (Vec::new(), msg)).0.push(loc);
             }
             continue;
         };
-        let need_signed_tag = opts.requires_signed_tag(&pin.repo);
-        if pin.expected_blake3.is_none() && !need_signed_tag {
+        let lock_dig = lock_map.get(&(pin.repo.clone(), oid)).copied();
+        if lock_dig.is_some() {
+            seen_lock_keys.insert((pin.repo.clone(), oid));
+        }
+        let expected = agree(pin.expected_blake3, lock_dig, |a, b| {
+            format!("{loc}: conflicting BLAKE3 pins for `{}@{}`: inline {} vs .bolt.lock {}", pin.repo, oid.to_hex(), to_hex(a), to_hex(b))
+        })?;
+        if expected.is_none() && !need_signed_tag {
             unpinned += 1;
             if !opts.allow_unpinned {
-                errors.push(format!(
-                    "{}:{}: missing `# blake3:<64-hex>` pin on `{}@{}` (run `git bolt pin-workflows --write` or pass `--verify-tags` / `--signed-tag-repo`)",
-                    pin.source.display(),
-                    pin.line_no,
-                    pin.repo,
-                    oid.to_hex()
-                ));
+                let msg = if lockfile.is_some() {
+                    format!(
+                        "MISSING PIN: no recorded BLAKE3 digest in `.bolt.lock` for `{}@{}` (if this is a routine version bump, inspect the commit and run `git bolt pin-workflows --lockfile .bolt.lock --write`)",
+                        pin.repo,
+                        oid.to_hex()
+                    )
+                } else {
+                    format!(
+                        "MISSING PIN: missing `# blake3:<64-hex>` pin (or `.bolt.lock` entry) on `{}@{}` (run `git bolt pin-workflows --lockfile .bolt.lock --write` or pass `--signed-tag-repo`)",
+                        pin.repo,
+                        oid.to_hex()
+                    )
+                };
+                pre_errors.entry((pin.repo.clone(), oid.to_hex())).or_insert_with(|| (Vec::new(), msg)).0.push(loc);
             }
             continue;
         }
+        let source_label = if need_signed_tag {
+            "signed tag"
+        } else if lock_dig.is_some() && pin.expected_blake3.is_none() {
+            ".bolt.lock"
+        } else {
+            "inline"
+        };
         let url = resolve_remote_url(&pin.repo, opts)?;
-        to_fetch.push((idx, url, oid, pin.expected_blake3, need_signed_tag));
+        pending.push(PendingCheck { loc, repo: pin.repo.clone(), url, oid, expected, source_label, need_signed_tag });
     }
 
-    if !errors.is_empty() {
-        return Err(errors.join("\n"));
+    // Also check standalone `.bolt.lock` entries not already covered by a workflow `uses:` line.
+    for lp in &lock_pins {
+        let need_signed_tag = opts.requires_signed_tag(&lp.repo);
+        if opts.only_signed_tag_repos && !need_signed_tag {
+            continue;
+        }
+        let Some(oid) = lp.git_oid else {
+            continue;
+        };
+        if seen_lock_keys.contains(&(lp.repo.clone(), oid)) {
+            continue;
+        }
+        let url = resolve_remote_url(&lp.repo, opts)?;
+        pending.push(PendingCheck {
+            loc: format!("{}:{}", lp.source.display(), lp.line_no),
+            repo: lp.repo.clone(),
+            url,
+            oid,
+            expected: lp.expected_blake3,
+            source_label: ".bolt.lock",
+            need_signed_tag,
+        });
     }
 
-    let mut computed: HashMap<(String, GitOid, bool), FetchedPin> = HashMap::new();
+    if !pre_errors.is_empty() {
+        let formatted: Vec<String> = pre_errors.into_values().map(|(locs, msg)| format!("{}: {msg}", locs.join(", "))).collect();
+        return Err(formatted.join("\n"));
+    }
+
+    let mut computed: HashMap<(String, GitOid, Option<PathBuf>, bool), FetchedPin> = HashMap::new();
+    let mut verify_errors: BTreeMap<(String, GitOid), (Vec<String>, String)> = BTreeMap::new();
+    let mut verified_lines: Vec<String> = Vec::new();
+    let mut verified_logged: BTreeSet<(String, GitOid)> = BTreeSet::new();
     let mut verified = 0usize;
-    for (idx, url, oid, expected_opt, need_signed_tag) in to_fetch {
-        let fetched = get_or_fetch_pin(&mut computed, &url, oid, need_signed_tag, opts)?;
+
+    for item in pending {
+        let signers = opts.signers_for_repo(&item.repo);
+        let fetched = get_or_fetch_pin(&mut computed, &item.url, item.oid, signers, item.need_signed_tag, opts)?;
         let observed = fetched.digest;
-        if let Some(expected) = expected_opt {
+        if let Some(expected) = item.expected {
             if observed != expected {
-                let pin = &all_pins[idx];
-                errors.push(format!(
-                    "{}:{}: PIN MISMATCH / POSSIBLE COLLISION on `{}@{}`: pinned blake3:{}, fetched blake3:{}",
-                    pin.source.display(),
-                    pin.line_no,
-                    pin.repo,
-                    oid.to_hex(),
+                let msg = format!(
+                    "PIN MISMATCH / POSSIBLE COLLISION on `{}@{}`: pinned blake3:{}, fetched blake3:{}",
+                    item.repo,
+                    item.oid.to_hex(),
                     to_hex(&expected),
                     to_hex(&observed),
-                ));
+                );
+                verify_errors.entry((item.repo, item.oid)).or_insert_with(|| (Vec::new(), msg)).0.push(item.loc);
                 continue;
             }
         }
+        let need_signed_tag = item.need_signed_tag;
         if let Err(tag_err) = fetched.check_signed_tag(need_signed_tag) {
-            let pin = &all_pins[idx];
-            errors.push(format!("{}:{}: SIGNED TAG VERIFICATION FAILED on `{}@{}`: {tag_err}", pin.source.display(), pin.line_no, pin.repo, oid.to_hex()));
+            let msg = format!("SIGNED TAG VERIFICATION FAILED on `{}@{}`: {tag_err}", item.repo, item.oid.to_hex());
+            verify_errors.entry((item.repo, item.oid)).or_insert_with(|| (Vec::new(), msg)).0.push(item.loc);
             continue;
         }
         verified += 1;
+        if verified_logged.insert((item.repo.clone(), item.oid)) {
+            let oid_hex = item.oid.to_hex();
+            let b3_hex = to_hex(&observed);
+            let via = match &fetched.verified_tag {
+                Some(t) => format!("tag {t}"),
+                None => item.source_label.to_owned(),
+            };
+            verified_lines.push(format!("  OK {}@{} <- {via} [blake3:{}...]", item.repo, &oid_hex[..12], &b3_hex[..12]));
+        }
     }
 
-    if !errors.is_empty() {
-        return Err(errors.join("\n"));
+    if !verify_errors.is_empty() {
+        let formatted: Vec<String> = verify_errors.into_values().map(|(locs, msg)| format!("{}: {msg}", locs.join(", "))).collect();
+        return Err(formatted.join("\n"));
     }
 
-    Ok(PinCheckReport { files_scanned, pins_verified: verified, pins_unpinned: unpinned, unique_commits_fetched: computed.len() })
+    Ok(PinCheckReport { files_scanned, pins_verified: verified, pins_unpinned: unpinned, unique_commits_checked: computed.len(), verified_lines })
 }
 
 fn rewrite_uses_line_with_blake3(line: &str, expected: Option<B3Digest>, observed: B3Digest, allow_update: bool) -> Result<(String, bool), String> {
@@ -722,10 +818,36 @@ fn rewrite_uses_line_with_blake3(line: &str, expected: Option<B3Digest>, observe
     Ok((updated, true))
 }
 
+/// Remove any inline `blake3:<64-hex>` token from a workflow `uses:` line when
+/// migrating a repo to publisher-signed tag verification (`--signed-tag-repo`).
+fn strip_inline_blake3_token(line: &str, prev: B3Digest) -> (String, bool) {
+    let needle = format!("blake3:{}", to_hex(&prev));
+    if !line.contains(&needle) {
+        return (line.to_owned(), false);
+    }
+    let stripped = line.replacen(&needle, "", 1);
+    let cleaned = if let Some(hash_idx) = stripped.rfind('#') {
+        let after = stripped[hash_idx + 1..].trim();
+        if after.is_empty() {
+            stripped[..hash_idx].trim_end_matches([' ', '\t']).to_owned()
+        } else {
+            format!("{}# {after}", stripped[..hash_idx].trim_end_matches([' ', '\t']).to_owned() + " ")
+        }
+    } else {
+        stripped.trim_end_matches([' ', '\t']).to_owned()
+    };
+    (cleaned, true)
+}
+
 /// Compute canonical BLAKE3 digests for every SHA-pinned `uses:` line across `workflow_files`
 /// and optionally rewrite the files atomically in-place (`write = true`).
+///
+/// Repos verified via `--signed-tag-repo` / `--verify-tags` are verified against their
+/// publisher-signed `Bolt-Commit` tags, never receive new inline `# blake3:` comments,
+/// and have any existing inline `blake3:<64-hex>` token stripped cleanly so Dependabot
+/// bumps stay friction-free.
 pub fn pin_workflow_files(workflow_files: &[PathBuf], write: bool, allow_update: bool, opts: &PinOptions) -> Result<(usize, usize), String> {
-    let mut computed: HashMap<(String, GitOid, bool), FetchedPin> = HashMap::new();
+    let mut computed: HashMap<(String, GitOid, Option<PathBuf>, bool), FetchedPin> = HashMap::new();
     let mut total_updated = 0usize;
     let mut total_pins = 0usize;
 
@@ -754,9 +876,25 @@ pub fn pin_workflow_files(workflow_files: &[PathBuf], write: bool, allow_update:
             total_pins += 1;
             let url = resolve_remote_url(&pin.repo, opts)?;
             let need_signed_tag = opts.requires_signed_tag(&pin.repo);
-            let fetched = get_or_fetch_pin(&mut computed, &url, oid, need_signed_tag, opts)?;
+            let signers = opts.signers_for_repo(&pin.repo);
+            let fetched = get_or_fetch_pin(&mut computed, &url, oid, signers, need_signed_tag, opts)?;
             if let Err(tag_err) = fetched.check_signed_tag(need_signed_tag) {
-                return Err(format!("{}:{lineno}: refusing to write pin for `{}@{}`: {tag_err}", wf.display(), pin.repo, oid.to_hex()));
+                return Err(format!("{}:{lineno}: refusing to pin `{}@{}`: {tag_err}", wf.display(), pin.repo, oid.to_hex()));
+            }
+            if need_signed_tag {
+                // Keep workflow line free of inline `# blake3:` so Dependabot bumps stay clean;
+                // strip any existing redundant inline `blake3:` token if present.
+                if let Some(prev) = pin.expected_blake3 {
+                    let (new_line, changed) = strip_inline_blake3_token(line, prev);
+                    if changed {
+                        file_changed = true;
+                        total_updated += 1;
+                    }
+                    out_lines.push(new_line);
+                } else {
+                    out_lines.push(line.to_owned());
+                }
+                continue;
             }
             let observed = fetched.digest;
             let (new_line, changed) =
@@ -775,6 +913,93 @@ pub fn pin_workflow_files(workflow_files: &[PathBuf], write: bool, allow_update:
             }
             atomic_write_new_file(wf, false, |w| w.write_all(new_content.as_bytes()).map_err(|e| format!("write workflow {}: {e}", wf.display())))?;
         }
+    }
+
+    Ok((total_updated, total_pins))
+}
+
+/// Record canonical BLAKE3 digests for all non-signed-tag SHA-pinned workflow `uses:` lines
+/// into a Dependabot-safe `.bolt.lock` file (leaving workflow YAML comments untouched).
+/// Repos configured under `--signed-tag-repo` / `--verify-tags` are verified via their
+/// signed tags and omitted from `.bolt.lock`.
+pub fn pin_workflows_to_lockfile(
+    workflow_files: &[PathBuf],
+    lockfile: &Path,
+    write: bool,
+    allow_update: bool,
+    opts: &PinOptions,
+) -> Result<(usize, usize), String> {
+    let mut entries: BTreeMap<(String, GitOid), B3Digest> = BTreeMap::new();
+    if fs::symlink_metadata(lockfile).is_ok() {
+        for lp in parse_lockfile(lockfile)? {
+            if let (Some(oid), Some(b3)) = (lp.git_oid, lp.expected_blake3) {
+                entries.insert((lp.repo, oid), b3);
+            }
+        }
+    }
+
+    let mut computed: HashMap<(String, GitOid, Option<PathBuf>, bool), FetchedPin> = HashMap::new();
+    let mut total_pins = 0usize;
+    let mut total_updated = 0usize;
+
+    for wf in workflow_files {
+        for pin in parse_workflow_file(wf)? {
+            let Some(oid) = pin.git_oid else {
+                continue;
+            };
+            total_pins += 1;
+            let url = resolve_remote_url(&pin.repo, opts)?;
+            let need_signed_tag = opts.requires_signed_tag(&pin.repo);
+            let signers = opts.signers_for_repo(&pin.repo);
+            let fetched = get_or_fetch_pin(&mut computed, &url, oid, signers, need_signed_tag, opts)?;
+            if let Err(tag_err) = fetched.check_signed_tag(need_signed_tag) {
+                return Err(format!("{}:{}: refusing to pin `{}@{}`: {tag_err}", pin.source.display(), pin.line_no, pin.repo, oid.to_hex()));
+            }
+            if need_signed_tag {
+                continue;
+            }
+            if let Some(inline_b3) = pin.expected_blake3 {
+                if inline_b3 != fetched.digest {
+                    return Err(format!(
+                        "{}:{}: conflicting inline `# blake3:{}` differs from fetched `{}` (remove the stale inline comment before writing `.bolt.lock`)",
+                        pin.source.display(),
+                        pin.line_no,
+                        to_hex(&inline_b3),
+                        to_hex(&fetched.digest)
+                    ));
+                }
+            }
+            let key = (pin.repo.clone(), oid);
+            if let Some(&prev) = entries.get(&key) {
+                if prev != fetched.digest {
+                    if !allow_update {
+                        return Err(format!(
+                            "{}: refusing to overwrite mismatched existing lockfile entry for `{}@{}` (recorded {}, observed {}; pass --update to override)",
+                            lockfile.display(),
+                            pin.repo,
+                            oid.to_hex(),
+                            to_hex(&prev),
+                            to_hex(&fetched.digest)
+                        ));
+                    }
+                    entries.insert(key, fetched.digest);
+                    total_updated += 1;
+                }
+            } else {
+                entries.insert(key, fetched.digest);
+                total_updated += 1;
+            }
+        }
+    }
+
+    if write && (total_updated > 0 || fs::symlink_metadata(lockfile).is_err()) {
+        atomic_write_new_file(lockfile, false, |w| {
+            writeln!(w, "{LOCKFILE_HEADER}").map_err(|e| format!("write lockfile header: {e}"))?;
+            for ((repo, oid), b3) in &entries {
+                writeln!(w, "{repo}\t{}\t{}", oid.to_hex(), to_hex(b3)).map_err(|e| format!("write lockfile entry: {e}"))?;
+            }
+            Ok(())
+        })?;
     }
 
     Ok((total_updated, total_pins))

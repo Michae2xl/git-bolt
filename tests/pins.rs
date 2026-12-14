@@ -409,5 +409,87 @@ fn check_pins_verifies_publisher_signed_tags_dependabot_bumps_and_bare_mirror_ca
     let bad_untagged = bolt(&consumer, &home, &["check-pins", "--verify-tags", "--allowed-signers", allowed.to_str().unwrap(), "--map", &map_pub]);
     assert!(!bad_untagged.status.success(), "untagged commit must fail closed under --verify-tags");
 
+    // 6. Live-trial friction fixes (#113 @smk762):
+    //    (a) Unsigned decoy tag with conflicting Bolt-Commit MUST NOT DoS valid signed tag!
+    git_ok(&pub_work, &home, &["tag", "-a", "aaa-decoy", "-m", &format!("decoy\n\nBolt-Commit: blake3:{}", "0".repeat(64)), &sha2]);
+    git_ok(&pub_work, &home, &["push", "--tags", "--force", "--quiet", pub_bare.to_str().unwrap()]);
+    //    (b) Clean Dependabot workflow (no inline `# blake3:` on either signed-tag repo or third-party action!)
+    fs::write(
+        &wf,
+        format!(
+            "jobs:\n  ci:\n    uses: org/shared-ci/.github/workflows/ci.yml@{sha2} # v1.0.1\n  steps:\n    - uses: thirdparty/checkout@{tp_sha} # v4.1.0\n"
+        ),
+    )
+    .unwrap();
+    //    (c) `--only-signed-tag-repos` strictly checks `org/shared-ci` (with per-repo signers syntax `repo=path`)
+    //        while skipping unpinned third-party actions cleanly!
+    let per_repo_arg = format!("org/shared-ci={}", allowed.to_str().unwrap());
+    let only_ok = bolt(
+        &consumer,
+        &home,
+        &[
+            "check-pins",
+            "--signed-tag-repo",
+            &per_repo_arg,
+            "--only-signed-tag-repos",
+            "--cache-dir",
+            cache_dir.to_str().unwrap(),
+            "--map",
+            &map_pub,
+            "--map",
+            &map_tp,
+        ],
+    );
+    assert!(only_ok.status.success(), "decoy-tag immunity + per-repo signer + --only-signed-tag-repos failed: {}", String::from_utf8_lossy(&only_ok.stderr));
+    let only_out = String::from_utf8_lossy(&only_ok.stdout);
+    assert!(only_out.contains("OK org/shared-ci@") && only_out.contains("tag v1.0.1"), "expected audit line with tag name, got: {only_out}");
+
+    //    (d) `pin-workflows --lockfile .bolt.lock --write` records ONLY third-party actions into `.bolt.lock`
+    //        (skips `--signed-tag-repo` and leaves workflow YAML `# v4.1.0` comment untouched for Dependabot!).
+    let lock_path = consumer.join(".bolt.lock");
+    let pin_lock = bolt(
+        &consumer,
+        &home,
+        &["pin-workflows", "--lockfile", lock_path.to_str().unwrap(), "--write", "--signed-tag-repo", &per_repo_arg, "--map", &map_pub, "--map", &map_tp],
+    );
+    assert!(pin_lock.status.success(), "pin-workflows --lockfile failed: {}", String::from_utf8_lossy(&pin_lock.stderr));
+    let lock_txt = fs::read_to_string(&lock_path).unwrap();
+    assert!(lock_txt.contains(&format!("thirdparty/checkout\t{tp_sha}\t{tp_b3}")), "lockfile missing thirdparty pin: {lock_txt}");
+    assert!(!lock_txt.contains("org/shared-ci"), "signed-tag repo must be omitted from .bolt.lock: {lock_txt}");
+    assert!(!fs::read_to_string(&wf).unwrap().contains("blake3:"), "workflow YAML must stay free of inline blake3: comments");
+
+    //    (e) Full `check-pins` verifies BOTH signed-tag repo AND `.bolt.lock`-backed third-party action!
+    let full_ok = bolt(
+        &consumer,
+        &home,
+        &["check-pins", "--signed-tag-repo", &per_repo_arg, "--cache-dir", cache_dir.to_str().unwrap(), "--map", &map_pub, "--map", &map_tp],
+    );
+    assert!(full_ok.status.success(), "lockfile+signed-tag check-pins failed: {}", String::from_utf8_lossy(&full_ok.stderr));
+
+    //    (f) Dependabot bumps third-party action to a new SHA not yet in `.bolt.lock`:
+    //        MUST report `MISSING PIN` (NOT false `POSSIBLE COLLISION`!).
+    let new_sha = "1".repeat(40);
+    fs::write(
+        &wf,
+        format!(
+            "jobs:\n  ci:\n    uses: org/shared-ci/.github/workflows/ci.yml@{sha2} # v1.0.1\n  steps:\n    - uses: thirdparty/checkout@{new_sha} # v7.0.1\n"
+        ),
+    )
+    .unwrap();
+    let bump_missing = bolt(&consumer, &home, &["check-pins", "--signed-tag-repo", &per_repo_arg, "--map", &map_pub, "--map", &map_tp]);
+    assert!(!bump_missing.status.success());
+    let bump_err = String::from_utf8_lossy(&bump_missing.stderr);
+    assert!(
+        bump_err.contains("MISSING PIN") && !bump_err.contains("POSSIBLE COLLISION"),
+        "expected MISSING PIN without false collision alarm, got: {bump_err}"
+    );
+
+    //    (g) Warm `--cache-dir` MUST detect a deleted upstream signed tag (tags pruned on every check!).
+    fs::write(&wf, format!("jobs:\n  ci:\n    uses: org/shared-ci/.github/workflows/ci.yml@{sha2} # v1.0.1\n")).unwrap();
+    git_ok(&pub_bare, &home, &["tag", "-d", "v1.0.1"]);
+    let deleted_tag_res =
+        bolt(&consumer, &home, &["check-pins", "--signed-tag-repo", &per_repo_arg, "--cache-dir", cache_dir.to_str().unwrap(), "--map", &map_pub]);
+    assert!(!deleted_tag_res.status.success(), "warm --cache-dir MUST fail when upstream signed tag is deleted!");
+
     let _ = fs::remove_dir_all(&root);
 }

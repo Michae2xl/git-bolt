@@ -70,20 +70,12 @@ With `git bolt tag -s v1.4.0`:
 - **One signed tag protects every plain commit below it** — whether created on GitHub's web UI, Squash, Rebase-and-merge, Merge Queue, bots, cloud coding agents, or old Git.
 - Verifying with `git bolt tag --verify v1.4.0 --verify-sig` checks the cryptographic tag signature, confirms the tag ref name matches the signed `tag` line inside the tag object, and recomputes `b3_commit` over every file, folder, and ancestor commit back to root.
 
-#### 2. Inline `# blake3:<64-hex>` & `.bolt.lock` Pin Verification (`git bolt check-pins`) — for GitHub Actions `uses:` pins, submodules & external repos
-Teams already paste 40-character SHA-1 pins into `.github/workflows/*.yml`, `.gitmodules`, and manifests. With `git bolt pin-workflows --write`, you record the canonical BLAKE3 hash right beside the SHA-1:
+#### 2. Publisher-signed tag pins, `.bolt.lock`, & inline `# blake3:<64-hex>` (`git bolt check-pins`) — for GitHub Actions `uses:` pins, submodules & external repos
+Teams already paste 40-character SHA-1 pins into `.github/workflows/*.yml`, `.gitmodules`, and manifests. `git bolt check-pins` verifies them under **`permissions: contents: read` only** using three composable options:
 
-```yaml
-uses: my-org/shared-workflows/.github/workflows/ci.yml@a1b2c3d4... # blake3:7e52ee29...
-uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.2.2 blake3:...
-```
-
-*(For submodules or multiple external repo pins, a small checked-in `.bolt.lock` file — like `Cargo.lock` or `go.sum` — avoids per-commit merge conflicts.)*
-
-A **read-only** CI check (`permissions: contents: read` — zero `contents: write`, zero local developer install):
-- Runs `git-bolt check-pins` on PRs, pushes, and schedules,
-- Fetches each pinned `owner/repo@<sha1>` (and hashes checked-out `_actions/` trees on disk),
-- Fails closed if the canonical BLAKE3 hash disagrees with `# blake3:<64-hex>` or `.bolt.lock`.
+- **Publisher-signed tags (`--signed-tag-repo <owner/repo>[=<allowed_signers>]`, `--only-signed-tag-repos`, `--verify-tags`, `--allowed-signers <path>`):** Resolves the publisher's signed `Bolt-Commit: blake3:<64-hex>` tag pointing at the pinned SHA and verifies its signature + full `b3_commit` — zero consumer-side TOFU and 100% compatible with automatic Dependabot SHA bumps.
+- **Dependabot-safe `.bolt.lock` (`git bolt pin-workflows --lockfile .bolt.lock --write`):** Keeps workflow YAML `# v4.2.2` comments untouched for Dependabot and stores third-party `(repo, sha) -> blake3` digests in `.bolt.lock` (so routine Dependabot bumps report `MISSING PIN` instead of a false collision alarm).
+- **Bare-mirror CI cache (`--cache-dir <dir>` / `$GIT_BOLT_PIN_CACHE`):** Avoids redundant full clones across CI runs while refreshing/pruning `refs/tags/*` and recomputing BLAKE3 digests from raw objects on every check.
 
 ---
 

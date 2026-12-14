@@ -22,14 +22,16 @@ keeping per-commit `bolt-*` header stamping available as an optional advanced mo
   `git tag -s` (one hardware-key tap, plain SemVer tag names, optional `--digest-name`),
   with `git bolt tag --verify <tag> --verify-sig` verifying the cryptographic signature,
   tag-rename binding, and full plain-commit BLAKE3 history.
-- **Read-only GitHub Actions & `.bolt.lock` pin verification (`#120`, `#122`, `#123`, `#126`):**
-  `git bolt pin-workflows --write` and `git bolt check-pins` verify inline
-  `# blake3:<64-hex>` pins, publisher-signed `Bolt-Commit` tags (`--verify-tags`,
-  `--signed-tag-repo <owner/repo>`, `--allowed-signers <path>` — zero TOFU and compatible
-  with Dependabot SHA bumps), and `# git-bolt-pins-v1` `.bolt.lock` files under
-  `permissions: contents: read`, with optional bare-mirror caching (`--cache-dir` /
-  `$GIT_BOLT_PIN_CACHE`), slug-only `.bolt.lock` defaults (`--allow-custom-remotes` /
-  `--map` opt-in for raw URLs), and block-scalar-aware fail-closed YAML `uses:` parsing.
+- **Read-only GitHub Actions & `.bolt.lock` pin verification (`#120`, `#122`, `#123`, `#126`, `#128`, `#129`):**
+  `git bolt pin-workflows --lockfile .bolt.lock --write` and `git bolt check-pins` verify
+  publisher-signed `Bolt-Commit` tags (`--verify-tags`, `--signed-tag-repo <owner/repo>[=<signers>]`,
+  `--only-signed-tag-repos`, `--allowed-signers <path>` — zero TOFU, per-repo signer isolation,
+  unsigned-decoy immunity, and automatic Dependabot SHA bumps), Dependabot-safe `.bolt.lock`
+  workflow lookup (`MISSING PIN` vs `POSSIBLE COLLISION`), and inline `# blake3:<64-hex>` pins
+  under `permissions: contents: read`, with tag-pruning bare-mirror caching (`--cache-dir` /
+  `$GIT_BOLT_PIN_CACHE`), grouped error output + per-pin verified audit lines, slug-only
+  `.bolt.lock` defaults (`--allow-custom-remotes` / `--map` opt-in), and block-scalar-aware
+  fail-closed YAML `uses:` parsing.
 - **Unified audit, safe fetch wrapper, and background watcher (`#121`, `#122`, `#123`, `#126`):**
   `git bolt audit`, `git bolt fetch` (hardened against repo-redirection flags and env),
   and `git bolt watch` (polling both `git_dir` and linked-worktree `common_dir` and

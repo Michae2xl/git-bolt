@@ -9,7 +9,7 @@ use git_bolt::hooks::{
     run_reference_transaction_hook, set_missing_policy,
 };
 use git_bolt::notebook::{Notebook, scan_repo_to_path};
-use git_bolt::pins::{PinOptions, check_pins, collect_workflow_files, pin_workflow_files};
+use git_bolt::pins::{PinOptions, check_pins, collect_workflow_files, pin_workflow_files, pin_workflows_to_lockfile};
 use git_bolt::watch::{check_repo_once, resolve_alert_log_path, watch_repos};
 use std::env;
 use std::path::PathBuf;
@@ -73,13 +73,13 @@ fn subcommand_help(cmd: &str) -> Option<String> {
             "usage: git bolt scan [--notebook <path>] [--no-shallow] [--read-only]\n\nRead-only scan of every reachable commit, tree, and blob against your local append-only BLAKE3 notebook (never edits Git objects or config).\n"
         }
         "check-pins" => {
-            "usage: git bolt check-pins [<path>...] [--lockfile <path>] [--allow-unpinned] [--verify-tags] [--signed-tag-repo <owner/repo>] [--allowed-signers <path>] [--cache-dir <dir>] [--allow-custom-remotes] [--github-base <url>] [--map <slug>=<url>]\n\nRead-only verification of `# blake3:<64-hex>` pins, publisher-signed `Bolt-Commit` tags, and `.bolt.lock` entries against fetched canonical BLAKE3 digests.\n"
+            "usage: git bolt check-pins [<path>...] [--lockfile <path>] [--allow-unpinned] [--verify-tags] [--signed-tag-repo <owner/repo>[=<signers>]] [--only-signed-tag-repos] [--allowed-signers <path>] [--cache-dir <dir>] [--allow-custom-remotes] [--github-base <url>] [--map <slug>=<url>]\n\nRead-only verification of `.bolt.lock`, inline `# blake3:<64-hex>` pins, and publisher-signed `Bolt-Commit` tags against canonical BLAKE3 digests.\n"
         }
         "pin-workflows" => {
-            "usage: git bolt pin-workflows [<path>...] [--write] [--update] [--verify-tags] [--signed-tag-repo <owner/repo>] [--allowed-signers <path>] [--cache-dir <dir>] [--allow-custom-remotes] [--github-base <url>] [--map <slug>=<url>]\n\nCompute canonical BLAKE3 digests for SHA-pinned `uses:` lines in GitHub Actions workflows and optionally write `# blake3:<64-hex>` comments in place.\n"
+            "usage: git bolt pin-workflows [<path>...] [--lockfile <path>] [--write] [--update] [--verify-tags] [--signed-tag-repo <owner/repo>[=<signers>]] [--allowed-signers <path>] [--cache-dir <dir>] [--allow-custom-remotes] [--github-base <url>] [--map <slug>=<url>]\n\nCompute canonical BLAKE3 digests for SHA-pinned `uses:` lines and write them to `.bolt.lock` (`--lockfile`, Dependabot-safe) or inline `# blake3:<64-hex>` comments (skipping signed-tag repos).\n"
         }
         "audit" => {
-            "usage: git bolt audit [--notebook <path>] [--no-shallow] [--read-only] [--verify-sig] [--skip-pins] [--allow-unpinned] [--verify-tags] [--signed-tag-repo <owner/repo>] [--allowed-signers <path>] [--cache-dir <dir>] [--allow-custom-remotes] [--github-base <url>] [--map <slug>=<url>]\n\nRun all zero-mutation v2.0 checks in one pass: local notebook scan + BLAKE3-anchored tags + workflow/`.bolt.lock` pins.\n"
+            "usage: git bolt audit [--notebook <path>] [--no-shallow] [--read-only] [--verify-sig] [--skip-pins] [--allow-unpinned] [--verify-tags] [--signed-tag-repo <owner/repo>[=<signers>]] [--only-signed-tag-repos] [--allowed-signers <path>] [--cache-dir <dir>] [--allow-custom-remotes] [--github-base <url>] [--map <slug>=<url>]\n\nRun all zero-mutation v2.0 checks in one pass: local notebook scan + BLAKE3-anchored tags + workflow/`.bolt.lock` pins.\n"
         }
         "fetch" => {
             "usage: git bolt fetch [--notebook <path>] [--read-only] [--verify-sig] [--] [<git-fetch-args>...]\n\nRun stock `git fetch` (works on any Git version, zero hooks) and immediately verify fetched refs against your notebook and anchored tags.\n"
@@ -116,8 +116,20 @@ fn parse_pin_option(arg: &str, it: &mut std::slice::Iter<'_, String>, opts: &mut
             Ok(true)
         }
         "--signed-tag-repo" => {
-            let repo = it.next().ok_or("--signed-tag-repo requires `<owner/repo>`")?;
-            opts.signed_tag_repos.insert(repo.clone());
+            let raw = it.next().ok_or("--signed-tag-repo requires `<owner/repo>` or `<owner/repo>=<allowed_signers_path>`")?;
+            if let Some((repo, signers)) = raw.split_once('=') {
+                if repo.is_empty() || signers.is_empty() {
+                    return Err(format!("invalid --signed-tag-repo {raw:?} (expected `<owner/repo>=<path>`)"));
+                }
+                opts.signed_tag_repos.insert(repo.to_owned());
+                opts.signed_tag_signers.insert(repo.to_owned(), PathBuf::from(signers));
+            } else {
+                opts.signed_tag_repos.insert(raw.clone());
+            }
+            Ok(true)
+        }
+        "--only-signed-tag-repos" => {
+            opts.only_signed_tag_repos = true;
             Ok(true)
         }
         "--allowed-signers" => {
@@ -487,15 +499,19 @@ fn cmd_check_pins(args: &[String]) -> Result<(), String> {
         return Err("no workflow files or `.bolt.lock` found (pass workflow path(s) or `--lockfile <path>`)".into());
     }
     let report = check_pins(&wf_files, lockfile.as_deref(), &opts)?;
+    for line in &report.verified_lines {
+        println!("{line}");
+    }
     println!(
-        "git-bolt check-pins: {} file(s) scanned, {} pin(s) verified ({} unpinned, {} unique remote commit(s) fetched)",
-        report.files_scanned, report.pins_verified, report.pins_unpinned, report.unique_commits_fetched
+        "git-bolt check-pins: {} file(s) scanned, {} pin(s) verified ({} unpinned, {} unique remote commit(s) checked)",
+        report.files_scanned, report.pins_verified, report.pins_unpinned, report.unique_commits_checked
     );
     Ok(())
 }
 
 fn cmd_pin_workflows(args: &[String]) -> Result<(), String> {
     let mut paths: Vec<PathBuf> = Vec::new();
+    let mut lockfile: Option<PathBuf> = None;
     let mut write = false;
     let mut update = false;
     let mut opts = PinOptions::default();
@@ -506,6 +522,7 @@ fn cmd_pin_workflows(args: &[String]) -> Result<(), String> {
                 print!("{}", subcommand_help("pin-workflows").unwrap());
                 return Ok(());
             }
+            "--lockfile" => lockfile = Some(PathBuf::from(it.next().ok_or("--lockfile requires a file path")?)),
             "--write" => write = true,
             "--update" => update = true,
             other if parse_pin_option(other, &mut it, &mut opts, false)? => {}
@@ -517,9 +534,14 @@ fn cmd_pin_workflows(args: &[String]) -> Result<(), String> {
     if wf_files.is_empty() {
         return Err("no workflow files found (pass path(s) or run inside a repo with `.github/workflows`)".into());
     }
-    let (updated, total) = pin_workflow_files(&wf_files, write, update, &opts)?;
+    let (updated, total) = if let Some(lf) = &lockfile {
+        pin_workflows_to_lockfile(&wf_files, lf, write, update, &opts)?
+    } else {
+        pin_workflow_files(&wf_files, write, update, &opts)?
+    };
     let verb = if write { "updated" } else { "would update (pass --write to apply)" };
-    println!("git-bolt pin-workflows: {total} SHA-pinned `uses:` line(s) inspected; {updated} {verb}");
+    let target = lockfile.as_ref().map_or_else(|| "inline".to_owned(), |p| p.display().to_string());
+    println!("git-bolt pin-workflows ({target}): {total} SHA-pinned `uses:` line(s) inspected; {updated} {verb}");
     Ok(())
 }
 

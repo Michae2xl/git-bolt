@@ -149,6 +149,65 @@ pub fn create_anchor_tag(repo: &mut GitRepo, name: &str, rev: &str, opts: &Ancho
 /// of its target commit and ancestry.
 ///
 /// Security checks:
+/// Format `git verify-tag` failure output so the actual failure cause leads
+/// (Git SSH verification often prints `Good "git" signature...` before `No principal matched.`).
+fn format_verify_tag_failure(bare: &str, stderr: &str) -> String {
+    let trimmed = stderr.trim();
+    if trimmed.contains("No principal matched") {
+        return format!("unauthorized signer (No principal matched) for {:?}: {}", sanitize_for_tty(bare), trimmed.replace('\n', " | "));
+    }
+    if trimmed.contains("no signature found") {
+        return format!("unsigned tag {:?} (no signature found)", sanitize_for_tty(bare));
+    }
+    format!("git verify-tag failed for {:?}: {}", sanitize_for_tty(bare), trimmed.replace('\n', " | "))
+}
+
+/// Extract an optional signer principal/identity hint from `git verify-tag` stderr for audit logs.
+fn extract_signer_hint(stderr: &str) -> Option<String> {
+    for line in stderr.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("Good \"git\" signature for ") {
+            let principal = rest.split(" with ").next().unwrap_or(rest).trim();
+            if !principal.is_empty() {
+                return Some(sanitize_for_tty(principal));
+            }
+        }
+        if let Some(rest) = t.strip_prefix("gpg: Good signature from ") {
+            let principal = rest.trim().trim_matches('"');
+            if !principal.is_empty() {
+                return Some(sanitize_for_tty(principal));
+            }
+        }
+    }
+    None
+}
+
+/// Run `git verify-tag` on an exact immutable tag OID (preventing mutable-ref TOCTOU).
+fn run_verify_tag_oid(repo: &GitRepo, ref_oid: &GitOid, bare: &str, allowed_signers: Option<&std::path::Path>) -> Result<Option<String>, String> {
+    let ref_oid_hex = ref_oid.to_hex();
+    let sig_out = if let Some(signers) = allowed_signers {
+        let canon = std::fs::canonicalize(signers).map_err(|e| format!("resolve allowed_signers {}: {e}", signers.display()))?;
+        let raw_s = canon.to_string_lossy();
+        #[cfg(windows)]
+        let path_s: std::borrow::Cow<'_, str> = if let Some(unc) = raw_s.strip_prefix(r"\\?\UNC\") {
+            std::borrow::Cow::Owned(format!(r"\\{unc}"))
+        } else {
+            std::borrow::Cow::Borrowed(raw_s.strip_prefix(r"\\?\").unwrap_or(&raw_s))
+        };
+        #[cfg(not(windows))]
+        let path_s = raw_s;
+        let cfg_val = format!("gpg.ssh.allowedSignersFile={path_s}");
+        repo.run_output(["-c", "gpg.format=ssh", "-c", &cfg_val, "verify-tag", "--", &ref_oid_hex])?
+    } else {
+        repo.run_output(["verify-tag", "--", &ref_oid_hex])?
+    };
+    let stderr = String::from_utf8_lossy(&sig_out.stderr);
+    if !sig_out.status.success() {
+        return Err(format_verify_tag_failure(bare, &stderr));
+    }
+    Ok(extract_signer_hint(&stderr))
+}
+
 /// Verify an anchor tag with an optional explicit SSH `allowed_signers` file.
 ///
 /// When `allowed_signers` is `Some(path)`, `git verify-tag` runs with
@@ -175,27 +234,7 @@ pub fn verify_anchor_tag_with_signers(
         if obj_kind != ObjKind::Tag {
             return Err(format!("tag {:?} is lightweight (not a signed tag object)", sanitize_for_tty(bare)));
         }
-        // Verify the exact resolved immutable tag OID (not the mutable ref name) to prevent TOCTOU.
-        let ref_oid_hex = ref_oid.to_hex();
-        let sig_out = if let Some(signers) = allowed_signers {
-            let canon = std::fs::canonicalize(signers).map_err(|e| format!("resolve allowed_signers {}: {e}", signers.display()))?;
-            let raw_s = canon.to_string_lossy();
-            #[cfg(windows)]
-            let path_s: std::borrow::Cow<'_, str> = if let Some(unc) = raw_s.strip_prefix(r"\\?\UNC\") {
-                std::borrow::Cow::Owned(format!(r"\\{unc}"))
-            } else {
-                std::borrow::Cow::Borrowed(raw_s.strip_prefix(r"\\?\").unwrap_or(&raw_s))
-            };
-            #[cfg(not(windows))]
-            let path_s = raw_s;
-            let cfg_val = format!("gpg.ssh.allowedSignersFile={path_s}");
-            repo.run_output(["-c", "gpg.format=ssh", "-c", &cfg_val, "verify-tag", "--", &ref_oid_hex])?
-        } else {
-            repo.run_output(["verify-tag", "--", &ref_oid_hex])?
-        };
-        if !sig_out.status.success() {
-            return Err(format!("git verify-tag failed for {:?}: {}", sanitize_for_tty(bare), String::from_utf8_lossy(&sig_out.stderr).trim()));
-        }
+        let _ = run_verify_tag_oid(repo, &ref_oid, bare, allowed_signers)?;
     }
 
     let body_digest = if obj_kind == ObjKind::Tag {
@@ -246,10 +285,13 @@ pub fn verify_anchor_tag(repo: &mut GitRepo, tag: &str, verify_sig: bool, requir
 /// anchor tag in `repo` whose peeled target commit is `commit_oid` and whose signed
 /// BLAKE3 digest equals `observed_digest`.
 ///
-/// Fails closed immediately if *any* tag pointing to `commit_oid` carries a conflicting
-/// BLAKE3 digest, or if no tag pointing to `commit_oid` passes cryptographic signature
-/// verification. Unsigned floating tags (such as `v1`) pointing to the same commit are
-/// tolerated as long as at least one valid signed anchor tag (such as `v1.4.0`) verifies.
+/// Only tags signed by an authorized key (`allowed_signers` or configured keyring) are
+/// authoritative: unsigned floating tags (`v1`) or unauthorized decoy tags cannot DoS
+/// verification as long as at least one valid authorized `Bolt-Commit` tag verifies.
+/// Any *authorized-signer* tag whose `Bolt-Commit` disagrees with `observed_digest`
+/// fails closed immediately.
+///
+/// On success, returns a human-readable audit label (`"v0.2.0 (release@...)"` or `"v0.2.0"`).
 pub fn verify_signed_anchor_tag_for_commit(
     repo: &mut GitRepo,
     commit_oid: &GitOid,
@@ -257,8 +299,9 @@ pub fn verify_signed_anchor_tag_for_commit(
     allowed_signers: Option<&std::path::Path>,
 ) -> Result<String, String> {
     let tags = repo.for_each_ref_oid(Some("refs/tags"))?;
-    let mut verified_tag: Option<String> = None;
+    let mut verified_label: Option<String> = None;
     let mut candidate_errors: Vec<String> = Vec::new();
+    let mut unsigned_conflicts: Vec<String> = Vec::new();
 
     for (refname, tag_oid) in tags {
         let Ok(peeled) = peel_to_commit_oid(repo, &tag_oid) else {
@@ -273,34 +316,60 @@ pub fn verify_signed_anchor_tag_for_commit(
             candidate_errors.push(format!("{bare}: lightweight (unsigned)"));
             continue;
         }
-        let (_, body_dig) = parse_anchor_tag_object(&raw)?;
-        let name_dig = if bare.contains("+blake3-") { Some(parse_digest_bound_tag_name(bare)?.1) } else { None };
-        for d in [body_dig, name_dig].into_iter().flatten() {
-            if d != observed_digest {
-                return Err(format!(
-                    "tag {:?} on commit {} has conflicting BLAKE3 digest {} (computed {})",
-                    sanitize_for_tty(bare),
-                    commit_oid.to_hex(),
-                    to_hex(&d),
-                    to_hex(&observed_digest)
-                ));
-            }
-        }
-        match verify_anchor_tag_with_signers(repo, bare, true, allowed_signers, false, false) {
-            Ok(v) if v.digest == observed_digest => {
-                if verified_tag.is_none() {
-                    verified_tag = Some(v.tag);
+
+        // Check cryptographic signature FIRST so unsigned/unauthorized decoy tags cannot DoS consumers!
+        let signer_hint = match run_verify_tag_oid(repo, &tag_oid, bare, allowed_signers) {
+            Ok(hint) => hint,
+            Err(sig_err) => {
+                if let Ok((_, Some(bd))) = parse_anchor_tag_object(&raw) {
+                    if bd != observed_digest {
+                        unsigned_conflicts.push(format!("{bare} (unverified/unsigned conflicting Bolt-Commit)"));
+                    }
                 }
+                candidate_errors.push(format!("{bare}: {sig_err}"));
+                continue;
             }
-            Ok(v) => {
-                return Err(format!("tag {:?} BLAKE3 digest {} != computed {}", sanitize_for_tty(bare), to_hex(&v.digest), to_hex(&observed_digest)));
+        };
+
+        // Authorized signer! Enforce tag-rename binding: a renamed alias ref pointing to a
+        // signed tag object (e.g. floating `v1` pointing to `v1.0.1`'s tag object) is
+        // non-authoritative and must not DoS the properly named `refs/tags/v1.0.1` ref.
+        let (inner_name, body_dig) = parse_anchor_tag_object(&raw)?;
+        if inner_name.as_str() != bare {
+            candidate_errors.push(format!("{bare}: tag rename mismatch (signed header names {:?})", sanitize_for_tty(&inner_name)));
+            continue;
+        }
+        let name_dig = if bare.contains("+blake3-") { Some(parse_digest_bound_tag_name(bare)?.1) } else { None };
+        let expected = match agree(name_dig, body_dig, |a, b| {
+            format!("authorized tag {:?} has conflicting +blake3- ({}) vs Bolt-Commit ({})", sanitize_for_tty(bare), to_hex(a), to_hex(b))
+        })? {
+            Some(d) => d,
+            None => {
+                candidate_errors.push(format!("{bare}: signed tag has no `Bolt-Commit` trailer"));
+                continue;
             }
-            Err(e) => candidate_errors.push(format!("{bare}: {e}")),
+        };
+        if expected != observed_digest {
+            return Err(format!(
+                "authorized signed tag {:?} BLAKE3 mismatch: signed {}, computed {}",
+                sanitize_for_tty(bare),
+                to_hex(&expected),
+                to_hex(&observed_digest)
+            ));
+        }
+        if verified_label.is_none() {
+            verified_label = Some(match signer_hint {
+                Some(s) => format!("{bare} ({s})"),
+                None => bare.to_owned(),
+            });
         }
     }
 
-    if let Some(tag) = verified_tag {
-        return Ok(tag);
+    if let Some(label) = verified_label {
+        if !unsigned_conflicts.is_empty() {
+            eprintln!("git-bolt: warning: ignored non-authoritative conflicting tag(s) on {}: {}", commit_oid.to_hex(), unsigned_conflicts.join(", "));
+        }
+        return Ok(label);
     }
     if candidate_errors.is_empty() {
         Err(format!("no signed `Bolt-Commit` tag points to commit {}", commit_oid.to_hex()))
