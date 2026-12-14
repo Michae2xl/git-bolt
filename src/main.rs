@@ -26,9 +26,44 @@ Commands:
   git bolt version
 ";
 
+fn subcommand_help(cmd: &str) -> Option<&'static str> {
+    match cmd {
+        "enable" => Some(
+            "usage: git bolt enable [--global | --local]\n\nInstall native Git 2.56+ `hook.bolt-*` entries (default: --global; leaves `core.hooksPath` untouched).\n",
+        ),
+        "disable" => Some("usage: git bolt disable [--global | --local]\n\nRemove `hook.bolt-*` entries from Git config (default: --global).\n"),
+        "policy" => Some(
+            "usage: git bolt policy --missing ignore|warn|error [--global | --local]\n\nSet `bolt.missing` behavior for commits without BLAKE3 headers (default: --local).\n",
+        ),
+        "coverage" => Some("usage: git bolt coverage [-v | --verbose]\n\nReport how many ref tips in the repository carry BLAKE3 headers.\n"),
+        "id" => Some("usage: git bolt id [<rev>]\n\nVerify and print a commit's canonical 64-hex BLAKE3 ID (default: HEAD).\n"),
+        "tag" => Some(
+            "usage:\n  git bolt tag <prefix> [<rev>] [-m <msg> | --lightweight] [--format]\n  git bolt tag --verify <tag>\n  git bolt tag --verify-all [--only-digest-bound]\n\nCreate, format, or cryptographically verify digest-bound `<prefix>+blake3-<64-hex>` tags.\n",
+        ),
+        "check" | "verify" => Some(
+            "usage: git bolt check [<rev>] [--expect <64-hex>] [--no-shallow] [--strict] [--verify-submodules] [--json]\n\nVerify a revision's BLAKE3 tree and parent chain (default: HEAD).\n",
+        ),
+        "fsck" => Some("usage: git bolt fsck [--no-shallow]\n\nVerify BLAKE3 chains across all refs in the repository (memory-only, ignores disk cache).\n"),
+        "version" => Some("usage: git bolt version\n\nPrint the git-bolt version.\n"),
+        _ => None,
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
-    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
+        print!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    if args[0] == "help" {
+        if let Some(sub) = args.get(1) {
+            if let Some(help) = subcommand_help(sub) {
+                print!("{help}");
+                return ExitCode::SUCCESS;
+            }
+            eprintln!("git-bolt: error: unknown subcommand {sub:?}\n\n{USAGE}");
+            return ExitCode::from(1);
+        }
         print!("{USAGE}");
         return ExitCode::SUCCESS;
     }
@@ -47,7 +82,11 @@ fn main() -> ExitCode {
         "check" | "verify" => cmd_check(&args[1..]),
         "fsck" => cmd_fsck(&args[1..]),
         "-V" | "--version" | "version" => {
-            println!("git-bolt {}", env!("CARGO_PKG_VERSION"));
+            if args.get(1).is_some_and(|a| matches!(a.as_str(), "-h" | "--help")) {
+                print!("{}", subcommand_help("version").unwrap());
+            } else {
+                println!("git-bolt {}", env!("CARGO_PKG_VERSION"));
+            }
             Ok(())
         }
         other => Err(format!("unknown subcommand {other:?}\n\n{USAGE}")),
@@ -92,8 +131,13 @@ impl ScopeFlags {
 }
 
 fn cmd_enable_disable(args: &[String], enable: bool) -> Result<(), String> {
+    let cmd = if enable { "enable" } else { "disable" };
     let mut scope = ScopeFlags::default();
     for a in args {
+        if matches!(a.as_str(), "-h" | "--help") {
+            print!("{}", subcommand_help(cmd).unwrap());
+            return Ok(());
+        }
         if !scope.take(a) {
             return Err(format!("unknown option: {a}"));
         }
@@ -115,6 +159,10 @@ fn cmd_policy(args: &[String]) -> Result<(), String> {
     let mut scope = ScopeFlags::default();
     let mut it = args.iter();
     while let Some(arg) = it.next() {
+        if matches!(arg.as_str(), "-h" | "--help") {
+            print!("{}", subcommand_help("policy").unwrap());
+            return Ok(());
+        }
         if scope.take(arg) {
             continue;
         }
@@ -134,6 +182,10 @@ fn cmd_coverage(args: &[String]) -> Result<(), String> {
     let mut verbose = false;
     for a in args {
         match a.as_str() {
+            "-h" | "--help" => {
+                print!("{}", subcommand_help("coverage").unwrap());
+                return Ok(());
+            }
             "-v" | "--verbose" => verbose = true,
             other => return Err(format!("unknown option for coverage: {other} (expected --verbose)")),
         }
@@ -144,6 +196,10 @@ fn cmd_coverage(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_id(args: &[String]) -> Result<(), String> {
+    if args.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
+        print!("{}", subcommand_help("id").unwrap());
+        return Ok(());
+    }
     if args.len() > 1 {
         return Err("usage: git bolt id [<rev>]".into());
     }
@@ -165,6 +221,10 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
+            "-h" | "--help" => {
+                print!("{}", subcommand_help("check").unwrap());
+                return Ok(());
+            }
             "--expect" => {
                 let h = it.next().ok_or("--expect requires 64-hex BLAKE3 digest")?;
                 let dig = decode_lower_hex::<32>(h)?;
@@ -210,6 +270,10 @@ fn cmd_fsck(args: &[String]) -> Result<(), String> {
     let mut no_shallow = false;
     for a in args {
         match a.as_str() {
+            "-h" | "--help" => {
+                print!("{}", subcommand_help("fsck").unwrap());
+                return Ok(());
+            }
             "--no-shallow" => no_shallow = true,
             other => return Err(format!("unknown option for fsck: {other}")),
         }
@@ -237,6 +301,10 @@ usage:
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
+            "-h" | "--help" => {
+                print!("{}", subcommand_help("tag").unwrap());
+                return Ok(());
+            }
             "--verify" => {
                 if verify_one.is_some() {
                     return Err("--verify specified more than once".into());

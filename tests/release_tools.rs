@@ -43,3 +43,21 @@ fn release_toolchain_and_script_reject_invalid_targets_and_options() {
         assert!(!bad_target.status.success(), "release script must reject unsupported targets");
     }
 }
+
+#[test]
+fn subcommands_accept_help_flags_and_help_subcommand() {
+    use std::process::Command;
+
+    let bin = env!("CARGO_BIN_EXE_git-bolt");
+    for sub in ["enable", "disable", "policy", "coverage", "id", "tag", "check", "verify", "fsck", "version"] {
+        for args in [&[sub, "--help"][..], &[sub, "-h"][..], &["help", sub][..]] {
+            let out = Command::new(bin).args(args).output().expect("run git-bolt");
+            assert!(out.status.success(), "git-bolt {args:?} should exit 0, got {:?}: stderr={}", out.status.code(), String::from_utf8_lossy(&out.stderr));
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(stdout.contains("usage:"), "git-bolt {args:?} missing usage text: {stdout:?}");
+        }
+    }
+
+    let bad = Command::new(bin).args(["help", "nonexistent"]).output().expect("run git-bolt");
+    assert!(!bad.status.success(), "git-bolt help nonexistent must fail");
+}

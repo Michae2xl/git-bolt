@@ -44,6 +44,8 @@ git commit --allow-empty -m "try git-bolt"  # stderr shows: git-bolt: blake3 <64
 git bolt fsck # verify the whole repo
 ```
 
+*Normal on Step 4:* `git-bolt` prints the stamped commit ID on stderr, and Git then prints its `[branch <old-sha>]` summary line showing the pre-hook ID it computed before `post-commit` moved `HEAD`. Nothing is corrupted — `git rev-parse HEAD` shows the stamped commit ID.
+
 Platform-specific Git 2.56+ setup (macOS Homebrew, Linux tarball) and all platform binaries: [Install](#install).
 
 ## Introduction
@@ -105,7 +107,7 @@ Prerequisite:
 
 - **Git 2.56 or newer** (for native `[hook]` config entries, which let `git-bolt` run alongside any existing `core.hooksPath` or hook manager such as Husky or pre-commit without overwriting them):
   - **macOS:** stock Apple Git may be `< 2.56`; install Homebrew Git (`brew install git`) and ensure `/opt/homebrew/bin` precedes `/usr/bin` on `PATH`.
-  - **Linux:** if your distro ships Git `< 2.56`, install Git 2.56+ from a current package repository or build a SHA-256-verified `git-2.56.x` tarball into `~/.local` (`make -j4 prefix=$HOME/.local NO_GETTEXT=1 NO_TCLTK=1 NO_PERL=1 install`).
+  - **Linux:** if your distro ships Git `< 2.56` (e.g. Ubuntu 24.04 ships Git 2.43), install Git 2.56+ from a current package repository or build a SHA-256-verified `git-2.56.x` tarball into `~/.local` (on Ubuntu/Debian, install `sudo apt install build-essential libcurl4-openssl-dev libexpat1-dev zlib1g-dev` first so `git-remote-http` builds cleanly, then run `make -j4 prefix=$HOME/.local NO_GETTEXT=1 NO_TCLTK=1 NO_PERL=1 install`). Ensure `~/.local/bin` precedes `/usr/bin` on `PATH` — and if your IDE hardcodes `/usr/bin/git` (for example VS Code), point its `git.path` setting at `~/.local/bin/git` so commits made from the IDE run Git 2.56+ hooks too.
   - **Git `< 2.56` workaround:** `git bolt enable` intentionally requires Git 2.56+ rather than rewriting `core.hooksPath`; if you cannot upgrade Git yet, you can still invoke `git-bolt __hook-post-commit`, `__hook-post-merge`, `__hook-post-rewrite`, and `__hook-reference-transaction` directly from your existing hook runner.
 - Platforms tested: macOS (Apple Silicon), Linux (`x86_64` and `aarch64`), and Windows (`x86_64`, native `.git/bolt-cache` and clean-`$HOME` Git 2.56+ hook smoke tests).
 
