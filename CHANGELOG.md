@@ -11,42 +11,41 @@ keeping per-commit `bolt-*` header stamping available as an optional advanced mo
 (`git bolt enable --stamp-commits`).
 
 ### Added
-- **Read-only local BLAKE3 collision notebook (`#118`, `#122`, `#123`):** `git bolt scan`
-  computes canonical 256-bit BLAKE3 digests over every reachable commit, tree, blob,
-  `FETCH_HEAD`, and non-commit blob/tree ref without modifying Git objects or config,
-  persisting `(kind, git_oid) -> blake3` entries atomically under an exclusive lock
-  (`~/.local/share/git-bolt/notebook.tsv`) and failing closed on any SHA-1/SHA-256
-  collision.
-- **Signed BLAKE3 anchor tags (`#119`):** `git bolt tag -s|--sign|--anchor <name> [<rev>]`
-  embeds `Bolt-Commit: blake3:<64-hex>` into signed/annotated tag messages before stock
-  `git tag -s` (one hardware-key tap, plain SemVer tag names, optional `--digest-name`),
-  with `git bolt tag --verify <tag> --verify-sig` verifying the cryptographic signature,
-  tag-rename binding, and full plain-commit BLAKE3 history.
-- **Read-only GitHub Actions & `.bolt.lock` pin verification (`#120`, `#122`, `#123`, `#126`, `#128`, `#129`):**
-  `git bolt pin-workflows --lockfile .bolt.lock --write` and `git bolt check-pins` verify
-  publisher-signed `Bolt-Commit` tags (`--verify-tags`, `--signed-tag-repo <owner/repo>[=<signers>]`,
-  `--only-signed-tag-repos`, `--allowed-signers <path>` — zero TOFU, per-repo signer isolation,
-  unsigned-decoy immunity, and automatic Dependabot SHA bumps), Dependabot-safe `.bolt.lock`
-  workflow lookup (`MISSING PIN` vs `POSSIBLE COLLISION`), and inline `# blake3:<64-hex>` pins
-  under `permissions: contents: read`, with tag-pruning bare-mirror caching (`--cache-dir` /
-  `$GIT_BOLT_PIN_CACHE`), grouped error output + per-pin verified audit lines, slug-only
-  `.bolt.lock` defaults (`--allow-custom-remotes` / `--map` opt-in), and block-scalar-aware
-  fail-closed YAML `uses:` parsing.
-- **Unified audit, safe fetch wrapper, and background watcher (`#121`, `#122`, `#123`, `#126`):**
-  `git bolt audit`, `git bolt fetch` (hardened against repo-redirection flags and env),
-  and `git bolt watch` (polling both `git_dir` and linked-worktree `common_dir` and
-  writing alerts to `~/.local/share/git-bolt/ALERTS.log`), plus 4 new planted-fault
-  controls in `tools/controls.py` (20 total).
+- **256-way sharded local BLAKE3 collision Notebook (`#118`, `#122`, `#123`, `#130`):**
+  `~/.local/share/git-bolt/notebook/<00..ff>.tsv` (with single-file `.tsv` support) records
+  `(kind, git_oid) -> blake3` atomically under ascending per-shard locks and fails closed
+  before writing any shard on collision (exit code `2`). `git bolt scan` records every
+  reachable commit, tree, blob, `FETCH_HEAD`, and direct blob/tree ref without modifying Git.
+- **Dual `Bolt-Tree:` + `Bolt-Commit:` signed BLAKE3 anchor tags (`#119`, `#130`):**
+  `git bolt tag <name> [<rev>]` signs (`-s` default, `--unsigned` / `--digest-name` optional)
+  both `Bolt-Tree: blake3:<64-hex>` (verifiable on `--depth=1` shallow clones via
+  `git bolt verify tag <name> --tree-only`) and `Bolt-Commit: blake3:<64-hex>` (full-history
+  Merkle root). Signature verification delegates straight to Git's native `git verify-tag`
+  (SSH, OpenPGP, X.509; `--allow-unsigned` opt-out; zero key files owned by `git-bolt`).
+- **Dependabot-safe `.bolt/policy` + `.bolt/pins.lock` CI pin verification (`#120`, `#126`, `#129`, `#130`):**
+  `git bolt lock` and `git bolt verify pins` keep `.github/workflows/*.yml` 100% untouched
+  (zero inline `# blake3:` comments), split human policy (`.bolt/policy`: `unlisted`,
+  `signed-tag <owner/repo> [tree|commit]`, `pin <owner/repo> [tree|commit]`) from generated
+  digests (`.bolt/pins.lock`, never overwriting an existing SHA with a different digest),
+  support additive `--personal` overlays (`.git/bolt/policy`, `~/.config/git-bolt/policy`),
+  and default to fast `--depth=1` `git ls-remote --tags` + ephemeral shallow fetch (no
+  persistent `--cache-dir` mirror cache). Distinct exit codes: `0` = OK, `1` = missing pin /
+  policy / usage error, `2` = `COLLISION / DIGEST MISMATCH`.
+- **Collapsed 10-command CLI + `status` & `doctor` (`#115`, `#116`, `#121`, `#130`):**
+  `enable`, `disable`, `verify` (`verify`, `verify pins`, `verify tag`, `verify history`),
+  `tag`, `lock`, `scan`, `fetch`, `id` (`--commit` | `--tree`), `status`, and `doctor`
+  (with quiet 1.x aliases `check`, `fsck`, `policy`, `coverage`), plus 20 planted-fault
+  controls in `tools/controls.py`.
 
 ### Changed
-- **Zero-mutation default for `git bolt enable` (`#121`):** `git bolt enable` now installs
-  only the read-only `reference-transaction` hook (`hook.bolt-ref-tx`) by default and
-  never rewrites commits; pass `--stamp-commits` for classic per-commit `bolt-*` stamping.
-- **Updated v2.0 documentation (`#117`, `#124`):** rewrote `README.md` via dual-family
-  E.B. White editorial pass (`openai/gpt-5.4` + `google/gemini-3.1-pro-preview`) and
-  synced `ANCHOR-AND-NOTEBOOK.md`, `ADVANCED.md`, and `QUALITY.md`.
-- **Empirical compiler lint baseline & retirement of `tools/counts.py` (`#110`, `#111`),
-  read-only `git bolt doctor` (`#116`), and `-h`/`--help` on all subcommands (`#115`).**
+- **Unified read-only `git bolt enable` (`#121`, `#130`):** `git bolt enable` installs the
+  read-only `reference-transaction` hook + 256-way sharded Notebook (`bolt.notebook = true`)
+  and never rewrites commits; pass `--stamp-commits` for classic per-commit `bolt-*` headers.
+- **Updated v2.0 documentation (`#117`, `#124`, `#131`):** rewrote `README.md` via
+  three-family E.B. White editorial pass (`openai/gpt-6.3-astra`, `google/gemini-4-neon`,
+  `anthropic/claude-fable-5.2`) with an immediate 30-second busy-user Call to Action, and
+  synced `ANCHOR-AND-NOTEBOOK.md`, `SPEC.md`, `SECURITY.md`, `QUALITY.md`, and `ADVANCED.md`.
+- **Empirical compiler lint baseline & retirement of `tools/counts.py` (`#110`, `#111`).**
 
 ## 1.3.0 — 2026-12-13
 

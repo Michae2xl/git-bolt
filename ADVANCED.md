@@ -2,13 +2,13 @@
 
 > Status: **v2.0 candidate ("Anchors & Notebook")** (Servil Software Factory). The `git-bolt-blake3-v1` format is frozen; see [README.md](README.md) and [QUALITY.md](QUALITY.md) for status and caveats.
 
-You do not need anything on this page to get immediate value from `git-bolt v2.0`. The default Anchors & Notebook workflow (`git bolt audit`, `git bolt fetch`, `git bolt watch`, `git bolt tag -s`, `git bolt check-pins`) works on any Git version without editing commits or installing write hooks.
+You do not need anything on this page to get immediate value from `git-bolt v2.0`. The default zero-mutation workflow (`git bolt enable`, `git bolt verify`, `git bolt tag`, `git bolt lock`, `git bolt scan`, `git bolt fetch`) works without editing commits or breaking any GitHub workflow.
 
 When a team owns its repositories, runs **Git 2.56 or newer**, and wants carrying `bolt-tree` / `bolt-parent` headers stamped into every commit — or eventually wants to drop SHA-1 altogether — these optional patterns layer on top of the exact same frozen `git-bolt-blake3-v1` format.
 
 ## 0. Optional per-commit `bolt-*` header stamping (`--stamp-commits`, OFF by default)
 
-In `git-bolt v2.0`, bare `git bolt enable` installs only a **read-only** Git 2.56+ `reference-transaction` hook (`hook.bolt-ref-tx`) that verifies incoming anchored tags and carrying chains without ever modifying commits.
+In `git-bolt v2.0`, bare `git bolt enable` installs only a **read-only** Git 2.56+ `reference-transaction` hook (`hook.bolt-reference-transaction`) backed by the 256-way sharded local Notebook (`bolt.notebook = true`), verifying incoming commits, anchored tags, and carrying chains without ever modifying commits.
 
 To opt into the classic `1.x` per-commit stamping mode (attaching `bolt-tree` and `bolt-parent` headers to every commit you create locally):
 

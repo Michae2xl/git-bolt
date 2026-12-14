@@ -6,7 +6,7 @@ Following the Servil Software Factory manual, every protection layer below is st
 
 ## Dependencies and codebase size
 
-`git-bolt` ships focused, `#![forbid(unsafe_code)]` Rust modules (`hex.rs`, `canonical.rs`, `git.rs`, `cache.rs`, `sign.rs`, `chain/`, `hooks.rs`, `notebook.rs`, `anchor.rs`, `pins.rs`, `watch.rs`, and `main.rs`) with a single direct runtime dependency:
+`git-bolt` ships focused, `#![forbid(unsafe_code)]` Rust modules (`hex.rs`, `canonical.rs`, `git.rs`, `cache.rs`, `sign.rs`, `chain/`, `hooks.rs`, `notebook.rs`, `anchor.rs`, `pins/`, and `main.rs`) with a single direct runtime dependency:
 
 - All platforms (Linux, macOS, and Windows) use `blake3-servil-core = "=0.20.0"` with its `blake3-servil-version` dependency.
 
@@ -65,8 +65,8 @@ Limit: causal testing verifies that every fix has a real failing witness and sur
 16. `ignore_git_dir_in_ref_tx` (`src/hooks.rs`) — ignores Git's explicit `GIT_DIR` when invoked during `git clone` from a non-Git directory.
 17. `skip_notebook_collision_reject` (`src/notebook.rs`) — disables notebook collision rejection when a previously seen `(kind, git_oid)` reappears with a different BLAKE3 digest.
 18. `skip_anchor_tag_rename_reject` (`src/anchor.rs`) — disables signed tag `tag <name>` vs refname rename-mismatch check.
-19. `skip_pin_mismatch_reject` (`src/pins.rs`) — disables `# blake3:<64-hex>` / `.bolt.lock` pin mismatch rejection in `git bolt check-pins`.
-20. `skip_signed_tag_pin_verify` (`src/pins.rs`) — disables publisher-signed `Bolt-Commit` tag verification requirement in `git bolt check-pins` / `pin-workflows`.
+19. `skip_pin_mismatch_reject` (`src/pins/mod.rs`) — disables `.bolt/pins.lock` pin mismatch rejection in `git bolt verify pins`.
+20. `skip_signed_tag_pin_verify` (`src/pins/mod.rs`) — disables publisher-signed `Bolt-Tree` / `Bolt-Commit` tag verification requirement in `git bolt verify pins`.
 
 Limit: these 20 controls confirm that the core verification, signing, notebook, anchor-tag, and pin checks are exercised by integration tests; they do not cover every branch in the codebase.
 
