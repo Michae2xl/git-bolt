@@ -8,26 +8,32 @@
 
 ## Quickstart with git-bolt
 
-**Step 1.** Check environment (Git and Rust)
+No Rust toolchain is required — prebuilt, byte-reproducible standalone binaries are published for Linux, macOS, and Windows.
+
+**Step 1.** Check Git version (`>= 2.56`)
 
 ```sh
 git --version # must be ≥ 2.56
-
-rustc --version # must be stable (edition 2024)
 ```
 
-**Step 2.** Install **git-bolt**
+**Step 2.** Install **git-bolt** (prebuilt binary — no Rust needed)
+
+Linux (`x86_64`):
 
 ```sh
-cargo install git-bolt --locked # install from crates.io
-
-git bolt --version  # check installation
+mkdir -p ~/.local/bin
+curl -fL "https://github.com/servil-software-factory/git-bolt/releases/download/v1.3.0%2Bblake3-eac202bc277e4893a1b4e60d2614218e7ecc7f9a89136ca967d9fc79ac178efd/git-bolt-x86_64-unknown-linux-gnu" -o ~/.local/bin/git-bolt
+echo "0c93c9176f2a0ef8978361613b600f03b7f85fa83409adcc19e943c5742fb1eb  $HOME/.local/bin/git-bolt" | sha256sum -c -
+chmod +x ~/.local/bin/git-bolt
 ```
+
+*(Linux `aarch64`, macOS Apple Silicon, Windows `x86_64`, and `cargo install git-bolt --locked` for Rust users: [Install](#install). Make sure `~/.local/bin` is on your `PATH`.)*
 
 **Step 3.** Enable git-bolt on your machine
 
 ```sh
-git bolt enable # --global by default (--local scopes to one repo)
+git bolt --version  # check installation
+git bolt enable     # --global by default (--local scopes to one repo)
 ```
 
 **Step 4.** Verify on your next commit
@@ -38,7 +44,7 @@ git commit --allow-empty -m "try git-bolt"  # stderr shows: git-bolt: blake3 <64
 git bolt fsck # verify the whole repo
 ```
 
-Platform-specific Git 2.56+ setup (macOS Homebrew, Linux tarball) and prebuilt release binaries: [Install](#install).
+Platform-specific Git 2.56+ setup (macOS Homebrew, Linux tarball) and all platform binaries: [Install](#install).
 
 ## Introduction
 
@@ -93,28 +99,45 @@ If Maya and Dana later want stricter guarantees — rejecting headerless commits
 
 ## Install
 
-Prerequisites:
+Prerequisite:
 
-- Rust stable toolchain (edition 2024)
 - **Git 2.56 or newer** (for native `[hook]` config entries, which let `git-bolt` run alongside any existing `core.hooksPath` or hook manager such as Husky or pre-commit without overwriting them):
   - **macOS:** stock Apple Git may be `< 2.56`; install Homebrew Git (`brew install git`) and ensure `/opt/homebrew/bin` precedes `/usr/bin` on `PATH`.
   - **Linux:** if your distro ships Git `< 2.56`, install Git 2.56+ from a current package repository or build a SHA-256-verified `git-2.56.x` tarball into `~/.local` (`make -j4 prefix=$HOME/.local NO_GETTEXT=1 NO_TCLTK=1 NO_PERL=1 install`).
   - **Git `< 2.56` workaround:** `git bolt enable` intentionally requires Git 2.56+ rather than rewriting `core.hooksPath`; if you cannot upgrade Git yet, you can still invoke `git-bolt __hook-post-commit`, `__hook-post-merge`, `__hook-post-rewrite`, and `__hook-reference-transaction` directly from your existing hook runner.
-- Platforms tested: macOS (Apple Silicon), Linux (`x86_64` and `aarch64`), and Windows (`x86_64-pc-windows-msvc`, including native `.git/bolt-cache` and clean-`$HOME` Git 2.56+ hook smoke tests).
+- Platforms tested: macOS (Apple Silicon), Linux (`x86_64` and `aarch64`), and Windows (`x86_64`, native `.git/bolt-cache` and clean-`$HOME` Git 2.56+ hook smoke tests).
 
-Install from crates.io (or download a SHA-256/BLAKE3-verified Linux `x86_64`/`aarch64`, macOS `aarch64`, or reproducible Windows `x86_64-pc-windows-gnu.exe` binary from [GitHub Releases](https://github.com/servil-software-factory/git-bolt/releases)):
+### Option A: Prebuilt standalone binary (no Rust required)
+
+Download the binary for your platform from the [`v1.3.0` release](https://github.com/servil-software-factory/git-bolt/releases/tag/v1.3.0%2Bblake3-eac202bc277e4893a1b4e60d2614218e7ecc7f9a89136ca967d9fc79ac178efd) and check its SHA-256 (or `.b3`) digest:
+
+- **Linux `x86_64`:** `git-bolt-x86_64-unknown-linux-gnu` (`sha256: 0c93c9176f2a0ef8978361613b600f03b7f85fa83409adcc19e943c5742fb1eb`)
+- **Linux `aarch64`:** `git-bolt-aarch64-unknown-linux-gnu` (`sha256: 18d475e53a2014a075c599ea108c870019ebe63775f64a7e76bdfa16d4c122a1`)
+- **macOS Apple Silicon (`aarch64`):** `git-bolt-aarch64-apple-darwin` (`sha256: 97d03052858efdbdb1d3fad17e28d65dda9c4dd54b23a462563c24638985d6e0`)
+- **Windows `x86_64`:** `git-bolt-x86_64-pc-windows-gnu.exe` (`sha256: 63d6b21a2185a2e54914a3105ee7bfff7c7b42d85dbdfcb227fe6fb38490dc71`)
+
+Example for macOS Apple Silicon:
+
+```sh
+mkdir -p ~/.local/bin
+curl -fL "https://github.com/servil-software-factory/git-bolt/releases/download/v1.3.0%2Bblake3-eac202bc277e4893a1b4e60d2614218e7ecc7f9a89136ca967d9fc79ac178efd/git-bolt-aarch64-apple-darwin" -o ~/.local/bin/git-bolt
+echo "97d03052858efdbdb1d3fad17e28d65dda9c4dd54b23a462563c24638985d6e0  $HOME/.local/bin/git-bolt" | shasum -a 256 -c -
+chmod +x ~/.local/bin/git-bolt
+```
+
+Place `git-bolt` (or `git-bolt.exe` on Windows) on your `PATH`; Git automatically discovers it as `git bolt`. *(Prebuilt binaries are not Authenticode- or codesign-signed; verify the SHA-256 or BLAKE3 digest before running.)*
+
+### Option B: Build from source (requires Rust stable, edition 2024)
 
 ```sh
 cargo install git-bolt --locked
 ```
 
-Or build from a local checkout:
+Or from a local checkout:
 
 ```sh
 cargo install --path . --locked
 ```
-
-Git automatically discovers `git-bolt` on your `PATH` as `git bolt`.
 
 ## Transparent merge-time stamping on GitHub (`/bolt-merge`)
 
