@@ -2,8 +2,8 @@ include!("../tools/require_nextest.rs");
 
 use git_bolt::canonical::{CanonicalTreeEntry, CanonicalTreeTarget, ContextKeys, GitlinkTarget, build_canonical_commit, encode_canonical_tree};
 use git_bolt::chain::{
-    DigestCache, GitlinkMap, add_blake3_headers_to_commit, compute_tree_digest, hash_blob_streaming, insert_bolt_headers, parse_commit, peel_to_commit,
-    resolve_local_gitlinks, verify_commit_chain,
+    ChainErrorKind, DigestCache, GitlinkMap, add_blake3_headers_to_commit, compute_tree_digest, hash_blob_streaming, insert_bolt_headers, parse_commit,
+    peel_to_commit, resolve_local_gitlinks, verify_commit_chain,
 };
 use git_bolt::git::{GitRepo, ObjKind, resolve_real_git};
 use git_bolt::hex::{decode_lower_hex, extract_blake3_pin_from_refname, to_hex};
@@ -381,8 +381,8 @@ fn causal_fixes_independent_blake3_oracle_gitlinks_tags_and_hooks() {
     let mut parent_tree_bytes = b"160000 submod\0".to_vec();
     parent_tree_bytes.extend_from_slice(&forged_sub_oid);
     let parent_tree_oid = repo.hash_object_write(ObjKind::Tree, &parent_tree_bytes).unwrap();
-    let resolved = resolve_local_gitlinks(&mut repo, &ctx, &parent_tree_oid).unwrap();
-    assert!(!resolved.contains_key(&forged_sub_oid), "forged submodule commit must not be accepted as a resolved gitlink");
+    let err = resolve_local_gitlinks(&mut repo, &ctx, &parent_tree_oid).unwrap_err();
+    assert_eq!(err.kind, ChainErrorKind::Mismatch, "forged submodule commit must fail closed with Mismatch, got: {err:?}");
 
     // 8. Squash post-merge hook (arg "1") MUST leave a pre-existing plain 2-parent HEAD untouched.
     let merge_raw = format!(

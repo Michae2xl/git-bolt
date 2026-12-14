@@ -1,0 +1,490 @@
+include!("../tools/require_nextest.rs");
+
+use git_bolt::anchor::{AnchorTagOptions, create_anchor_tag, parse_anchor_tag_object, verify_anchor_tag_with_options};
+use git_bolt::canonical::{ContextKeys, sanitize_for_tty};
+use git_bolt::chain::{CommitmentStatus, insert_bolt_headers_oid, inspect_commit_chain_oid, parse_commit_oid};
+use git_bolt::git::{GitOid, GitRepo, ObjKind, ObjectFormat, resolve_real_git};
+use git_bolt::hex::{extract_blake3_pin_from_refname, to_hex};
+use git_bolt::notebook::{Notebook, RecordOutcome};
+use git_bolt::pins::{
+    LockEntry, PinFailureKind, PinOptions, PinScope, PolicyLayer, UnlistedPolicy, collect_workflow_files, lock_pins, parse_lockfile, parse_workflow_file,
+    verify_pins,
+};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn temp_dir(label: &str) -> PathBuf {
+    let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let p = std::env::temp_dir().join(format!("git-bolt-prereg-{label}-{}-{n}", std::process::id()));
+    let _ = fs::remove_dir_all(&p);
+    fs::create_dir_all(&p).unwrap();
+    p
+}
+
+fn git_cmd(dir: &Path, home: &Path, args: &[&str]) -> Output {
+    Command::new(resolve_real_git().unwrap())
+        .current_dir(dir)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "Audit Tester")
+        .env("GIT_AUTHOR_EMAIL", "audit@example.org")
+        .env("GIT_COMMITTER_NAME", "Audit Tester")
+        .env("GIT_COMMITTER_EMAIL", "audit@example.org")
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn git_ok(dir: &Path, home: &Path, args: &[&str]) -> String {
+    let out = git_cmd(dir, home, args);
+    assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn bolt(dir: &Path, home: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_git-bolt"))
+        .current_dir(dir)
+        .env("HOME", home)
+        .env("USERPROFILE", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "Audit Tester")
+        .env("GIT_AUTHOR_EMAIL", "audit@example.org")
+        .env("GIT_COMMITTER_NAME", "Audit Tester")
+        .env("GIT_COMMITTER_EMAIL", "audit@example.org")
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn file_url(p: &Path) -> String {
+    let s = p.to_str().unwrap().replace('\\', "/");
+    if s.starts_with('/') { format!("file://{s}") } else { format!("file:///{s}") }
+}
+
+fn git_supports_config_hooks() -> bool {
+    let out = Command::new(resolve_real_git().unwrap()).arg("--version").output().unwrap();
+    let s = String::from_utf8_lossy(&out.stdout);
+    let mut parts = s.split_whitespace().nth(2).unwrap_or("0.0").split('.');
+    let major: u32 = parts.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+    let minor: u32 = parts.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+    (major, minor) >= (2, 56)
+}
+
+#[test]
+fn p1_yaml_scanner_blocks_sequence_block_scalars_flow_collections_cr_and_expressions() {
+    let dir = temp_dir("wf-scanner");
+    let wf = dir.join("ci.yml");
+    let parse_str = |content: &str| {
+        fs::write(&wf, content).unwrap();
+        parse_workflow_file(&wf)
+    };
+
+    // P1-01 (Critical): sequence-item block scalar `- name: |` must NOT hide sibling `uses:`.
+    let seq_block = "\
+jobs:
+  build:
+    steps:
+      - name: |
+          multi-line step title
+          uses: ignored/inside-scalar@v1
+        uses: evil/action@main
+";
+    let pins = parse_str(seq_block).unwrap();
+    assert_eq!(pins.len(), 1, "sibling uses: after sequence block scalar must be detected");
+    assert_eq!(pins[0].repo, "evil/action");
+    assert_eq!(pins[0].git_ref, "main");
+
+    // P1-02 (High): flow sequences, multi-line flow mappings, escaped quotes before #,
+    // quoted keys, explicit `? uses`, and anchored/tagged `uses:` MUST fail closed.
+    let bad_yamls = [
+        "steps: [ { uses: evil/action@main } ]\n",
+        "steps:\n  - {\n      name: ok,\n      uses: evil/action@main\n    }\n",
+        "jobs:\n  build:\n    steps:\n      - run: \"hello \\\" # not a comment\" \n      - { uses: evil/action@main }\n",
+        "steps:\n  - \"uses\": evil/action@main\n",
+        "steps:\n  - 'uses': evil/action@main\n",
+        "steps:\n  - ? uses\n    : evil/action@main\n",
+        "steps:\n  - &a uses: evil/action@main\n",
+        "steps:\n  - !str uses: evil/action@main\n",
+        // P1-03 (High): bare CR, Unicode line separators, and C0 control chars fail closed.
+        "# comment\r      - uses: evil/action@main\n",
+        "steps:\n  - name: ok\u{2028}    uses: evil/action@main\n",
+        "steps:\n  - name: ok\u{0085}    uses: evil/action@main\n",
+        "steps:\n  - name: ok\x00\n",
+        // P1-15: `${{` expression inside `uses:` must fail closed, never silently skip.
+        "steps:\n  - uses: evil/action@v1${{ inputs.x }}\n",
+    ];
+    for sample in bad_yamls {
+        assert!(parse_str(sample).is_err(), "malicious/unsupported YAML must fail closed:\n{sample}");
+    }
+
+    // P1-F02: innocent flow mapping value containing the word "uses" must NOT false-positive.
+    let innocent = "\
+jobs:
+  build:
+    env: { MESSAGE: \"this step uses rust\" }
+    steps:
+      - uses: actions/checkout@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+";
+    let ok_pins = parse_str(innocent).unwrap();
+    assert_eq!(ok_pins.len(), 1);
+    assert_eq!(ok_pins[0].repo, "actions/checkout");
+
+    // P1-F04: overlapping workflow paths must be deduplicated cleanly.
+    let dedup_dir = temp_dir("wf-dedup");
+    let wf_dir = dedup_dir.join(".github/workflows");
+    fs::create_dir_all(&wf_dir).unwrap();
+    let f1 = wf_dir.join("ci.yml");
+    fs::write(&f1, innocent).unwrap();
+    let collected = collect_workflow_files(&[wf_dir.clone(), f1.clone(), f1]).unwrap();
+    assert_eq!(collected.len(), 1, "duplicate workflow path inputs must be deduplicated");
+}
+
+#[test]
+fn p1_lock_and_verify_scope_upgrade_downgrade_standalone_and_collision_precedence() {
+    let dir = temp_dir("lock-scope");
+    let home = dir.join("home");
+    fs::create_dir_all(&home).unwrap();
+
+    let act1 = dir.join("act1");
+    fs::create_dir_all(&act1).unwrap();
+    git_ok(&act1, &home, &["init", "--quiet", "-b", "main"]);
+    fs::write(act1.join("a.txt"), "hello\n").unwrap();
+    git_ok(&act1, &home, &["add", "."]);
+    git_ok(&act1, &home, &["commit", "--quiet", "-m", "init"]);
+    let sha1 = git_ok(&act1, &home, &["rev-parse", "HEAD"]).trim().to_owned();
+
+    let act2 = dir.join("act2");
+    fs::create_dir_all(&act2).unwrap();
+    git_ok(&act2, &home, &["init", "--quiet", "-b", "main"]);
+    fs::write(act2.join("b.txt"), "world\n").unwrap();
+    git_ok(&act2, &home, &["add", "."]);
+    git_ok(&act2, &home, &["commit", "--quiet", "-m", "init"]);
+    let sha2 = git_ok(&act2, &home, &["rev-parse", "HEAD"]).trim().to_owned();
+
+    let wf_path = dir.join("ci.yml");
+    fs::write(&wf_path, format!("steps:\n  - uses: org/act1@{sha1}\n")).unwrap();
+    let lock_path = dir.join("pins.lock");
+
+    let mut opts = PinOptions::default();
+    opts.remote_map.insert("org/act1".into(), file_url(&act1));
+    opts.remote_map.insert("org/act2".into(), file_url(&act2));
+
+    let tree_layer = PolicyLayer {
+        label: "test".into(),
+        unlisted: UnlistedPolicy::Error,
+        signed_tags: BTreeMap::new(),
+        required_pins: BTreeMap::from([("org/act1".into(), PinScope::Tree)]),
+    };
+    let (checked, added, pruned) = lock_pins(&[wf_path.clone()], &[tree_layer.clone()], &lock_path, false, &opts).unwrap();
+    assert_eq!((checked, added, pruned), (1, 1, 0));
+
+    let mut act2_repo = GitRepo::open(Some(&act2)).unwrap();
+    let ctx = ContextKeys::new();
+    let act2_oid = GitOid::from_hex_auto(&sha2).unwrap();
+    let act2_tree = git_bolt::chain::compute_commit_tree_digest_oid(&mut act2_repo, &ctx, &act2_oid).unwrap();
+    let mut raw_lock = fs::read_to_string(&lock_path).unwrap();
+    raw_lock.push_str(&format!("org/act2\t{sha2}\ttree:blake3:{}\n", to_hex(&act2_tree)));
+    fs::write(&lock_path, &raw_lock).unwrap();
+
+    // P1-10: re-running `lock_pins` MUST preserve standalone entries.
+    let (_, _, pruned2) = lock_pins(&[wf_path.clone()], &[tree_layer.clone()], &lock_path, false, &opts).unwrap();
+    assert_eq!(pruned2, 0);
+    let after = parse_lockfile(&lock_path).unwrap();
+    assert!(after.contains_key(&("org/act2".into(), act2_oid)), "standalone lockfile entry must be preserved");
+
+    // P1-04 (High): corrupt org/act1's recorded tree digest, then upgrade policy scope tree -> commit.
+    let bad_lock = format!("# git-bolt-pins-v2\norg/act1\t{sha1}\ttree:blake3:{}\norg/act2\t{sha2}\ttree:blake3:{}\n", "00".repeat(32), to_hex(&act2_tree));
+    fs::write(&lock_path, &bad_lock).unwrap();
+    let commit_layer = PolicyLayer {
+        label: "test".into(),
+        unlisted: UnlistedPolicy::Error,
+        signed_tags: BTreeMap::new(),
+        required_pins: BTreeMap::from([("org/act1".into(), PinScope::Commit)]),
+    };
+    let col_err = lock_pins(&[wf_path.clone()], &[commit_layer.clone()], &lock_path, false, &opts).unwrap_err();
+    assert_eq!(col_err.kind, PinFailureKind::Collision, "scope upgrade over mismatched digest must be Collision: {col_err:?}");
+
+    fs::write(&lock_path, &raw_lock).unwrap();
+    let (_, upgraded, _) = lock_pins(&[wf_path.clone()], &[commit_layer], &lock_path, false, &opts).unwrap();
+    assert_eq!(upgraded, 1);
+    let locks_commit = parse_lockfile(&lock_path).unwrap();
+    assert_eq!(locks_commit.get(&("org/act1".into(), GitOid::from_hex_auto(&sha1).unwrap())).unwrap().scope, PinScope::Commit);
+
+    // P1-04: attempting to downgrade commit -> tree MUST fail closed.
+    let down_err = lock_pins(&[wf_path.clone()], &[tree_layer], &lock_path, false, &opts).unwrap_err();
+    assert_eq!(down_err.kind, PinFailureKind::PolicyOrMissing);
+    assert!(down_err.message.contains("downgrade"), "err={}", down_err.message);
+
+    // P1-12 / P1-F01: `signed-tag org/act1 commit` + `pin org/act1` agrees on Commit in lock_pins.
+    let combined_layer = PolicyLayer {
+        label: "test".into(),
+        unlisted: UnlistedPolicy::Error,
+        signed_tags: BTreeMap::from([("org/act1".into(), PinScope::Commit)]),
+        required_pins: BTreeMap::from([("org/act1".into(), PinScope::Tree)]),
+    };
+    let lock_combined = dir.join("combined.lock");
+    lock_pins(&[wf_path], &[combined_layer], &lock_combined, false, &opts).unwrap();
+    let combined_map = parse_lockfile(&lock_combined).unwrap();
+    assert_eq!(combined_map.get(&("org/act1".into(), GitOid::from_hex_auto(&sha1).unwrap())).unwrap().scope, PinScope::Commit);
+
+    // P1-04 (Gemini): standalone lockfile entry MUST enforce `signed-tag` policy.
+    let st_layer = PolicyLayer {
+        label: "test".into(),
+        unlisted: UnlistedPolicy::Error,
+        signed_tags: BTreeMap::from([("org/act2".into(), PinScope::Tree)]),
+        required_pins: BTreeMap::new(),
+    };
+    let standalone_only = BTreeMap::from([(("org/act2".into(), act2_oid), LockEntry { scope: PinScope::Tree, digest: act2_tree })]);
+    let st_err = verify_pins(&[], &[st_layer], &standalone_only, &opts).unwrap_err();
+    assert_eq!(st_err.kind, PinFailureKind::PolicyOrMissing);
+    assert!(st_err.message.contains("signed"), "standalone entry must enforce signed-tag policy: {}", st_err.message);
+
+    // P1-05: Collision error MUST take precedence over an earlier PolicyOrMissing error in verify_pins.
+    let two_pin_wf = dir.join("two.yml");
+    fs::write(&two_pin_wf, format!("steps:\n  - uses: org/missing@main\n  - uses: org/act1@{sha1}\n")).unwrap();
+    let bad_entry = BTreeMap::from([(("org/act1".into(), GitOid::from_hex_auto(&sha1).unwrap()), LockEntry { scope: PinScope::Tree, digest: [0x11; 32] })]);
+    let err = verify_pins(&[two_pin_wf], &[], &bad_entry, &opts).unwrap_err();
+    assert_eq!(err.kind, PinFailureKind::Collision, "collision must not be masked by policy error: {err:?}");
+}
+
+#[test]
+fn p1_anchor_tag_strictness_ref_prefix_and_case_pins() {
+    let h = "aa".repeat(32);
+    let make_tag = |body: &str| format!("object {}\ntype commit\ntag v1\ntagger A <a@b> 1 +0000\n\n{body}", "11".repeat(20));
+    assert!(parse_anchor_tag_object(make_tag(&format!("Bolt-Tree:blake3:{h}\n")).as_bytes()).is_err());
+    assert!(parse_anchor_tag_object(make_tag(&format!("Bolt-Tree:  blake3:{h}\n")).as_bytes()).is_err());
+    assert!(parse_anchor_tag_object(make_tag(&format!("Bolt-Tree: blake3:{h} \n")).as_bytes()).is_err());
+    assert!(parse_anchor_tag_object(make_tag(&format!("Bolt-Tree: blake3:{h}\n")).as_bytes()).is_ok());
+
+    assert!(extract_blake3_pin_from_refname(&format!("v1.0+BLAKE3-{h}")).is_err());
+    assert!(extract_blake3_pin_from_refname(&format!("v1.0+Blake3-{h}")).is_err());
+
+    let dir = temp_dir("anchor-strict");
+    let home = dir.join("home");
+    fs::create_dir_all(&home).unwrap();
+    git_ok(&dir, &home, &["init", "--quiet", "-b", "main"]);
+    git_ok(&dir, &home, &["config", "user.name", "Audit Tester"]);
+    git_ok(&dir, &home, &["config", "user.email", "audit@example.org"]);
+    fs::write(dir.join("x.txt"), "data\n").unwrap();
+    git_ok(&dir, &home, &["add", "."]);
+    git_ok(&dir, &home, &["commit", "--quiet", "-m", "c1"]);
+
+    let mut repo = GitRepo::open(Some(&dir)).unwrap();
+    create_anchor_tag(&mut repo, "v1.0", "HEAD", &AnchorTagOptions { sign: false, digest_name: false, message: Some("rel".into()), allow_shallow: false })
+        .unwrap();
+    let err = verify_anchor_tag_with_options(&mut repo, "v1.0", false, true, true, true).unwrap_err();
+    assert!(err.contains("--tree-only") && err.contains("--strict"), "err={err}");
+
+    let tree_v = verify_anchor_tag_with_options(&mut repo, "v1.0", false, true, false, true).unwrap();
+    assert!(tree_v.commit_digest.is_none());
+
+    let head_oid = repo.rev_parse_oid("HEAD").unwrap();
+    let ctx = ContextKeys::new();
+    let head_tree = git_bolt::chain::compute_commit_tree_digest_oid(&mut repo, &ctx, &head_oid).unwrap();
+    let head_commit = inspect_commit_chain_oid(&mut repo, &ctx, &head_oid, None, true, true).unwrap().digest.unwrap();
+    let weird_msg = format!("Bolt-Tree: blake3:{}\nBolt-Commit: blake3:{}\n", to_hex(&head_tree), to_hex(&head_commit));
+    git_ok(&dir, &home, &["tag", "-a", "refs/tags/weird", "-m", &weird_msg]);
+    let v_weird = verify_anchor_tag_with_options(&mut repo, "refs/tags/refs/tags/weird", false, false, false, true).unwrap();
+    assert_eq!(v_weird.tag, "refs/tags/weird");
+}
+
+#[test]
+fn p2_notebook_zero_byte_cross_type_intra_batch_and_hook_ancestor_collision() {
+    let dir = temp_dir("nb-hardening");
+    let home = dir.join("home");
+    fs::create_dir_all(&home).unwrap();
+
+    let empty_nb = dir.join("empty.tsv");
+    fs::write(&empty_nb, "").unwrap();
+    assert!(Notebook::load(&empty_nb).is_err());
+    assert!(Notebook::parse("").is_err());
+
+    let oid = GitOid::Sha1([0x42; 20]);
+    let mut nb = Notebook::default();
+    assert_eq!(nb.check_and_record(ObjKind::Blob, oid, [0x01; 32]).unwrap(), RecordOutcome::Added);
+    assert!(nb.check_and_record(ObjKind::Tree, oid, [0x02; 32]).is_err(), "cross-type OID collision must fail");
+
+    let mut nb2 = Notebook::default();
+    let batch = vec![(ObjKind::Commit, oid, [0xaa; 32]), (ObjKind::Commit, oid, [0xbb; 32])];
+    assert!(nb2.merge_observations(&batch).is_err(), "intra-batch collision must fail");
+
+    if !git_supports_config_hooks() {
+        return;
+    }
+    let up = dir.join("upstream");
+    let local = dir.join("local");
+    fs::create_dir_all(&up).unwrap();
+    git_ok(&up, &home, &["init", "--quiet", "-b", "main"]);
+    fs::write(up.join("f.txt"), "v1\n").unwrap();
+    git_ok(&up, &home, &["add", "."]);
+    git_ok(&up, &home, &["commit", "--quiet", "-m", "c1"]);
+    let c1_sha = git_ok(&up, &home, &["rev-parse", "HEAD"]).trim().to_owned();
+
+    git_ok(&dir, &home, &["clone", "--quiet", &file_url(&up), local.to_str().unwrap()]);
+    assert!(bolt(&local, &home, &["enable", "--local"]).status.success());
+
+    fs::write(up.join("f.txt"), "v2\n").unwrap();
+    git_ok(&up, &home, &["add", "."]);
+    git_ok(&up, &home, &["commit", "--quiet", "-m", "c2"]);
+    let c2_sha = git_ok(&up, &home, &["rev-parse", "HEAD"]).trim().to_owned();
+
+    fs::write(up.join("f.txt"), "v3\n").unwrap();
+    git_ok(&up, &home, &["add", "."]);
+    git_ok(&up, &home, &["commit", "--quiet", "-m", "c3"]);
+
+    let f1 = git_cmd(&local, &home, &["fetch", "origin"]);
+    assert!(f1.status.success(), "first fetch failed: {}", String::from_utf8_lossy(&f1.stderr));
+
+    let nb_dir = home.join(".local/share/git-bolt/notebook");
+    let shard_c2 = nb_dir.join(format!("{}.tsv", &c2_sha[..2]));
+    let shard_txt = fs::read_to_string(&shard_c2).unwrap();
+    assert!(shard_txt.contains(&format!("commit\t{c2_sha}\t")), "ancestor commit c2 must be recorded in shard: {shard_txt}");
+
+    let shard_c1 = nb_dir.join(format!("{}.tsv", &c1_sha[..2]));
+    let orig_c1 = fs::read_to_string(&shard_c1).unwrap();
+    let corrupted: String = orig_c1
+        .lines()
+        .map(|l| if l.starts_with(&format!("commit\t{c1_sha}\t")) { format!("commit\t{c1_sha}\t{}", "ee".repeat(32)) } else { l.to_owned() })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    fs::write(&shard_c1, corrupted).unwrap();
+
+    fs::write(up.join("f.txt"), "v4\n").unwrap();
+    git_ok(&up, &home, &["add", "."]);
+    git_ok(&up, &home, &["commit", "--quiet", "-m", "c4"]);
+
+    let bad_fetch = git_cmd(&local, &home, &["fetch", "origin"]);
+    assert!(!bad_fetch.status.success(), "git fetch MUST abort on ancestor commit collision in local notebook!");
+    assert!(String::from_utf8_lossy(&bad_fetch.stderr).contains("COLLISION"));
+}
+
+#[test]
+fn p2_cli_subdir_verify_symlinks_all_refs_invalid_missing_fetch_flags_and_version_args() {
+    let dir = temp_dir("cli-hardening");
+    let home = dir.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let repo = dir.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    git_ok(&repo, &home, &["init", "--quiet", "-b", "main"]);
+    fs::create_dir_all(repo.join("sub")).unwrap();
+    fs::write(repo.join("sub/file.txt"), "hi\n").unwrap();
+    fs::create_dir_all(repo.join(".github/workflows")).unwrap();
+    fs::write(repo.join(".github/workflows/ci.yml"), "steps:\n  - uses: evil/action@main\n").unwrap();
+    git_ok(&repo, &home, &["add", "."]);
+    git_ok(&repo, &home, &["commit", "--quiet", "-m", "init"]);
+
+    let sub_out = bolt(&repo.join("sub"), &home, &["verify"]);
+    assert!(!sub_out.status.success(), "verify from subdirectory must not skip workflow pins");
+    assert!(String::from_utf8_lossy(&sub_out.stderr).contains("UNPINNED"));
+
+    #[cfg(unix)]
+    {
+        fs::create_dir_all(repo.join(".bolt")).unwrap();
+        let target = dir.join("outside-policy");
+        fs::write(&target, "# git-bolt-policy-v2\nunlisted = ignore\n").unwrap();
+        std::os::unix::fs::symlink(&target, repo.join(".bolt/policy")).unwrap();
+        let sym_out = bolt(&repo, &home, &["verify"]);
+        assert!(!sym_out.status.success(), "symlinked .bolt/policy must fail closed");
+        assert!(String::from_utf8_lossy(&sym_out.stderr).contains("symlink"));
+        fs::remove_file(repo.join(".bolt/policy")).unwrap();
+    }
+
+    for args in [
+        &["verify", "history", "--all-refs", "--json"][..],
+        &["verify", "history", "--all-refs", "--strict"][..],
+        &["verify", "history", "--all-refs", "HEAD"][..],
+    ] {
+        assert!(!bolt(&repo, &home, args).status.success(), "{args:?} must fail closed");
+    }
+
+    let bad_en = bolt(&repo, &home, &["enable", "--local", "--missing", "bogus"]);
+    assert!(!bad_en.status.success());
+    assert!(!git_cmd(&repo, &home, &["config", "--local", "--get", "bolt.notebook"]).status.success());
+
+    for bad_flag in ["--upload=evil", "--filter=blob:none", "--recurse-submodules=yes", "-cfoo=bar"] {
+        let out = bolt(&repo, &home, &["fetch", bad_flag, "origin"]);
+        assert!(!out.status.success(), "fetch {bad_flag} must be rejected");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("refusing"));
+    }
+
+    assert!(!bolt(&repo, &home, &["version", "--bogus"]).status.success());
+
+    let vh = bolt(&repo, &home, &["verify", "history", "--help"]);
+    assert!(vh.status.success());
+    assert!(String::from_utf8_lossy(&vh.stdout).contains("git bolt verify history"));
+
+    assert!(!bolt(&repo, &home, &["tag", "--verify", "v1", "extra"]).status.success());
+    assert!(!bolt(&repo, &home, &["tag", "--verify-all", "--unsigned"]).status.success());
+
+    let mut r = GitRepo::open(Some(&repo)).unwrap();
+    let head = r.rev_parse_oid("HEAD").unwrap();
+    let (_, raw) = r.read_object_oid(&head).unwrap();
+    let parsed = parse_commit_oid(raw, ObjectFormat::Sha1).unwrap();
+    let forged = format!(
+        "tree {}\nauthor A <a@b> 1 +0000\ncommitter A <a@b> 1 +0000\nbolt-tree blake3 {} {}\n\nforged\n",
+        parsed.tree.to_hex(),
+        parsed.tree.to_hex(),
+        "ff".repeat(32)
+    );
+    let forged_oid = r.hash_object_write_oid(ObjKind::Commit, forged.as_bytes()).unwrap();
+    let id_out = bolt(&repo, &home, &["id", &forged_oid.to_hex()]);
+    assert_eq!(id_out.status.code(), Some(2), "git bolt id on forged commit must exit 2");
+}
+
+#[test]
+fn p3_p4_continuation_headers_companion_preservation_uppercase_loose_and_tty_sanitize() {
+    let dir = temp_dir("p3-p4");
+    let home = dir.join("home");
+    fs::create_dir_all(&home).unwrap();
+    git_ok(&dir, &home, &["init", "--quiet", "-b", "main"]);
+    fs::write(dir.join("a.txt"), "hello\n").unwrap();
+    git_ok(&dir, &home, &["add", "."]);
+    git_ok(&dir, &home, &["commit", "--quiet", "-m", "c1"]);
+
+    let mut repo = GitRepo::open(Some(&dir)).unwrap();
+    let head = repo.rev_parse_oid("HEAD").unwrap();
+    let (_, raw) = repo.read_object_oid(&head).unwrap();
+    let parsed = parse_commit_oid(raw, ObjectFormat::Sha1).unwrap();
+
+    let cont_commit = format!(
+        "tree {}\nauthor A <a@b> 1 +0000\ncommitter A <a@b> 1 +0000\nbolt-tree blake3 {} {}\n smuggled-continuation\n\nmsg\n",
+        parsed.tree.to_hex(),
+        parsed.tree.to_hex(),
+        "aa".repeat(32)
+    );
+    let err = parse_commit_oid(cont_commit.into_bytes(), ObjectFormat::Sha1).unwrap_err();
+    assert!(err.message.contains("multi-line"), "continuation on bolt-* blake3 must fail closed: {err:?}");
+
+    let with_companion = format!(
+        "tree {}\nauthor A <a@b> 1 +0000\ncommitter A <a@b> 1 +0000\nbolt-tree sha3-512 {} {}\n\nmsg\n",
+        parsed.tree.to_hex(),
+        parsed.tree.to_hex(),
+        "bb".repeat(32)
+    );
+    let stamped = insert_bolt_headers_oid(with_companion.as_bytes(), &parsed.tree, &[0x11; 32], &[], &BTreeMap::new());
+    let stamped_s = String::from_utf8(stamped).unwrap();
+    assert!(stamped_s.contains("bolt-tree sha3-512 "));
+    assert!(stamped_s.contains("bolt-tree blake3 "));
+
+    let blob_oid = repo.hash_object_write_oid(ObjKind::Blob, b"just a blob").unwrap();
+    let ctx = ContextKeys::new();
+    let rep = inspect_commit_chain_oid(&mut repo, &ctx, &blob_oid, None, true, true).unwrap();
+    assert!(matches!(rep.status, CommitmentStatus::Malformed { .. }));
+    let req_err = rep.require_verified().unwrap_err();
+    assert!(req_err.contains("encountered malformed data"), "err={req_err}");
+    assert!(!req_err.contains("malformed bolt headers"), "err={req_err}");
+
+    let nasty = "a\u{061C}b\u{200B}c\u{2028}d\u{2029}e\u{FEFF}f";
+    assert_eq!(sanitize_for_tty(nasty), "a?b?c?d?e?f");
+}

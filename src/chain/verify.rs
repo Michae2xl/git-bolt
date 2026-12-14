@@ -114,7 +114,7 @@ fn require_verified_fields(commit_oid: GitOid, status: &CommitmentStatus, digest
         CommitmentStatus::Unsupported { algorithms } => {
             Err(format!("commit {hex} carries only unsupported bolt algorithm(s): {} (status: unsupported)", algorithms.join(", ")))
         }
-        CommitmentStatus::Malformed { message } => Err(format!("commit {hex} has malformed bolt headers: {message} (status: malformed)")),
+        CommitmentStatus::Malformed { message } => Err(format!("verification of {hex} encountered malformed data: {message} (status: malformed)")),
         CommitmentStatus::DigestMismatch { message } => Err(format!("commit {hex} failed BLAKE3 digest verification: {message} (status: digest_mismatch)")),
     }
 }
@@ -261,6 +261,10 @@ impl VerifySession {
 
     pub(crate) fn into_cache(self) -> DigestCache {
         self.cache
+    }
+
+    pub(crate) fn iter_session_digests(&self) -> impl Iterator<Item = (ObjKind, GitOid, B3Digest)> + '_ {
+        self.cache.iter_computed_digests()
     }
 
     /// Bind the session to `repo`'s `(common_dir, object_format, effective_shallow_oids)` snapshot;

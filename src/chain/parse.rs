@@ -139,7 +139,7 @@ fn split_two_fields<'a>(s: &'a str, header_name: &str) -> Result<(&'a str, &'a s
     }
 }
 
-fn parse_bolt_header_line(line: &[u8], fmt: ObjectFormat, st: &mut BoltHeaderState) -> Result<(), ChainError> {
+fn parse_bolt_header_line(line: &[u8], has_continuation: bool, fmt: ObjectFormat, st: &mut BoltHeaderState) -> Result<(), ChainError> {
     let (kind, header_name, missing_msg, rest) = if let Some(r) = line.strip_prefix(HEADER_TREE_PREFIX) {
         st.saw_any_tree = true;
         (BoltHeaderKind::Tree, "bolt-tree", "missing arguments", r)
@@ -159,6 +159,9 @@ fn parse_bolt_header_line(line: &[u8], fmt: ObjectFormat, st: &mut BoltHeaderSta
         }
         return validate_unknown_algo_token(rest, header_name, &mut st.unknown_algos);
     };
+    if has_continuation {
+        return Err(ChainError::malformed(format!("malformed multi-line {header_name} blake3 header")));
+    }
 
     let s = std::str::from_utf8(args).map_err(|_| ChainError::malformed(format!("non-UTF-8 {header_name} header")))?;
     match kind {
@@ -207,7 +210,7 @@ pub(super) fn parse_commit_detailed(raw: Vec<u8>, fmt: ObjectFormat) -> Result<P
 
     for b in HeaderBlocks::new(header_bytes) {
         if let Some(line) = b.first
-            && let Err(e) = parse_bolt_header_line(line, fmt, &mut st)
+            && let Err(e) = parse_bolt_header_line(line, b.raw.len() != line.len(), fmt, &mut st)
         {
             record_err(&mut first_err, e);
         }

@@ -89,12 +89,15 @@ pub(crate) fn hash_with_context_key(ctx: &str, data: &[u8]) -> B3Digest {
     hash_prepared(&context_key(ctx), data)
 }
 
-/// Replace ASCII/Unicode control and bidirectional-formatting characters with `?` before printing.
+/// Replace ASCII/Unicode control, line/paragraph separators, zero-width, and bidirectional-formatting characters with `?` before printing.
 pub fn sanitize_for_tty(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
-        let is_bidi = matches!(ch, '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
-        if ch.is_control() || is_bidi {
+        let is_unsafe = matches!(
+            ch,
+            '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+        );
+        if ch.is_control() || is_unsafe {
             out.push('?');
         } else {
             out.push(ch);

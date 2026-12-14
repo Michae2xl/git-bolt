@@ -297,11 +297,14 @@ struct ObjectIndex {
     store_is_disjoint: bool,
 }
 
-/// True iff `path` exists and either cannot be read (fail closed) or contains any
-/// non-empty, non-comment (`#`) line (used for `objects/info/alternates` and `info/grafts`).
+/// True iff `path` exists (or stat fails with anything other than `NotFound`) and either
+/// is not a regular file, cannot be read, or contains any non-empty non-comment (`#`) line.
 fn has_active_lines(path: &Path) -> bool {
-    if !path.exists() {
-        return false;
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+        Ok(m) if !m.file_type().is_file() => return true,
+        Ok(_) => {}
     }
     match fs::read_to_string(path) {
         Ok(text) => text.lines().any(|l| {
@@ -326,7 +329,9 @@ impl ObjectIndex {
         if env::var("GIT_BOLT_NO_CACHE").as_deref() == Ok("1") {
             return None;
         }
-        if env::var_os("GIT_OBJECT_DIRECTORY").is_some_and(|v| !v.is_empty()) || env::var_os("GIT_ALTERNATE_OBJECT_DIRECTORIES").is_some_and(|v| !v.is_empty())
+        if env::var_os("GIT_OBJECT_DIRECTORY").is_some_and(|v| !v.is_empty())
+            || env::var_os("GIT_ALTERNATE_OBJECT_DIRECTORIES").is_some_and(|v| !v.is_empty())
+            || env::var_os("GIT_GRAFT_FILE").is_some_and(|v| !v.is_empty())
         {
             return None;
         }
@@ -351,9 +356,7 @@ impl ObjectIndex {
             for entry in entries {
                 let entry = entry.ok()?;
                 let fname = entry.file_name();
-                let Some(name) = fname.to_str() else {
-                    continue;
-                };
+                let name = fname.to_str()?;
                 if name.ends_with(".pack") {
                     let hash = parse_pack_stem(name, ".pack", format)?;
                     pack_paths.insert(hash, entry.path());
@@ -398,7 +401,15 @@ impl ObjectIndex {
             let Some(dstr) = dname.to_str() else {
                 continue;
             };
-            if dstr.len() != 2 || !is_lower_hex(dstr) {
+            if dstr.len() != 2 {
+                continue;
+            }
+            if !is_lower_hex(dstr) {
+                // Fail closed on uppercase hex fanout dirs (`AA`) which shadow lowercase loose
+                // objects on case-insensitive filesystems (macOS APFS, Windows NTFS).
+                if dstr.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return None;
+                }
                 continue;
             }
             let dpath = dir_ent.path();
@@ -410,7 +421,13 @@ impl ObjectIndex {
                 let file_ent = file_ent.ok()?;
                 let fname = file_ent.file_name();
                 let fstr = fname.to_str()?;
-                if fstr.starts_with("tmp_obj_") || fstr.len() != loose_rest_len || !is_lower_hex(fstr) {
+                if fstr.starts_with("tmp_obj_") || fstr.len() != loose_rest_len {
+                    continue;
+                }
+                if !is_lower_hex(fstr) {
+                    if fstr.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return None;
+                    }
                     continue;
                 }
                 if loose.len() >= MAX_LOOSE_SCAN {
@@ -993,6 +1010,13 @@ mod tests {
         fs::write(&grafts, format!("{}\n", oid_a.to_hex())).unwrap();
         assert!(ObjectIndex::scan(&root, ObjectFormat::Sha1).is_none(), "active legacy info/grafts must disable disk cache");
         fs::remove_file(&grafts).unwrap();
+
+        // 6. P4-1: uppercase-hex loose fanout dir disables cache fail-closed (case-insensitive FS shadowing).
+        let upper_dir = root.join("objects/AA");
+        fs::create_dir_all(&upper_dir).unwrap();
+        fs::write(upper_dir.join("bb".repeat(19)), b"shadow").unwrap();
+        assert!(ObjectIndex::scan(&root, ObjectFormat::Sha1).is_none(), "uppercase loose hex dir must disable disk cache");
+        fs::remove_dir_all(&upper_dir).unwrap();
 
         let _ = fs::remove_dir_all(&root);
     }

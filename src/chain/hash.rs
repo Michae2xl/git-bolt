@@ -1,7 +1,7 @@
 //! Canonical BLAKE3 blob, tree, submodule gitlink, and commit digest computation.
 
 use super::cache::{DigestCache, PlainTreeMemo};
-use super::parse::{ChainError, CommitClassOid, ParsedCommitOid, parse_commit_oid};
+use super::parse::{ChainError, ChainErrorKind, CommitClassOid, ParsedCommitOid, parse_commit_oid};
 use super::verify::{SubmoduleCoverage, verify_commit_chain_oid};
 use super::{GitlinkMap, GitlinkOidMap, StagedDigests, gitlinks_to_oid_map, gitlinks_to_sha1_map};
 use crate::cache::{PackDeps, merge_pack_deps, pack_deps_for_object};
@@ -107,7 +107,11 @@ pub(super) fn open_contained_submodule(canon_work_tree: &Path, canon_modules: Op
     if dg_meta.file_type().is_symlink() {
         return Ok(None);
     }
-    if dg_meta.file_type().is_file() {
+    const MAX_GITDIR_FILE_BYTES: u64 = 64 * 1024;
+    let candidate_gitdir = if dg_meta.file_type().is_file() {
+        if dg_meta.len() > MAX_GITDIR_FILE_BYTES {
+            return Ok(None);
+        }
         let Ok(raw) = std::fs::read_to_string(&dot_git) else {
             return Ok(None);
         };
@@ -119,8 +123,28 @@ pub(super) fn open_contained_submodule(canon_work_tree: &Path, canon_modules: Op
         if !path_in_allowed_roots(&resolved, &canon_child, canon_modules) {
             return Ok(None);
         }
-    } else if !dg_meta.file_type().is_dir() {
+        resolved
+    } else if dg_meta.file_type().is_dir() {
+        dot_git.clone()
+    } else {
         return Ok(None);
+    };
+    // Pre-open `commondir` containment check so a malicious submodule `.git/commondir`
+    // cannot point `git` outside the worktree/modules before `GitRepo::open` runs.
+    let commondir_file = candidate_gitdir.join("commondir");
+    if let Ok(cm) = std::fs::symlink_metadata(&commondir_file) {
+        if cm.file_type().is_symlink() || !cm.file_type().is_file() || cm.len() > MAX_GITDIR_FILE_BYTES {
+            return Ok(None);
+        }
+        let Ok(raw_cd) = std::fs::read_to_string(&commondir_file) else {
+            return Ok(None);
+        };
+        let cd_rel = raw_cd.lines().next().unwrap_or("").trim();
+        let cd_target = Path::new(cd_rel);
+        let cd_resolved = if cd_target.is_absolute() { cd_target.to_path_buf() } else { candidate_gitdir.join(cd_target) };
+        if !path_in_allowed_roots(&cd_resolved, &canon_child, canon_modules) {
+            return Ok(None);
+        }
     }
     let sub_repo = GitRepo::open(Some(&canon_child))?;
     if path_in_allowed_roots(&sub_repo.git_dir, &canon_child, canon_modules) && path_in_allowed_roots(&sub_repo.common_dir, &canon_child, canon_modules) {
@@ -171,6 +195,7 @@ where
             return Err(ChainError::mismatch("expected tree while scanning gitlinks"));
         }
         for e in parse_git_tree_oid(&raw, repo.object_format).map_err(ChainError::mismatch)? {
+            crate::canonical::validate_tree_entry_name(&e.name).map_err(ChainError::malformed)?;
             #[cfg(unix)]
             let child_path = {
                 use std::os::unix::ffi::OsStrExt;
@@ -178,15 +203,32 @@ where
             };
             #[cfg(not(unix))]
             let child_path = match std::str::from_utf8(&e.name) {
-                Ok(name_str) => dir_path.join(name_str),
-                Err(_) if e.is_gitlink => return Err(ChainError::malformed("non-UTF-8 submodule path cannot be verified on this platform")),
+                Ok(name_str) => {
+                    // Reject Windows separators, drive prefixes, and UNC/device components BEFORE
+                    // touching `symlink_metadata` so an untrusted tree cannot trigger SMB probes or
+                    // escape the worktree via `PathBuf::join`.
+                    let mut comps = Path::new(name_str).components();
+                    let is_safe_single = !name_str.contains('\\')
+                        && !name_str.contains(':')
+                        && matches!((comps.next(), comps.next()), (Some(std::path::Component::Normal(_)), None));
+                    if !is_safe_single {
+                        continue;
+                    }
+                    dir_path.join(name_str)
+                }
+                Err(_) if e.is_gitlink || (e.is_dir && tree_has_gitlink(repo, &e.oid, cache)?) => {
+                    return Err(ChainError::malformed("non-UTF-8 submodule path cannot be verified on this platform"));
+                }
                 Err(_) => continue,
             };
             if e.is_dir {
                 if tree_has_gitlink(repo, &e.oid, cache)? && std::fs::symlink_metadata(&child_path).is_ok_and(|m| m.file_type().is_dir()) {
                     stack.push((e.oid, child_path, depth + 1));
                 }
-            } else if e.is_gitlink && std::fs::symlink_metadata(child_path.join(".git")).is_ok() {
+            } else if e.is_gitlink
+                && std::fs::symlink_metadata(&child_path).is_ok_and(|m| m.file_type().is_dir())
+                && std::fs::symlink_metadata(child_path.join(".git")).is_ok()
+            {
                 visit(e.oid, &canon_wt, canon_modules.as_deref(), &child_path)?;
             }
         }
@@ -219,10 +261,16 @@ pub(super) fn resolve_local_gitlinks_cached(
         if !out.contains_key(&gitlink_oid)
             && let Ok(Some(mut sub_repo)) = open_contained_submodule(canon_wt, canon_modules, child_path)
             && sub_repo.object_format == gitlink_oid.format()
-            && let Ok(rep) = verify_commit_chain_oid(&mut sub_repo, ctx, &gitlink_oid, None, true, true)
-            && let Some(sub_b3) = rep.digest
         {
-            out.insert(gitlink_oid, sub_b3);
+            match verify_commit_chain_oid(&mut sub_repo, ctx, &gitlink_oid, None, true, true) {
+                Ok(rep) => {
+                    if let Some(sub_b3) = rep.digest {
+                        out.insert(gitlink_oid, sub_b3);
+                    }
+                }
+                Err(e) if matches!(e.kind, ChainErrorKind::Incomplete | ChainErrorKind::ShallowBoundary) => {}
+                Err(e) => return Err(e),
+            }
         }
         Ok(())
     })?;

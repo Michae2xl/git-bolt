@@ -409,13 +409,24 @@ fn write_sig_file(tmp_dir: &Path, label: &str, armor: &str) -> Result<PathBuf, S
 
 fn verify_ssh_sig(program: &str, tmp_dir: &Path, label: &str, payload: &[u8], armor: &str) -> Result<(), String> {
     let sig_path = write_sig_file(tmp_dir, label, armor)?;
-    let mut cmd = scrubbed_signer_cmd(program);
-    cmd.args(["-Y", "check-novalidate", "-n", "git", "-s"]).arg(&sig_path);
-    let out = run_with_stdin(cmd, program, payload)?;
-    if !out.status.success() {
-        return Err(format!("{program} -Y check-novalidate ({label}) failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    let run_one = |prog: &str| -> Result<(), String> {
+        let mut cmd = scrubbed_signer_cmd(prog);
+        cmd.args(["-Y", "check-novalidate", "-n", "git", "-s"]).arg(&sig_path);
+        let out = run_with_stdin(cmd, prog, payload)?;
+        if !out.status.success() {
+            return Err(format!("{prog} -Y check-novalidate ({label}) failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        Ok(())
+    };
+    match run_one(program) {
+        Ok(()) => Ok(()),
+        Err(err) if program != "ssh-keygen" => {
+            // Signing-only SSH wrappers (e.g. 1Password `op-ssh-sign`) implement `-Y sign` only,
+            // matching Git's `gpg-interface.c` which verifies via stock `ssh-keygen`.
+            run_one("ssh-keygen").map_err(|_| err)
+        }
+        Err(err) => Err(err),
     }
-    Ok(())
 }
 
 fn cfg_nonempty(repo: &GitRepo, key: &str) -> Result<Option<String>, String> {

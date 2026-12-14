@@ -249,8 +249,17 @@ pub(crate) fn is_executable_file(path: &Path) -> bool {
 
 struct BatchProc {
     child: Child,
-    stdin: BufWriter<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
+    stdin: Option<BufWriter<ChildStdin>>,
+    stdout: Option<BufReader<ChildStdout>>,
+}
+
+impl Drop for BatchProc {
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        drop(self.stdout.take());
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 impl BatchProc {
@@ -258,31 +267,34 @@ impl BatchProc {
         let mut cmd = scrubbed_git_cmd(real_git, Some(git_dir));
         cmd.args(["cat-file", "--batch-command"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         let mut child = cmd.spawn().map_err(|e| StoreError::failed(format!("spawn git cat-file --batch-command: {e}")))?;
-        let stdin = BufWriter::new(child.stdin.take().ok_or_else(|| StoreError::failed("no cat-file stdin"))?);
-        let stdout = BufReader::with_capacity(64 * 1024, child.stdout.take().ok_or_else(|| StoreError::failed("no cat-file stdout"))?);
+        let stdin = Some(BufWriter::new(child.stdin.take().ok_or_else(|| StoreError::failed("no cat-file stdin"))?));
+        let stdout = Some(BufReader::with_capacity(64 * 1024, child.stdout.take().ok_or_else(|| StoreError::failed("no cat-file stdout"))?));
         Ok(Self { child, stdin, stdout })
+    }
+
+    fn stdout_mut(&mut self) -> Result<&mut BufReader<ChildStdout>, StoreError> {
+        self.stdout.as_mut().ok_or_else(|| StoreError::failed("cat-file stdout closed"))
     }
 
     fn send_cmd(&mut self, verb: &str, oid: &GitOid) -> Result<(ObjKind, u64), StoreError> {
         let hex = oid.to_hex();
-        writeln!(self.stdin, "{verb} {hex}").and_then(|()| self.stdin.flush()).map_err(|e| StoreError::failed(format!("cat-file write/flush: {e}")))?;
-        let line = read_bounded_batch_line(&mut self.stdout)?;
+        let stdin = self.stdin.as_mut().ok_or_else(|| StoreError::failed("cat-file stdin closed"))?;
+        writeln!(stdin, "{verb} {hex}").and_then(|()| stdin.flush()).map_err(|e| StoreError::failed(format!("cat-file write/flush: {e}")))?;
+        let line = read_bounded_batch_line(self.stdout_mut()?)?;
         parse_batch_header(&line, oid, &hex)
     }
 
     fn read_trailing_lf(&mut self) -> Result<(), StoreError> {
         let mut nl = [0u8; 1];
-        self.stdout.read_exact(&mut nl).map_err(|e| StoreError::failed(format!("cat-file trailing newline: {e}")))?;
+        self.stdout_mut()?.read_exact(&mut nl).map_err(|e| StoreError::failed(format!("cat-file trailing newline: {e}")))?;
         if nl[0] != b'\n' {
             return Err(StoreError::failed("cat-file framing error: expected trailing newline"));
         }
         Ok(())
     }
 
-    fn shutdown(mut self) {
-        drop(self.stdin);
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+    fn shutdown(self) {
+        drop(self);
     }
 }
 
@@ -305,7 +317,7 @@ pub struct GitRepo {
 /// never steer discovery, object reads, or hook probes to another repository.
 pub fn scrubbed_git_cmd(real_git: &Path, git_dir: Option<&Path>) -> Command {
     let mut cmd = Command::new(real_git);
-    for var in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_INDEX_FILE"] {
+    for var in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_INDEX_FILE", "GIT_GRAFT_FILE"] {
         cmd.env_remove(var);
     }
     cmd.arg("--no-replace-objects").env("GIT_NO_REPLACE_OBJECTS", "1").env("GIT_NO_LAZY_FETCH", "1");
@@ -365,21 +377,29 @@ impl GitRepo {
         let mut shallow = HashSet::new();
         let mut shallow_oids = HashSet::new();
         let shallow_file = common_dir.join("shallow");
-        if shallow_file.exists() {
-            let raw = fs::read_to_string(&shallow_file).map_err(|e| format!("read {}: {e}", shallow_file.display()))?;
-            for line in raw.lines() {
-                let s = line.trim();
-                if s.is_empty() {
-                    continue;
+        match fs::symlink_metadata(&shallow_file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("stat {}: {e}", shallow_file.display())),
+            Ok(meta) => {
+                if !meta.file_type().is_file() {
+                    return Err(format!("{} is not a regular file", shallow_file.display()));
                 }
-                let oid = GitOid::from_hex(s, object_format).map_err(|e| format!("malformed entry in {}: {e}", shallow_file.display()))?;
-                if let GitOid::Sha1(b) = oid {
-                    shallow.insert(b);
+                let raw = fs::read_to_string(&shallow_file).map_err(|e| format!("read {}: {e}", shallow_file.display()))?;
+                for line in raw.lines() {
+                    let s = line.trim();
+                    if s.is_empty() {
+                        continue;
+                    }
+                    let oid = GitOid::from_hex(s, object_format).map_err(|e| format!("malformed entry in {}: {e}", shallow_file.display()))?;
+                    if let GitOid::Sha1(b) = oid {
+                        shallow.insert(b);
+                    }
+                    shallow_oids.insert(oid);
                 }
-                shallow_oids.insert(oid);
             }
         }
 
+        let fallback_wt = || if git_dir.file_name() == Some(OsStr::new(".git")) { git_dir.parent().map(Path::to_path_buf) } else { None };
         let work_tree_path = if is_bare || explicit_git_dir.is_some() {
             None
         } else {
@@ -389,13 +409,12 @@ impl GitRepo {
             }
             wt_cmd.args(["rev-parse", "--show-toplevel"]);
             match wt_cmd.output() {
-                Ok(o) if o.status.success() => String::from_utf8(o.stdout)
-                    .ok()
-                    .map(|s| s.strip_suffix('\n').unwrap_or(&s).to_owned())
-                    .filter(|s| !s.is_empty())
-                    .map(PathBuf::from)
-                    .or_else(|| git_dir.parent().map(Path::to_path_buf)),
-                _ => git_dir.parent().map(Path::to_path_buf),
+                Ok(o) if o.status.success() => {
+                    let raw = o.stdout.strip_suffix(b"\n").unwrap_or(&o.stdout);
+                    let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+                    if raw.is_empty() { fallback_wt() } else { Some(path_from_bytes(raw)?) }
+                }
+                _ => fallback_wt(),
             }
         };
 
@@ -439,6 +458,29 @@ impl GitRepo {
         S: AsRef<OsStr>,
     {
         self.cmd().args(args).output().map_err(|e| format!("run git: {e}"))
+    }
+
+    /// Run a Git subcommand feeding `input` over stdin on a scoped thread (avoiding both OS
+    /// argv length limits and stdout/stdin pipe deadlocks, while always reaping the child).
+    pub fn run_output_with_input<I, S>(&self, args: I, input: &[u8]) -> Result<Output, String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let mut child =
+            self.cmd().args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("spawn git: {e}"))?;
+        let mut stdin = child.stdin.take().ok_or_else(|| "missing git child stdin".to_string())?;
+        let (write_res, out_res) = std::thread::scope(|s| {
+            let writer = s.spawn(move || stdin.write_all(input));
+            let out = child.wait_with_output();
+            let w = writer.join().map_err(|_| std::io::Error::other("stdin writer thread panicked")).and_then(|r| r);
+            (w, out)
+        });
+        let out = out_res.map_err(|e| format!("wait git: {e}"))?;
+        if out.status.success() {
+            write_res.map_err(|e| format!("write git stdin: {e}"))?;
+        }
+        Ok(out)
     }
 
     pub fn rev_parse_oid(&self, rev: &str) -> Result<GitOid, String> {
@@ -490,16 +532,7 @@ impl GitRepo {
     }
 
     pub fn hash_object_write_oid(&self, kind: ObjKind, bytes: &[u8]) -> Result<GitOid, String> {
-        let mut child = self
-            .cmd()
-            .args(["hash-object", "-w", "-t", kind.as_str(), "--stdin"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("spawn git hash-object: {e}"))?;
-        child.stdin.take().unwrap().write_all(bytes).map_err(|e| format!("write git hash-object: {e}"))?;
-        let out = child.wait_with_output().map_err(|e| format!("wait git hash-object: {e}"))?;
+        let out = self.run_output_with_input(["hash-object", "-w", "-t", kind.as_str(), "--stdin"], bytes)?;
         if !out.status.success() {
             return Err(format!("git hash-object failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
         }
@@ -516,17 +549,29 @@ impl GitRepo {
     }
 
     pub fn resolve_full_refname(&self, rev: &str) -> Result<Option<String>, String> {
-        let out = self.run_output(["rev-parse", "--symbolic-full-name", rev])?;
+        if rev.is_empty() || rev.starts_with('-') {
+            return Ok(None);
+        }
+        let out = self.run_output(["rev-parse", "--verify", "--symbolic-full-name", rev])?;
         if !out.status.success() {
             return Ok(None);
         }
-        let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        if s.is_empty() { Ok(None) } else { Ok(Some(s)) }
+        let s = String::from_utf8(out.stdout).map_err(|_| "non-UTF-8 refname".to_string())?;
+        let trimmed = s.strip_suffix('\n').unwrap_or(&s);
+        let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        if trimmed.contains('\n') {
+            return Err(format!("revision {:?} resolved to multiple refs", sanitize_for_tty(rev)));
+        }
+        Ok(Some(trimmed.to_owned()))
     }
 
     pub fn for_each_ref_oid(&self, pattern: Option<&str>) -> Result<Vec<(String, GitOid)>, String> {
         let mut args: Vec<OsString> = vec!["for-each-ref".into(), "--format=%(objectname) %(refname)".into()];
         if let Some(p) = pattern {
+            args.push("--".into());
             args.push(p.into());
         }
         let out = self.run_output(args)?;
@@ -550,6 +595,7 @@ impl GitRepo {
     }
 
     pub fn for_each_ref(&self, pattern: Option<&str>) -> Result<Vec<(String, Oid)>, String> {
+        self.require_sha1("for_each_ref")?;
         self.for_each_ref_oid(pattern)?.into_iter().map(|(r, o)| Ok((r, o.as_sha1()?))).collect()
     }
 
@@ -572,10 +618,8 @@ impl GitRepo {
         if self.config_get_checked("extensions.partialclone").ok().flatten().is_some() {
             return true;
         }
-        self.run_output(["config", "--get-regexp", "^remote\\..*\\.promisor$"]).is_ok_and(|o| {
-            o.status.success()
-                && String::from_utf8_lossy(&o.stdout).lines().any(|l| l.split_whitespace().nth(1).is_some_and(|v| v.eq_ignore_ascii_case("true")))
-        })
+        self.run_output(["config", "--type=bool", "--get-regexp", "^remote\\..*\\.promisor$"])
+            .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).lines().any(|l| l.rsplit_once(' ').is_some_and(|(_, v)| v == "true")))
     }
 
     fn annotate_missing(&self, mut e: StoreError) -> StoreError {
@@ -618,7 +662,7 @@ impl GitRepo {
                 return Err(StoreError::failed(format!("{} object {} exceeds 64 MiB limit ({len} bytes)", kind.as_str(), oid.to_hex())));
             }
             let mut buf = vec![0u8; len];
-            proc.stdout.read_exact(&mut buf).map_err(|e| StoreError::failed(format!("cat-file body read: {e}")))?;
+            proc.stdout_mut()?.read_exact(&mut buf).map_err(|e| StoreError::failed(format!("cat-file body read: {e}")))?;
             proc.read_trailing_lf()?;
             Ok((kind, buf))
         })
@@ -654,7 +698,14 @@ impl GitRepo {
             return Err(map_mismatch(kind));
         }
         let (out, remaining) = {
-            let mut limited = (&mut proc.stdout).take(size);
+            let stdout = match proc.stdout_mut() {
+                Ok(s) => s,
+                Err(e) => {
+                    self.finish_batch(proc, false);
+                    return Err(map_store(e));
+                }
+            };
+            let mut limited = stdout.take(size);
             let r = consumer(size, &mut limited);
             (r, limited.limit())
         };

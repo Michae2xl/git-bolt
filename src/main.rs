@@ -1,20 +1,21 @@
 use git_bolt::anchor::{AnchorTagOptions, create_anchor_tag, verify_all_anchor_tags, verify_anchor_tag_with_options};
 use git_bolt::canonical::ContextKeys;
-use git_bolt::chain::{ChainError, ChainErrorKind, compute_commit_tree_digest_oid, peel_to_commit_oid, verify_commit_chain_oid};
-use git_bolt::git::{GitRepo, resolve_real_git, scrubbed_git_cmd};
+use git_bolt::chain::{ChainError, ChainErrorKind, CommitmentStatus, compute_commit_tree_digest_oid, peel_to_commit_oid, verify_commit_chain_oid};
+use git_bolt::git::{GitOid, GitRepo, resolve_real_git, scrubbed_git_cmd};
 use git_bolt::hex::{decode_lower_hex, to_hex};
 use git_bolt::hooks::{
-    coverage_report_verbose, create_bolt_tag, disable_bolt, doctor_report, enable_bolt, enable_bolt_read_only, format_bolt_tag, format_verify_report_oid_human,
-    format_verify_report_oid_json, fsck_repo_with_options, inspect_revision_oid, run_post_commit_hook, run_post_merge_hook, run_post_rewrite_hook,
-    run_reference_transaction_hook, set_missing_policy, status_report,
+    MissingPolicy, coverage_report_verbose, create_bolt_tag, disable_bolt, doctor_report, enable_bolt, enable_bolt_read_only, format_bolt_tag,
+    format_verify_report_oid_human, format_verify_report_oid_json, fsck_repo_with_options, inspect_revision_oid, run_post_commit_hook, run_post_merge_hook,
+    run_post_rewrite_hook, run_reference_transaction_hook, set_missing_policy, status_report,
 };
 use git_bolt::notebook::{Notebook, scan_repo_to_path};
 use git_bolt::pins::{
     DEFAULT_LOCKFILE_REL, DEFAULT_POLICY_REL, PinError, PinFailureKind, PinOptions, PolicyLayer, UnlistedPolicy, collect_workflow_files,
     default_user_policy_path, lock_pins, parse_lockfile, parse_policy_file, verify_pins,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -107,6 +108,9 @@ fn subcommand_help(cmd: &str) -> Option<&'static str> {
         "status" => "usage: git bolt status\n\nPrint a concise summary of active hooks, local notebook, policy, lockfile, and current repository.\n",
         "doctor" => "usage: git bolt doctor\n\nRead-only check of Git 2.56+ availability, hook setup, policy, and repository compatibility.\n",
         "check" => "usage: git bolt check [<rev>] [--expect <64-hex>] [--no-shallow] [--strict] [--verify-submodules] [--json]\n",
+        "verify history" => {
+            "usage: git bolt verify history [<rev>] [--expect <64-hex>] [--no-shallow] [--strict] [--verify-submodules] [--all-refs] [--json]\n"
+        }
         "fsck" => "usage: git bolt fsck [--no-shallow]\n",
         "policy" => "usage: git bolt policy --missing ignore|warn|error [--global | --local]\n",
         "coverage" => "usage: git bolt coverage [-v | --verbose]\n",
@@ -116,7 +120,16 @@ fn subcommand_help(cmd: &str) -> Option<&'static str> {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let mut args: Vec<String> = Vec::new();
+    for raw in env::args_os().skip(1) {
+        match raw.into_string() {
+            Ok(s) => args.push(s),
+            Err(_) => {
+                eprintln!("git-bolt: error: non-UTF-8 command-line argument");
+                return ExitCode::from(1);
+            }
+        }
+    }
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
         print!("{USAGE}");
         return ExitCode::SUCCESS;
@@ -149,18 +162,21 @@ fn main() -> ExitCode {
         "id" => cmd_id(&args[1..]),
         "status" => cmd_status(&args[1..]),
         "doctor" => cmd_doctor(&args[1..]),
-        "check" => cmd_verify_history(&args[1..]),
+        "check" => cmd_verify_history(&args[1..], "check"),
         "fsck" => cmd_fsck(&args[1..]),
         "policy" => cmd_policy(&args[1..]),
         "coverage" => cmd_coverage(&args[1..]),
-        "-V" | "--version" | "version" => {
-            if args.get(1).is_some_and(|a| matches!(a.as_str(), "-h" | "--help")) {
-                print!("{}", subcommand_help("version").unwrap());
-            } else {
+        "-V" | "--version" | "version" => match args.get(1..) {
+            Some([]) | None => {
                 println!("git-bolt {}", env!("CARGO_PKG_VERSION"));
+                Ok(())
             }
-            Ok(())
-        }
+            Some([a]) if matches!(a.as_str(), "-h" | "--help") => {
+                print!("{}", subcommand_help("version").unwrap());
+                Ok(())
+            }
+            Some([other, ..]) => Err(CliErr { code: 1, msg: format!("unknown option for version: {other}") }),
+        },
         other => Err(CliErr { code: 1, msg: format!("unknown subcommand {other:?}\n\n{USAGE}") }),
     };
 
@@ -247,25 +263,40 @@ fn parse_common_pin_opt(arg: &str, it: &mut std::slice::Iter<'_, String>, opts: 
     }
 }
 
-fn load_policy_layers(explicit_policy: Option<&Path>, include_personal: bool) -> Result<Vec<PolicyLayer>, String> {
+/// Resolve the repository worktree root (when inside a non-bare Git repo), else `.`.
+fn repo_worktree_root() -> PathBuf {
+    GitRepo::open(None).ok().and_then(|r| r.work_tree()).unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Distinguish genuinely absent (`NotFound` -> `Ok(false)`) from symlinks, directories,
+/// permission errors, or regular files (`Ok(true)` so strict parsers fail closed on bad types).
+fn default_path_present(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("stat {}: {e}", path.display())),
+    }
+}
+
+fn load_policy_layers(root: &Path, explicit_policy: Option<&Path>, include_personal: bool) -> Result<Vec<PolicyLayer>, String> {
     let mut layers = Vec::new();
     if let Some(p) = explicit_policy {
         layers.push(parse_policy_file(p, "policy")?);
     } else {
-        let def = Path::new(DEFAULT_POLICY_REL);
-        if def.is_file() {
-            layers.push(parse_policy_file(def, "repo")?);
+        let def = root.join(DEFAULT_POLICY_REL);
+        if default_path_present(&def)? {
+            layers.push(parse_policy_file(&def, "repo")?);
         }
     }
     if include_personal {
         if let Ok(repo) = GitRepo::open(None) {
             let local_pol = repo.git_dir.join("bolt").join("policy");
-            if local_pol.is_file() {
+            if default_path_present(&local_pol)? {
                 layers.push(parse_policy_file(&local_pol, "local-personal")?);
             }
         }
         if let Some(user_pol) = default_user_policy_path() {
-            if user_pol.is_file() {
+            if default_path_present(&user_pol)? {
                 layers.push(parse_policy_file(&user_pol, "user-personal")?);
             }
         }
@@ -273,11 +304,11 @@ fn load_policy_layers(explicit_policy: Option<&Path>, include_personal: bool) ->
     Ok(layers)
 }
 
-fn discover_workflows(explicit_paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+fn discover_workflows(root: &Path, explicit_paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     let mut paths = explicit_paths.to_vec();
     if paths.is_empty() {
-        let def_wf = PathBuf::from(".github").join("workflows");
-        if def_wf.is_dir() {
+        let def_wf = root.join(".github").join("workflows");
+        if default_path_present(&def_wf)? {
             paths.push(def_wf);
         }
     }
@@ -288,7 +319,7 @@ fn cmd_enable_disable(args: &[String], enable: bool) -> CliResult {
     let cmd = if enable { "enable" } else { "disable" };
     let mut scope = ScopeFlags::default();
     let mut stamp_commits = false;
-    let mut missing: Option<String> = None;
+    let mut missing: Option<MissingPolicy> = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         if matches!(a.as_str(), "-h" | "--help") {
@@ -300,7 +331,8 @@ fn cmd_enable_disable(args: &[String], enable: bool) -> CliResult {
             continue;
         }
         if enable && a == "--missing" {
-            missing = Some(it.next().ok_or("--missing requires ignore, warn, or error")?.clone());
+            let raw = it.next().ok_or("--missing requires ignore, warn, or error")?;
+            missing = Some(MissingPolicy::parse(raw)?);
             continue;
         }
         if !scope.take(a) {
@@ -318,8 +350,8 @@ fn cmd_enable_disable(args: &[String], enable: bool) -> CliResult {
             println!("Enabled git-bolt ({label} read-only verification + local notebook; commits are never rewritten).");
         }
         if let Some(pol) = missing {
-            set_missing_policy(global, &pol)?;
-            println!("Set bolt.missing = {pol} ({label}).");
+            set_missing_policy(global, pol.as_str())?;
+            println!("Set bolt.missing = {} ({label}).", pol.as_str());
         }
     } else {
         disable_bolt(global)?;
@@ -399,10 +431,15 @@ fn cmd_id(args: &[String]) -> CliResult {
     let commit_oid = peel_to_commit_oid(&mut repo, &oid)?;
     let ctx = ContextKeys::new();
     if tree_mode {
-        let dig = compute_commit_tree_digest_oid(&mut repo, &ctx, &commit_oid).map_err(|e| e.message)?;
+        let dig = compute_commit_tree_digest_oid(&mut repo, &ctx, &commit_oid)?;
         println!("{}", to_hex(&dig));
     } else {
         let report = verify_commit_chain_oid(&mut repo, &ctx, &commit_oid, None, true, true)?;
+        match &report.status {
+            CommitmentStatus::DigestMismatch { message } => return Err(CliErr { code: 2, msg: message.clone() }),
+            other if other.failure_message().is_some() => return Err(CliErr { code: 1, msg: other.failure_message().unwrap().to_owned() }),
+            _ => {}
+        }
         let dig = report.digest.ok_or_else(|| "missing computed tip digest".to_string())?;
         println!("{}", to_hex(&dig));
     }
@@ -418,7 +455,7 @@ fn cmd_verify(args: &[String]) -> CliResult {
             }
             "pins" => return cmd_verify_pins(&args[1..]),
             "tag" => return cmd_verify_tag(&args[1..]),
-            "history" => return cmd_verify_history(&args[1..]),
+            "history" => return cmd_verify_history(&args[1..], "verify history"),
             _ => {}
         }
     }
@@ -428,7 +465,7 @@ fn cmd_verify(args: &[String]) -> CliResult {
     while i < args.len() {
         match args[i].as_str() {
             "--expect" | "--strict" | "--verify-submodules" | "--json" | "--all-refs" => {
-                return cmd_verify_history(args);
+                return cmd_verify_history(args, "verify history");
             }
             "--notebook" | "--policy" | "--lockfile" | "--github-base" | "--map" | "--unlisted" => {
                 i += 2;
@@ -438,7 +475,7 @@ fn cmd_verify(args: &[String]) -> CliResult {
                 i += 1;
                 continue;
             }
-            other if !other.starts_with('-') => return cmd_verify_history(args),
+            other if !other.starts_with('-') => return cmd_verify_history(args, "verify history"),
             _ => {
                 i += 1;
             }
@@ -479,21 +516,24 @@ fn cmd_verify_all(args: &[String]) -> CliResult {
 
     let path = resolve_notebook_path(nb_path)?;
     let mut repo = GitRepo::open(None)?;
+    let root = repo.work_tree().unwrap_or_else(|| PathBuf::from("."));
     let scan = scan_repo_to_path(&mut repo, &path, !no_shallow, read_only)?;
     let tags = verify_all_anchor_tags(&mut repo, true, verify_sig, false, !no_shallow)?;
 
     let pin_summary = if skip_pins {
         "pins skipped".to_owned()
     } else {
-        let wf_files = discover_workflows(&[])?;
-        let lf = lockfile_path.unwrap_or_else(|| PathBuf::from(DEFAULT_LOCKFILE_REL));
-        let has_policy = policy_path.as_deref().is_some_and(Path::is_file) || Path::new(DEFAULT_POLICY_REL).is_file();
-        let has_lock = lf.is_file();
-        if wf_files.is_empty() && !has_lock && !has_policy {
+        let wf_files = discover_workflows(&root, &[])?;
+        let layers = load_policy_layers(&root, policy_path.as_deref(), personal)?;
+        let locks = if let Some(explicit_lf) = &lockfile_path {
+            parse_lockfile(explicit_lf)?
+        } else {
+            let def_lf = root.join(DEFAULT_LOCKFILE_REL);
+            if default_path_present(&def_lf)? { parse_lockfile(&def_lf)? } else { BTreeMap::new() }
+        };
+        if wf_files.is_empty() && locks.is_empty() && layers.is_empty() {
             "0 pin files".to_owned()
         } else {
-            let layers = load_policy_layers(policy_path.as_deref(), personal)?;
-            let locks = if has_lock { parse_lockfile(&lf)? } else { BTreeMap::new() };
             let pr = verify_pins(&wf_files, &layers, &locks, &pin_opts).map_err(CliErr::from_pin)?;
             for line in &pr.verified_lines {
                 println!("{line}");
@@ -530,10 +570,15 @@ fn cmd_verify_pins(args: &[String]) -> CliResult {
             other => paths.push(PathBuf::from(other)),
         }
     }
-    let wf_files = discover_workflows(&paths)?;
-    let layers = load_policy_layers(policy_path.as_deref(), personal)?;
-    let lf = lockfile_path.unwrap_or_else(|| PathBuf::from(DEFAULT_LOCKFILE_REL));
-    let locks = if lf.is_file() { parse_lockfile(&lf)? } else { BTreeMap::new() };
+    let root = repo_worktree_root();
+    let wf_files = discover_workflows(&root, &paths)?;
+    let layers = load_policy_layers(&root, policy_path.as_deref(), personal)?;
+    let locks = if let Some(explicit_lf) = &lockfile_path {
+        parse_lockfile(explicit_lf)?
+    } else {
+        let def_lf = root.join(DEFAULT_LOCKFILE_REL);
+        if default_path_present(&def_lf)? { parse_lockfile(&def_lf)? } else { BTreeMap::new() }
+    };
     if wf_files.is_empty() && locks.is_empty() {
         return Err("no workflow files or `.bolt/pins.lock` found".into());
     }
@@ -586,7 +631,7 @@ fn cmd_verify_tag(args: &[String]) -> CliResult {
     Ok(())
 }
 
-fn cmd_verify_history(args: &[String]) -> CliResult {
+fn cmd_verify_history(args: &[String], help_key: &str) -> CliResult {
     let mut rev: Option<&str> = None;
     let mut expected: Option<[u8; 32]> = None;
     let (mut no_shallow, mut strict, mut verify_submodules, mut all_refs, mut json) = (false, false, false, false, false);
@@ -594,7 +639,7 @@ fn cmd_verify_history(args: &[String]) -> CliResult {
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "-h" | "--help" => {
-                print!("{}", subcommand_help("check").unwrap());
+                print!("{}", subcommand_help(help_key).unwrap());
                 return Ok(());
             }
             "--expect" => {
@@ -619,27 +664,40 @@ fn cmd_verify_history(args: &[String]) -> CliResult {
             }
         }
     }
-    let mut repo = GitRepo::open(None)?;
     if all_refs {
+        if rev.is_some() || expected.is_some() || strict || verify_submodules || json {
+            return Err(CliErr { code: 1, msg: "--all-refs cannot be combined with <rev>, --expect, --strict, --verify-submodules, or --json".into() });
+        }
+        let mut repo = GitRepo::open(None)?;
         println!("{}", fsck_repo_with_options(&mut repo, !no_shallow)?);
         return Ok(());
     }
+    let mut repo = GitRepo::open(None)?;
     let target = rev.unwrap_or("HEAD");
     let report = inspect_revision_oid(&mut repo, target, expected.as_ref(), no_shallow, verify_submodules)?;
     if json {
         println!("{}", format_verify_report_oid_json(&report));
     }
     if strict {
+        if let CommitmentStatus::DigestMismatch { message } = &report.status {
+            return Err(CliErr { code: 2, msg: message.clone() });
+        }
         let _ = report.require_verified()?;
         if verify_submodules && report.submodules.asserted_blake3_gitlinks > 0 {
-            return Err(format!(
-                "{} asserted BLAKE3 submodule gitlink(s) could not be independently verified (check out submodules locally)",
-                report.submodules.asserted_blake3_gitlinks
-            )
-            .into());
+            return Err(CliErr {
+                code: 1,
+                msg: format!(
+                    "{} asserted BLAKE3 submodule gitlink(s) could not be independently verified (check out submodules locally)",
+                    report.submodules.asserted_blake3_gitlinks
+                ),
+            });
         }
-    } else if let Some(msg) = report.status.failure_message() {
-        return Err(msg.into());
+    } else {
+        match &report.status {
+            CommitmentStatus::DigestMismatch { message } => return Err(CliErr { code: 2, msg: message.clone() }),
+            other if other.failure_message().is_some() => return Err(CliErr { code: 1, msg: other.failure_message().unwrap().to_owned() }),
+            _ => {}
+        }
     }
     if !json {
         println!("{}", format_verify_report_oid_human(target, &report)?);
@@ -685,12 +743,13 @@ fn cmd_lock(args: &[String]) -> CliResult {
             other => paths.push(PathBuf::from(other)),
         }
     }
-    let wf_files = discover_workflows(&paths)?;
+    let root = repo_worktree_root();
+    let wf_files = discover_workflows(&root, &paths)?;
     if wf_files.is_empty() {
         return Err("no workflow files found (pass path(s) or run inside a repo with `.github/workflows`)".into());
     }
-    let layers = load_policy_layers(policy_path.as_deref(), false)?;
-    let lf = lockfile_path.unwrap_or_else(|| PathBuf::from(DEFAULT_LOCKFILE_REL));
+    let layers = load_policy_layers(&root, policy_path.as_deref(), false)?;
+    let lf = lockfile_path.unwrap_or_else(|| root.join(DEFAULT_LOCKFILE_REL));
     let (checked, added, pruned) = lock_pins(&wf_files, &layers, &lf, check_only, &opts).map_err(CliErr::from_pin)?;
     if check_only {
         if added > 0 || pruned > 0 {
@@ -739,12 +798,45 @@ fn cmd_scan(args: &[String]) -> CliResult {
 }
 
 fn is_forbidden_fetch_arg(arg: &str) -> bool {
-    matches!(arg, "-C" | "-c" | "--git-dir" | "--work-tree" | "--config-env" | "--upload-pack" | "--exec-path")
-        || arg.starts_with("--git-dir=")
-        || arg.starts_with("--work-tree=")
-        || arg.starts_with("--config-env=")
-        || arg.starts_with("--upload-pack=")
-        || arg.starts_with("--exec-path=")
+    if arg == "-C" || arg == "-c" || arg.starts_with("-C") || arg.starts_with("-c") {
+        return true;
+    }
+    let flag = arg.split_once('=').map_or(arg, |(f, _)| f);
+    if !flag.starts_with("--") || flag.len() <= 2 {
+        return false;
+    }
+    // Reject exact flags AND any unambiguous Git parse-options abbreviation (e.g. `--upload=<cmd>`).
+    const FORBIDDEN_LONG: [&str; 8] =
+        ["--git-dir", "--work-tree", "--config-env", "--upload-pack", "--exec-path", "--filter", "--recurse-submodules", "--recurse-submodules-default"];
+    FORBIDDEN_LONG.iter().any(|&full| full.starts_with(flag))
+}
+
+fn restore_refs_snapshot(repo: &GitRepo, before: &BTreeMap<String, GitOid>) -> Result<(), String> {
+    let after: BTreeMap<String, GitOid> = repo.for_each_ref_oid(None)?.into_iter().collect();
+    let mut script = String::new();
+    let all_names: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
+    for name in all_names {
+        match (before.get(name), after.get(name)) {
+            (Some(old_oid), Some(cur_oid)) if old_oid != cur_oid => {
+                script.push_str(&format!("update {name} {}\n", old_oid.to_hex()));
+            }
+            (Some(old_oid), None) => {
+                script.push_str(&format!("create {name} {}\n", old_oid.to_hex()));
+            }
+            (None, Some(_)) => {
+                script.push_str(&format!("delete {name}\n"));
+            }
+            _ => {}
+        }
+    }
+    if script.is_empty() {
+        return Ok(());
+    }
+    let out = repo.run_output_with_input(["update-ref", "--stdin"], script.as_bytes())?;
+    if !out.status.success() {
+        return Err(format!("restore pre-fetch refs failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    Ok(())
 }
 
 fn cmd_fetch(args: &[String]) -> CliResult {
@@ -779,21 +871,42 @@ fn cmd_fetch(args: &[String]) -> CliResult {
     }
     let cwd = env::current_dir().map_err(|e| format!("current_dir: {e}"))?;
     let mut repo = GitRepo::open(Some(&cwd))?;
+    let before_refs: BTreeMap<String, GitOid> = repo.for_each_ref_oid(None)?.into_iter().collect();
     let real_git = resolve_real_git()?;
-    let status = scrubbed_git_cmd(&real_git, None).current_dir(&cwd).arg("fetch").args(&git_args).status().map_err(|e| format!("run git fetch: {e}"))?;
-    if !status.success() {
-        return Err(format!("git fetch failed with exit status {:?}", status.code()).into());
-    }
+    let status = scrubbed_git_cmd(&real_git, None)
+        .current_dir(&cwd)
+        .args(["fetch", "--no-recurse-submodules"])
+        .args(&git_args)
+        .status()
+        .map_err(|e| format!("run git fetch: {e}"))?;
+
+    // Always verify fetched objects/refs even when `git fetch` exited non-zero (partial update),
+    // and roll back refs on verification failure so colliding objects never stay referenced.
     let path = resolve_notebook_path(nb_path)?;
-    let scan = scan_repo_to_path(&mut repo, &path, true, read_only)
-        .map_err(|e| format!("{e}\nHint: to purge dangling fetched objects run `git gc --prune=now --no-cruft`"))?;
-    let tags = verify_all_anchor_tags(&mut repo, true, verify_sig, false, true)
-        .map_err(|e| format!("{e}\nHint: to purge dangling fetched objects run `git gc --prune=now --no-cruft`"))?;
-    println!(
-        "git-bolt fetch: OK ({} commit(s), {} tree(s), {} blob(s) [+{} new, {} matched]; {} anchored tag(s))",
-        scan.commits_checked, scan.trees_checked, scan.blobs_checked, scan.added, scan.matched, tags
-    );
-    Ok(())
+    let verify_res: Result<(git_bolt::notebook::ScanReport, usize), String> = scan_repo_to_path(&mut repo, &path, true, read_only).and_then(|scan| {
+        let tags = verify_all_anchor_tags(&mut repo, true, verify_sig, false, true)?;
+        Ok((scan, tags))
+    });
+
+    match verify_res {
+        Err(err) => {
+            let rollback_note = match restore_refs_snapshot(&repo, &before_refs) {
+                Ok(()) => "Pre-fetch refs were restored; run `git gc --prune=now --no-cruft` to purge dangling fetched objects.".to_owned(),
+                Err(rb) => format!("WARNING: failed to restore pre-fetch refs ({rb}); inspect refs before running `git gc`."),
+            };
+            Err(CliErr::from_msg(format!("{err}\n{rollback_note}")))
+        }
+        Ok((scan, tags)) => {
+            if !status.success() {
+                return Err(CliErr { code: 1, msg: format!("git fetch failed with exit status {:?}", status.code()) });
+            }
+            println!(
+                "git-bolt fetch: OK ({} commit(s), {} tree(s), {} blob(s) [+{} new, {} matched]; {} anchored tag(s))",
+                scan.commits_checked, scan.trees_checked, scan.blobs_checked, scan.added, scan.matched, tags
+            );
+            Ok(())
+        }
+    }
 }
 
 fn cmd_status(args: &[String]) -> CliResult {
@@ -882,6 +995,10 @@ fn cmd_tag(args: &[String]) -> CliResult {
     }
     if lightweight && (message.is_some() || unsigned || digest_name) {
         return Err("cannot combine --lightweight with -m/--message, --unsigned, or --digest-name".into());
+    }
+    let has_create_flags = lightweight || unsigned || digest_name || message.is_some();
+    if (verify_one.is_some() || verify_all) && (!positionals.is_empty() || has_create_flags) {
+        return Err("unexpected extra arguments or creation flags with --verify / --verify-all".into());
     }
 
     let mut repo = GitRepo::open(None)?;

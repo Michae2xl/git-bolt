@@ -8,7 +8,7 @@ use crate::canonical::{B3Digest, sanitize_for_tty};
 use crate::git::GitOid;
 use crate::hex::{decode_lower_hex, to_hex};
 use crate::notebook::read_bounded_regular_file;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -257,13 +257,23 @@ pub fn default_user_policy_path() -> Option<PathBuf> {
         .map(|h| PathBuf::from(h).join(".config").join("git-bolt").join("policy"))
 }
 
-// --- Fail-closed GitHub Actions workflow YAML `uses:` scanner (block-scalar aware) ---
+// --- Fail-closed GitHub Actions workflow YAML `uses:` scanner (block-scalar & flow-aware) ---
 
 fn strip_yaml_comment_outside_quotes(line: &str) -> &str {
-    let mut quote: Option<u8> = None;
     let bytes = line.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
         if let Some(q) = quote {
+            if q == b'"' && b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if q == b'\'' && b == b'\'' && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                i += 2;
+                continue;
+            }
             if b == q {
                 quote = None;
             }
@@ -272,6 +282,7 @@ fn strip_yaml_comment_outside_quotes(line: &str) -> &str {
         } else if b == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
             return &line[..i];
         }
+        i += 1;
     }
     line
 }
@@ -280,33 +291,227 @@ fn split_yaml_value(rhs: &str) -> &str {
     let trimmed = rhs.trim_start();
     if let Some(quote) = trimmed.chars().next().filter(|&c| c == '\'' || c == '"') {
         let rest = &trimmed[1..];
-        if let Some(end) = rest.find(quote) {
-            return &rest[..end];
+        let bytes = rest.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if quote == '"' && bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if quote == '\'' && bytes[i] == b'\'' && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == quote as u8 {
+                return &rest[..i];
+            }
+            i += 1;
         }
     }
-    if let Some(idx) = trimmed.find('#') {
-        if idx == 0 || trimmed.as_bytes()[idx - 1].is_ascii_whitespace() {
-            return trimmed[..idx].trim();
-        }
-    }
-    trimmed.trim()
+    strip_yaml_comment_outside_quotes(trimmed).trim()
 }
 
-fn detect_unsupported_uses_syntax(after_dash: &str) -> Option<&'static str> {
+/// True when `r` is a valid YAML block-scalar indicator (`|` or `>` followed by at most
+/// one chomping indicator `+`/`-` and/or one indentation digit `1`..=`9`).
+fn is_yaml_block_scalar_header(r: &str) -> bool {
+    let Some(rest) = r.strip_prefix('|').or_else(|| r.strip_prefix('>')) else {
+        return false;
+    };
+    let mut saw_chomp = false;
+    let mut saw_digit = false;
+    for b in rest.bytes() {
+        if matches!(b, b'+' | b'-') && !saw_chomp {
+            saw_chomp = true;
+        } else if (b'1'..=b'9').contains(&b) && !saw_digit {
+            saw_digit = true;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// Return true if `code` (already comment-stripped) contains a YAML mapping key named `uses`
+/// (plain `uses:` or quoted `"uses":` / `'uses':`) outside string values, e.g. inside a flow
+/// mapping `{ name: x, uses: evil/a@v1 }` or flow sequence `[{ uses: ... }]`, while NOT firing
+/// on ordinary string values such as `env: { MESSAGE: "This build uses the shared cache" }`.
+fn contains_flow_uses_key(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    let mut i = 0usize;
+    let mut expect_key = true;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'{' | b'[' | b',' | b'?') {
+            expect_key = true;
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'}' | b']') {
+            expect_key = false;
+            i += 1;
+            continue;
+        }
+        if b == b':' && (i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace() || matches!(bytes[i + 1], b',' | b'}' | b']')) {
+            expect_key = false;
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            let q = b;
+            let start = i + 1;
+            i += 1;
+            let mut has_escape = false;
+            while i < bytes.len() {
+                if q == b'"' && bytes[i] == b'\\' {
+                    has_escape = true;
+                    i += 2;
+                    continue;
+                }
+                if q == b'\'' && bytes[i] == b'\'' && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == q {
+                    break;
+                }
+                i += 1;
+            }
+            let inner = &code[start..i.min(bytes.len())];
+            if i < bytes.len() {
+                i += 1;
+            }
+            let mut j = i;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let followed_by_colon = j < bytes.len() && bytes[j] == b':';
+            if expect_key && followed_by_colon && (inner == "uses" || (q == b'"' && has_escape)) {
+                return true;
+            }
+            expect_key = false;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && !matches!(bytes[i], b':' | b',' | b'{' | b'}' | b'[' | b']') {
+            i += 1;
+        }
+        let tok = &code[start..i];
+        let mut j = i;
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        let followed_by_colon = j < bytes.len() && bytes[j] == b':';
+        if expect_key && followed_by_colon && tok == "uses" {
+            return true;
+        }
+        expect_key = false;
+    }
+    false
+}
+
+/// Update net flow-collection bracket depth (`{`/`[` vs `}`/`]`) outside quotes on a
+/// comment-stripped line, ignoring `run:` scalar lines.
+fn flow_depth_delta(code: &str) -> isize {
+    let after_dash = code.strip_prefix('-').filter(|r| r.is_empty() || r.starts_with(char::is_whitespace)).map_or(code, str::trim_start);
+    if let Some((k, _)) = after_dash.split_once(':') {
+        if k.trim() == "run" {
+            return 0;
+        }
+    }
+    let bytes = code.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut delta = 0isize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if q == b'"' && b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if q == b'\'' && b == b'\'' && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'\'' || b == b'"' {
+            quote = Some(b);
+        } else if b == b'{' || b == b'[' {
+            delta += 1;
+        } else if b == b'}' || b == b']' {
+            delta -= 1;
+        }
+        i += 1;
+    }
+    delta
+}
+
+fn detect_unsupported_uses_syntax(after_dash: &str, in_flow: bool) -> Option<&'static str> {
     let starts_quoted_uses =
         after_dash.strip_prefix("\"uses\"").or_else(|| after_dash.strip_prefix("'uses'")).is_some_and(|rest| rest.trim_start().starts_with(':'));
     if starts_quoted_uses {
         return Some("quoted `uses` key is not supported; use plain `uses: owner/repo@<sha>`");
     }
-    let is_flow_mapping = if after_dash.starts_with('{') {
-        true
-    } else if let Some((key, val)) = after_dash.split_once(':') {
-        key.trim() != "run" && val.trim_start().starts_with('{')
-    } else {
-        false
-    };
-    if is_flow_mapping && after_dash.contains("uses") && after_dash.contains(':') {
-        return Some("flow-mapping `{ uses: ... }` is not supported; use standard block `uses: owner/repo@<sha>`");
+    // Escaped double-quoted mapping key (e.g. `"u\x73es": ...`)
+    if after_dash.starts_with('"') {
+        let bytes = after_dash.as_bytes();
+        let mut i = 1usize;
+        let mut has_esc = false;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' {
+                has_esc = true;
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                if has_esc && after_dash[i + 1..].trim_start().starts_with(':') {
+                    return Some("escaped quoted YAML mapping key is not supported; use plain `uses: owner/repo@<sha>`");
+                }
+                break;
+            }
+            i += 1;
+        }
+    }
+    // Explicit YAML mapping key (`? uses`, `? "uses"`, `? 'uses'`)
+    if let Some(rest) = after_dash.strip_prefix('?') {
+        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+            let k = rest.trim();
+            if matches!(k, "uses" | "\"uses\"" | "'uses'") || (k.starts_with('"') && k.contains('\\')) {
+                return Some("explicit YAML `? uses` key is not supported; use plain `uses: owner/repo@<sha>`");
+            }
+        }
+    }
+    // Anchored or tagged key (`&a uses:`, `!!str uses:`)
+    if after_dash.starts_with('&') || after_dash.starts_with('!') {
+        if let Some((_, rest)) = after_dash.split_once(char::is_whitespace) {
+            let t = rest.trim_start();
+            if t.strip_prefix("uses")
+                .or_else(|| t.strip_prefix("\"uses\""))
+                .or_else(|| t.strip_prefix("'uses'"))
+                .is_some_and(|r| r.trim_start().starts_with(':'))
+            {
+                return Some("anchored or tagged `uses:` key is not supported; use plain `uses: owner/repo@<sha>`");
+            }
+        }
+    }
+    // Flow collections (`{ uses: ... }`, `steps: [{ uses: ... }]`, multi-line flow mappings)
+    let is_flow_line = in_flow
+        || after_dash.starts_with('{')
+        || after_dash.starts_with('[')
+        || after_dash.split_once(':').is_some_and(|(k, v)| {
+            k.trim() != "run" && {
+                let vt = v.trim_start();
+                vt.starts_with('{') || vt.starts_with('[')
+            }
+        });
+    if is_flow_line && contains_flow_uses_key(after_dash) {
+        return Some("flow-collection `{ uses: ... }` is not supported; use standard block `uses: owner/repo@<sha>`");
     }
     None
 }
@@ -314,6 +519,7 @@ fn detect_unsupported_uses_syntax(after_dash: &str) -> Option<&'static str> {
 #[derive(Default)]
 struct YamlBlockState {
     block_indent: Option<usize>,
+    flow_depth: usize,
 }
 
 impl YamlBlockState {
@@ -336,43 +542,57 @@ impl YamlBlockState {
             return;
         }
         let code = strip_yaml_comment_outside_quotes(trimmed);
-        let after_dash = code.strip_prefix('-').map_or(code, str::trim_start);
+        // Measure the actual mapping-key column so `- name: |` followed by sibling `uses:`
+        // at column `indent + 2` exits the block scalar cleanly instead of skipping `uses:`.
+        let (key_indent, after_dash) = if let Some(rest) = code.strip_prefix('-') {
+            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+                let trimmed_rest = rest.trim_start();
+                let offset = code.len() - trimmed_rest.len();
+                (indent + offset, trimmed_rest)
+            } else {
+                (indent, code)
+            }
+        } else {
+            (indent, code)
+        };
         if let Some((key, rhs)) = after_dash.split_once(':') {
             if key.trim() == "uses" {
                 return;
             }
             let r = rhs.trim();
-            if r.starts_with('|') || r.starts_with('>') {
-                self.block_indent = Some(indent);
+            if is_yaml_block_scalar_header(r) {
+                self.block_indent = Some(key_indent);
+                return;
             }
         }
+        let delta = flow_depth_delta(code);
+        self.flow_depth = self.flow_depth.saturating_add_signed(delta);
     }
 }
 
-/// Parse a single workflow YAML line for an external `uses: owner/repo[/path]@<ref>` pin.
-pub fn parse_workflow_uses_line(source: &Path, line_no: usize, line: &str) -> Result<Option<WorkflowPin>, String> {
+fn parse_workflow_uses_line_with_flow(source: &Path, line_no: usize, line: &str, in_flow: bool) -> Result<Option<WorkflowPin>, String> {
     let trimmed = line.trim_start();
     if trimmed.is_empty() || trimmed.starts_with('#') {
         return Ok(None);
     }
     let code_part = strip_yaml_comment_outside_quotes(trimmed);
-    let after_dash_code = code_part.strip_prefix('-').map_or(code_part, str::trim_start);
-    let after_dash = trimmed.strip_prefix('-').map_or(trimmed, str::trim_start);
-    let Some(rhs) = after_dash.strip_prefix("uses").and_then(|s| s.trim_start().strip_prefix(':')) else {
-        if let Some(reason) = detect_unsupported_uses_syntax(after_dash_code) {
+    let after_dash_code = code_part.strip_prefix('-').filter(|r| r.is_empty() || r.starts_with(char::is_whitespace)).map_or(code_part, str::trim_start);
+    let after_dash = trimmed.strip_prefix('-').filter(|r| r.is_empty() || r.starts_with(char::is_whitespace)).map_or(trimmed, str::trim_start);
+    let Some(rhs) = (!in_flow).then(|| after_dash.strip_prefix("uses").and_then(|s| s.trim_start().strip_prefix(':'))).flatten() else {
+        if let Some(reason) = detect_unsupported_uses_syntax(after_dash_code, in_flow) {
             return Err(format!("{}:{line_no}: {reason}", source.display()));
         }
         return Ok(None);
     };
     let val = split_yaml_value(rhs);
-    if val.is_empty() || val.starts_with('|') || val.starts_with('>') || val.starts_with('&') || val.starts_with('*') {
+    if val.is_empty() || val.starts_with('|') || val.starts_with('>') || val.starts_with('&') || val.starts_with('*') || val.contains("${{") {
         return Err(format!(
-            "{}:{line_no}: multi-line, block-scalar, or anchored `uses:` syntax ({:?}) is not supported; write single-line `uses: owner/repo@<sha>`",
+            "{}:{line_no}: unsupported `uses:` syntax ({:?}); write single-line `uses: owner/repo@<sha>`",
             source.display(),
             sanitize_for_tty(val)
         ));
     }
-    if val.starts_with("./") || val.starts_with(".\\") || val.starts_with("docker://") || val.contains("${{") {
+    if val.starts_with("./") || val.starts_with(".\\") || val.starts_with("docker://") {
         return Ok(None);
     }
     let Some((target, git_ref)) = val.rsplit_once('@') else {
@@ -396,16 +616,41 @@ pub fn parse_workflow_uses_line(source: &Path, line_no: usize, line: &str) -> Re
     }))
 }
 
+/// Parse a single workflow YAML line for an external `uses: owner/repo[/path]@<ref>` pin.
+pub fn parse_workflow_uses_line(source: &Path, line_no: usize, line: &str) -> Result<Option<WorkflowPin>, String> {
+    parse_workflow_uses_line_with_flow(source, line_no, line, false)
+}
+
+/// Validate that a workflow file uses only standard LF/CRLF line breaks (rejecting bare CR,
+/// Unicode line breaks U+0085/U+2028/U+2029, and C0 controls other than TAB/LF/CR that YAML
+/// 1.1 parsers may split differently from Rust `str::lines()`).
+fn validate_workflow_line_breaks(path: &Path, raw: &str) -> Result<(), String> {
+    let bytes = raw.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\r' && bytes.get(i + 1) != Some(&b'\n') {
+            return Err(format!("{}: contains bare CR (`\\r`) line break (ambiguous YAML line splitting)", path.display()));
+        }
+        if b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r') {
+            return Err(format!("{}: contains disallowed control byte 0x{b:02x}", path.display()));
+        }
+    }
+    if raw.chars().any(|c| matches!(c, '\u{0085}' | '\u{2028}' | '\u{2029}')) {
+        return Err(format!("{}: contains non-ASCII YAML line separator (U+0085/U+2028/U+2029)", path.display()));
+    }
+    Ok(())
+}
+
 /// Parse all external `uses:` references from a GitHub Actions workflow YAML file.
 pub fn parse_workflow_file(path: &Path) -> Result<Vec<WorkflowPin>, String> {
     let raw = read_bounded_regular_file(path)?;
+    validate_workflow_line_breaks(path, &raw)?;
     let mut pins = Vec::new();
     let mut block = YamlBlockState::default();
     for (idx, line) in raw.lines().enumerate() {
         if block.step_in_block(line) {
             continue;
         }
-        if let Some(pin) = parse_workflow_uses_line(path, idx + 1, line)? {
+        if let Some(pin) = parse_workflow_uses_line_with_flow(path, idx + 1, line, block.flow_depth > 0)? {
             pins.push(pin);
         } else {
             block.note_non_uses_line(line);
@@ -414,23 +659,43 @@ pub fn parse_workflow_file(path: &Path) -> Result<Vec<WorkflowPin>, String> {
     Ok(pins)
 }
 
-/// Collect workflow YAML files from explicit paths (files or directories).
+/// Collect workflow YAML files from explicit paths (files or directories), deduplicating
+/// overlapping inputs while preserving first-occurrence order.
 pub fn collect_workflow_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     let mut out = Vec::new();
+    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut push_unique = |p: PathBuf| {
+        let key = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        if seen.insert(key) {
+            out.push(p);
+        }
+    };
     for p in paths {
-        if p.is_file() {
-            out.push(p.clone());
-        } else if p.is_dir() {
+        let meta = fs::symlink_metadata(p).map_err(|_| format!("workflow path does not exist: {}", p.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing symlinked workflow path: {}", p.display()));
+        }
+        if meta.file_type().is_file() {
+            push_unique(p.clone());
+        } else if meta.file_type().is_dir() {
             let mut entries: Vec<PathBuf> = fs::read_dir(p)
                 .map_err(|e| format!("read dir {}: {e}", p.display()))?
                 .filter_map(Result::ok)
                 .map(|e| e.path())
-                .filter(|f| f.is_file() && matches!(f.extension().and_then(|s| s.to_str()), Some("yml" | "yaml")))
+                .filter(|f| matches!(f.extension().and_then(|s| s.to_str()), Some("yml" | "yaml")))
                 .collect();
             entries.sort();
-            out.extend(entries);
+            for f in entries {
+                let fmeta = fs::symlink_metadata(&f).map_err(|e| format!("stat {}: {e}", f.display()))?;
+                if fmeta.file_type().is_symlink() {
+                    return Err(format!("refusing symlinked workflow file: {}", f.display()));
+                }
+                if fmeta.file_type().is_file() {
+                    push_unique(f);
+                }
+            }
         } else {
-            return Err(format!("workflow path does not exist: {}", p.display()));
+            return Err(format!("unsupported workflow path: {}", p.display()));
         }
     }
     Ok(out)

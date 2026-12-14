@@ -54,7 +54,13 @@ pub fn agree<T: Eq>(a: Option<T>, b: Option<T>, on_conflict: impl FnOnce(&T, &T)
 pub fn extract_blake3_pin_from_refname(refname: &str) -> Result<Option<[u8; 32]>, String> {
     let mut found: Option<[u8; 32]> = None;
     for token in refname.split(['/', '.', '+']) {
-        if let Some(payload) = token.strip_prefix(BLAKE3_PREFIX) {
+        if token.as_bytes().get(..BLAKE3_PREFIX.len()).is_some_and(|p| p.eq_ignore_ascii_case(BLAKE3_PREFIX.as_bytes())) {
+            if !token.starts_with(BLAKE3_PREFIX) {
+                // Fail closed on mixed/uppercase variants (`+BLAKE3-...`) which can alias
+                // lowercase refs on case-insensitive filesystems (macOS APFS / Windows NTFS).
+                return Err(format!("non-lowercase blake3 digest pin prefix in token {token:?}"));
+            }
+            let payload = &token[BLAKE3_PREFIX.len()..];
             if payload.len() == BLAKE3_HEX_LEN {
                 let dig = decode_lower_hex::<32>(payload)?;
                 found = agree(found, Some(dig), |_, _| format!("conflicting blake3 digest pins in refname {refname:?}"))?;

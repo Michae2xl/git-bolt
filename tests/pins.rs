@@ -142,6 +142,8 @@ fn lock_and_verify_pins_keep_workflow_yaml_untouched_and_distinguish_missing_vs_
     assert_eq!(col_lk.status.code(), Some(2), "`git bolt lock` must refuse to overwrite mismatched digest with exit 2");
 
     // 6. Floating tag ref (`@v2`) fails closed with UNPINNED REF (exit 1); flow-mapping `{ uses: ... }` rejected!
+    // Restore valid lockfile first so the floating-ref test isn't masked by step 5's simulated collision (exit 2).
+    fs::write(consumer.join(".bolt/pins.lock"), &lock_txt2).unwrap();
     fs::write(&wf_path, "jobs:\n  b:\n    steps:\n      - uses: acme/checkout@v2\n").unwrap();
     let fl = bolt(&consumer, &home, &["verify", "pins", "--map", &map_arg]);
     assert_eq!(fl.status.code(), Some(1));

@@ -11,18 +11,26 @@ use crate::canonical::{
 use crate::git::{GitOid, GitRepo, ObjKind, Oid};
 use crate::hex::to_hex;
 
+fn is_blake3_bolt_header(line: &[u8]) -> bool {
+    let Some(rest) =
+        line.strip_prefix(HEADER_TREE_PREFIX).or_else(|| line.strip_prefix(HEADER_PARENT_PREFIX)).or_else(|| line.strip_prefix(HEADER_GITLINK_PREFIX))
+    else {
+        return false;
+    };
+    let tok = HEADER_ALGO_TOKEN.as_bytes();
+    rest == tok || rest.strip_prefix(tok).is_some_and(|r| r.starts_with(b" "))
+}
+
 /// Insert `bolt-tree`, `bolt-parent`, and `bolt-gitlink` headers immediately after the
 /// `committer` header block (including any space-prefixed continuation lines), preserving
-/// any unrelated headers intact (`Sha1` or `Sha256`).
+/// any unrelated headers and non-`blake3` companion `bolt-*` headers intact (`Sha1` or `Sha256`).
 pub fn insert_bolt_headers_oid(raw_commit: &[u8], tree_oid: &GitOid, tree_dig: &B3Digest, parent_digs: &[B3Digest], gitlinks: &GitlinkOidMap) -> Vec<u8> {
     let (header_bytes, body_opt) = split_header_body(raw_commit);
     let mut new_chunks: Vec<Vec<u8>> = Vec::with_capacity(8 + parent_digs.len() + gitlinks.len());
     let mut inserted = false;
 
     for block in HeaderBlocks::new(header_bytes) {
-        if let Some(first) = block.first
-            && (first.starts_with(HEADER_TREE_PREFIX) || first.starts_with(HEADER_PARENT_PREFIX) || first.starts_with(HEADER_GITLINK_PREFIX))
-        {
+        if block.first.is_some_and(is_blake3_bolt_header) {
             continue;
         }
         new_chunks.push(block.raw.to_vec());
@@ -135,7 +143,9 @@ pub(crate) fn stamp_parsed_commit_in_cache(
         }
         match crate::sign::extract_and_strip_gpgsig(&parsed.raw, fmt) {
             Ok(Some(s)) => Some(s),
-            Ok(None) => None,
+            Ok(None) => {
+                return Ok(StampOutcome::ResignFailed("commit carries a signature header that could not be extracted for this object format".to_owned()));
+            }
             Err(reason) => return Ok(StampOutcome::ResignFailed(reason)),
         }
     } else {
