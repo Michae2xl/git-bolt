@@ -91,7 +91,7 @@ Bolt-Commit: blake3:<64-hex>
 
 Both digests live in the tag, never in a commit. Keep using GitHub's merge button, Squash, Rebase and merge, Merge Queues, and Dependabot. Your teammates keep working as before.
 
-Pass `--digest-name` to put the commit digest in the tag name as well (`v1.4.0+blake3-<64-hex>`), or `--unsigned` to create an unsigned anchor tag.
+Pass `--digest-name` to put the commit digest in the tag name as well (`v1.4.0+blake3-<64-hex>`—recommended for high-assurance releases and immutable release URLs; see [Advanced use](ADVANCED.md#4-digest-bound-tags-tagblake3-64-hex)), or `--unsigned` to create an unsigned anchor tag.
 
 ### Check a release
 

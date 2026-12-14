@@ -215,3 +215,47 @@ fn native_sha256_repo_bolt_tag_create_and_verify() {
     assert_eq!(verify_all_bolt_tags(&mut repo, false).unwrap(), 1);
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn plain_repo_tag_format_works_without_stamping_and_strict_fails_closed() {
+    let root = temp_dir("plain-format");
+    let home = root.join("home");
+    let repo_dir = root.join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo_dir).unwrap();
+    run_git_ok(&repo_dir, &home, &["init", "--quiet", "-b", "main"]);
+    fs::write(repo_dir.join("a.txt"), "plain v2 repo\n").unwrap();
+    run_git_ok(&repo_dir, &home, &["add", "."]);
+    run_git_ok(&repo_dir, &home, &["commit", "--quiet", "-m", "plain init"]);
+
+    let run_bolt = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_git-bolt"))
+            .current_dir(&repo_dir)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Tag Test")
+            .env("GIT_AUTHOR_EMAIL", "tag@example.org")
+            .env("GIT_COMMITTER_NAME", "Tag Test")
+            .env("GIT_COMMITTER_EMAIL", "tag@example.org")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // Plain repo: `git bolt tag v2.0.0 --format` must succeed and match `--digest-name`!
+    let fmt = run_bolt(&["tag", "v2.0.0", "--format"]);
+    assert!(fmt.status.success(), "plain repo --format failed: {}", String::from_utf8_lossy(&fmt.stderr));
+    let expected = String::from_utf8_lossy(&fmt.stdout).trim().to_owned();
+    assert!(expected.starts_with("v2.0.0+blake3-"), "unexpected tag: {expected}");
+
+    let mk = run_bolt(&["tag", "v2.0.0", "--unsigned", "--digest-name"]);
+    assert!(mk.status.success(), "plain repo --digest-name failed: {}", String::from_utf8_lossy(&mk.stderr));
+    assert_eq!(String::from_utf8_lossy(&mk.stdout).trim(), expected);
+
+    // `--format --strict` must still fail closed on a plain (non-carrying) commit!
+    let strict_fmt = run_bolt(&["tag", "v2.0.0", "--format", "--strict"]);
+    assert!(!strict_fmt.status.success(), "--format --strict must reject plain commit");
+
+    let _ = fs::remove_dir_all(&root);
+}

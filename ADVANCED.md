@@ -62,18 +62,25 @@ git bolt verify history --all-refs [--no-shallow]          # alias: git bolt fsc
 - `--json` emits a machine-readable JSON report including `status`, `ancestry`, and `submodules` coverage (cannot be combined with `--all-refs`).
 - `git bolt id` only *computes* a digest: it is meaningful only when compared against an expectation obtained over a verifiable channel (`+blake3-` pin, `--expect`, signed anchor tag, or release notes).
 
-## 4. Digest-bound ref names (`+blake3-<64-hex>`)
+## 4. Digest-bound tags (`<tag>+blake3-<64-hex>`)
 
-`git bolt tag v1.2.3` signs `Bolt-Tree` and `Bolt-Commit` inside the tag body while keeping plain SemVer names. If you also want the commit digest visible inside the tag name itself, pass `--digest-name`:
+Plain SemVer (`git bolt tag v1.2.3`) is the default because some external ecosystems (such as Go module tags or container registries) disallow `+` or long tag names. Wherever your ecosystem accepts SemVer build metadata, **we recommend digest-bound tags (`--digest-name`)** for releases, specification snapshots, and audit checkpoints:
 
 ```sh
-git bolt tag v1.2.3 --digest-name    # creates signed v1.2.3+blake3-<64-hex>
+git bolt tag v1.2.3 --digest-name            # creates signed v1.2.3+blake3-<64-hex>
+git bolt tag v1.2.3 --format                 # print the digest-bound name for scripts/CI
+git bolt tag --verify-all                    # verify every anchored/digest-bound tag
+git bolt tag --verify-all --only-digest-bound
 ```
 
-The resulting tag is both a valid Git tag and valid SemVer build metadata:
+`--format` works on both plain and `--stamp-commits` repositories (add `--strict` to require carrying `bolt-*` headers).
 
-- **Checked whatever `bolt.missing` says:** by the `reference-transaction` hook during `git fetch`, by `git bolt verify` / `scan` / `fetch`, by `git bolt verify history` (`check`), and by `git bolt fsck`.
-- **Agreement with body trailers:** when a tag carries both a `+blake3-` name pin and a `Bolt-Commit:` body trailer, they must match ([SPEC.md §6.1](SPEC.md#61-signed-blake3-anchor-tags-bolt-tree-and-bolt-commit)).
+### Why we recommend digest-bound tags
+
+- **Self-authenticating URLs and announcements:** When you publish `https://github.com/org/repo/releases/tag/v1.2.3%2Bblake3-<64-hex>` in release notes, security advisories, social posts, or an Internet Archive Wayback Machine snapshot, the link itself carries the 256-bit BLAKE3 commitment. Anyone checking out that tag detects a swapped release commit without needing a separate checksum file or key lookup.
+- **Defense-in-depth with signed anchor tags:** `git bolt tag v1.2.3 --digest-name` combines cryptographic signer authentication (`git tag -s`), shallow-clone tree verification (`Bolt-Tree:` in the signed body), full-history verification (`Bolt-Commit:` in the signed body), and a URL-visible commitment (`+blake3-<64-hex>` in the tag name)—and fails closed if the tag name and `Bolt-Commit:` body ever disagree ([SPEC.md §6.1](SPEC.md#61-signed-blake3-anchor-tags-bolt-tree-and-bolt-commit)).
+- **Immutable GitHub Tag Rulesets:** On GitHub, pair `--digest-name` with a repository or organization **Tag Ruleset** requiring tag names to match `*+blake3-[0-9a-f]{64}` (blocking deletion and non-fast-forward updates) alongside a CI workflow running `git bolt verify tag <tag>` or `git bolt tag --verify-all`. Even a compromised host account cannot silently repoint a published release URL to different bytes.
+- **Checked unconditionally:** `+blake3-<64-hex>` pins are enforced regardless of `bolt.missing`—by the `reference-transaction` hook during `git fetch`, by `git bolt verify` / `scan` / `fetch`, by `git bolt verify history` (`check`), and by `git bolt fsck`.
 - **Reliance boundary:** `git-bolt` proves that the peeled target commit matches `<64-hex>`. Reliance on the mapping from `(repository, release version)` to the tag string comes from whichever authenticated channel delivered that string. See [SPEC.md §4](SPEC.md#4-optional-digest-pinned-ref-names) and [SPEC.md §5](SPEC.md#5-what-a-git-bolt-commitment-binds-and-reliance-boundaries).
 
 ### Compatibility with `git-signet`

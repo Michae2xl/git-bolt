@@ -91,7 +91,7 @@ fn subcommand_help(cmd: &str) -> Option<&'static str> {
             "usage:\n  git bolt verify [--personal] [--full-history] [--notebook <path>] [--read-only] [--no-shallow] [--skip-pins] [--verify-sig]\n  git bolt verify pins [<path>...] [--policy <path>] [--lockfile <path>] [--personal] [--full-history] [--unlisted error|ignore] [--github-base <url>] [--map <slug>=<url>] [--allow-custom-remotes]\n  git bolt verify tag <name> [--allow-unsigned] [--tree-only] [--strict] [--no-shallow]\n  git bolt verify history [<rev>] [--expect <64-hex>] [--strict] [--no-shallow] [--verify-submodules] [--all-refs] [--json]\n"
         }
         "tag" => {
-            "usage:\n  git bolt tag <name> [<rev>] [-m <msg>] [--unsigned] [--digest-name]\n  git bolt tag <prefix> [<rev>] --format\n\nCreate a signed (`-s`, default) or annotated (`--unsigned`) BLAKE3 anchor tag embedding both `Bolt-Tree:` and `Bolt-Commit:`.\n"
+            "usage:\n  git bolt tag <name> [<rev>] [-m <msg>] [--unsigned] [--digest-name]\n  git bolt tag <prefix> [<rev>] --format [--strict]\n  git bolt tag --verify <tag> [--verify-sig] [--strict]\n  git bolt tag --verify-all [--only-digest-bound] [--verify-sig] [--strict]\n\nCreate a signed (`-s`, default) or annotated (`--unsigned`) BLAKE3 anchor tag embedding both `Bolt-Tree:` and `Bolt-Commit:`. Pass `--digest-name` to append `+blake3-<64-hex>` to the tag name.\n"
         }
         "lock" => {
             "usage: git bolt lock [<path>...] [--policy <path>] [--lockfile <path>] [--check] [--full-history] [--github-base <url>] [--map <slug>=<url>] [--allow-custom-remotes]\n\nCompute and atomically update `.bolt/pins.lock` for workflow SHA pins without modifying workflow YAML files.\n"
@@ -976,8 +976,11 @@ fn cmd_tag(args: &[String]) -> CliResult {
     if only_digest_bound && !matches!(mode, TagMode::VerifyAll) {
         return Err("--only-digest-bound is only valid with --verify-all".into());
     }
-    if (verify_sig || strict) && !matches!(mode, TagMode::VerifyOne(_) | TagMode::VerifyAll) {
-        return Err("--verify-sig and --strict are only valid with --verify or --verify-all".into());
+    if verify_sig && !matches!(mode, TagMode::VerifyOne(_) | TagMode::VerifyAll) {
+        return Err("--verify-sig is only valid with --verify or --verify-all".into());
+    }
+    if strict && !matches!(mode, TagMode::VerifyOne(_) | TagMode::VerifyAll | TagMode::Format) {
+        return Err("--strict is only valid with --verify, --verify-all, or --format".into());
     }
 
     let mut repo = GitRepo::open(None)?;
@@ -1002,9 +1005,19 @@ fn cmd_tag(args: &[String]) -> CliResult {
                 return Err("cannot combine --format with -m/--message, --lightweight, --unsigned, or --digest-name".into());
             }
             if positionals.is_empty() || positionals.len() > 2 {
-                return Err("usage: git bolt tag <name> [<rev>] [-m <msg>] [--unsigned] [--digest-name]".into());
+                return Err("usage: git bolt tag <prefix> [<rev>] --format [--strict]".into());
             }
-            let (tag, _, _) = format_bolt_tag(&mut repo, &positionals[0], positionals.get(1).map_or("HEAD", String::as_str))?;
+            let prefix = &positionals[0];
+            let rev = positionals.get(1).map_or("HEAD", String::as_str);
+            let tag = if strict {
+                format_bolt_tag(&mut repo, prefix, rev)?.0
+            } else {
+                git_bolt::hooks::validate_tag_prefix(prefix)?;
+                let report = inspect_revision_oid(&mut repo, rev, None, true, false)?;
+                check_commitment_status(&report.status)?;
+                let dig = report.digest.ok_or("could not compute BLAKE3 commit digest (shallow history?)")?;
+                format!("{prefix}+blake3-{}", to_hex(&dig))
+            };
             println!("{tag}");
         }
         TagMode::Create => {
