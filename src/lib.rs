@@ -11,6 +11,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod anchor;
 pub(crate) mod cache;
 pub mod canonical;
 pub mod chain;

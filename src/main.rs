@@ -1,3 +1,4 @@
+use git_bolt::anchor::{AnchorTagOptions, create_anchor_tag, verify_all_anchor_tags, verify_anchor_tag};
 use git_bolt::canonical::ContextKeys;
 use git_bolt::chain::{peel_to_commit_oid, verify_commit_chain_oid};
 use git_bolt::git::GitRepo;
@@ -5,7 +6,7 @@ use git_bolt::hex::{decode_lower_hex, to_hex};
 use git_bolt::hooks::{
     coverage_report_verbose, create_bolt_tag, disable_bolt, doctor_report, enable_bolt, format_bolt_tag, format_verify_report_oid_human,
     format_verify_report_oid_json, fsck_repo_with_options, inspect_revision_oid, run_post_commit_hook, run_post_merge_hook, run_post_rewrite_hook,
-    run_reference_transaction_hook, set_missing_policy, verify_all_bolt_tags, verify_bolt_tag,
+    run_reference_transaction_hook, set_missing_policy,
 };
 use git_bolt::notebook::{Notebook, scan_repo};
 use std::env;
@@ -21,8 +22,10 @@ Commands:
   git bolt coverage [--verbose]                  report how many ref tips carry BLAKE3 headers
   git bolt policy --missing ignore|warn|error [--global | --local]   set missing-header policy (default: --local)
   git bolt id [<rev>]                            print a commit's canonical 64-hex BLAKE3 ID
+  git bolt tag [-s|--sign|--anchor] <name> [<rev>] [-m <msg>] [--digest-name]  create a signed/annotated BLAKE3 anchor tag (plain or carrying repo)
   git bolt tag <prefix> [<rev>] [-m <msg> | --lightweight] [--format]  create or format a digest-bound tag (<prefix>+blake3-<64-hex>)
-  git bolt tag --verify <tag> | --verify-all [--only-digest-bound]     cryptographically verify digest-bound tag(s)
+  git bolt tag --verify <tag> [--verify-sig] [--strict]                verify a BLAKE3 anchor or digest-bound tag
+  git bolt tag --verify-all [--only-digest-bound] [--verify-sig] [--strict]  verify all BLAKE3 tags in the repository
   git bolt check|verify [<rev>] [--expect <64-hex>] [--no-shallow] [--strict] [--verify-submodules] [--json]  verify a revision's BLAKE3 chain
   git bolt fsck [--no-shallow]                   verify all refs in the repository
   git bolt scan [--notebook <path>] [--no-shallow] [--read-only]  read-only scan & verify against local BLAKE3 notebook
@@ -42,7 +45,7 @@ fn subcommand_help(cmd: &str) -> Option<&'static str> {
         "coverage" => Some("usage: git bolt coverage [-v | --verbose]\n\nReport how many ref tips in the repository carry BLAKE3 headers.\n"),
         "id" => Some("usage: git bolt id [<rev>]\n\nVerify and print a commit's canonical 64-hex BLAKE3 ID (default: HEAD).\n"),
         "tag" => Some(
-            "usage:\n  git bolt tag <prefix> [<rev>] [-m <msg> | --lightweight] [--format]\n  git bolt tag --verify <tag>\n  git bolt tag --verify-all [--only-digest-bound]\n\nCreate, format, or cryptographically verify digest-bound `<prefix>+blake3-<64-hex>` tags.\n",
+            "usage:\n  git bolt tag [-s|--sign|--anchor] <name> [<rev>] [-m <msg>] [--digest-name]\n  git bolt tag <prefix> [<rev>] [-m <msg> | --lightweight] [--format]\n  git bolt tag --verify <tag> [--verify-sig] [--strict]\n  git bolt tag --verify-all [--only-digest-bound] [--verify-sig] [--strict]\n\nCreate, sign, format, or cryptographically verify BLAKE3 anchor tags (`Bolt-Commit: blake3:<64-hex>` and/or `<prefix>+blake3-<64-hex>`).\n",
         ),
         "check" | "verify" => Some(
             "usage: git bolt check [<rev>] [--expect <64-hex>] [--no-shallow] [--strict] [--verify-submodules] [--json]\n\nVerify a revision's BLAKE3 tree and parent chain (default: HEAD).\n",
@@ -360,15 +363,21 @@ fn cmd_doctor(args: &[String]) -> Result<(), String> {
 fn cmd_tag(args: &[String]) -> Result<(), String> {
     const TAG_USAGE: &str = "\
 usage:
+  git bolt tag [-s|--sign|--anchor] <name> [<rev>] [-m <msg>] [--digest-name]
   git bolt tag <prefix> [<rev>] [-m <msg> | --lightweight] [--format]
-  git bolt tag --verify <tag>
-  git bolt tag --verify-all [--only-digest-bound]";
+  git bolt tag --verify <tag> [--verify-sig] [--strict]
+  git bolt tag --verify-all [--only-digest-bound] [--verify-sig] [--strict]";
 
     let mut verify_one: Option<String> = None;
     let mut verify_all = false;
     let mut only_digest_bound = false;
     let mut format_only = false;
     let mut lightweight = false;
+    let mut sign = false;
+    let mut anchor = false;
+    let mut digest_name = false;
+    let mut verify_sig = false;
+    let mut strict = false;
     let mut message: Option<String> = None;
     let mut positionals: Vec<String> = Vec::new();
 
@@ -390,6 +399,14 @@ usage:
             "--only-digest-bound" => only_digest_bound = true,
             "--format" => format_only = true,
             "--lightweight" => lightweight = true,
+            "-s" | "--sign" => {
+                sign = true;
+                anchor = true;
+            }
+            "--anchor" => anchor = true,
+            "--digest-name" => digest_name = true,
+            "--verify-sig" => verify_sig = true,
+            "--strict" => strict = true,
             "-m" | "--message" => {
                 if message.is_some() {
                     return Err("-m/--message specified more than once".into());
@@ -409,23 +426,27 @@ usage:
     if only_digest_bound && !verify_all {
         return Err(format!("--only-digest-bound is only valid with --verify-all\n{TAG_USAGE}"));
     }
+    if (verify_sig || strict) && verify_one.is_none() && !verify_all {
+        return Err(format!("--verify-sig and --strict are only valid with --verify or --verify-all\n{TAG_USAGE}"));
+    }
 
     let mut repo = GitRepo::open(None)?;
 
     if let Some(tag) = verify_one {
-        if !positionals.is_empty() || lightweight || message.is_some() {
+        if !positionals.is_empty() || lightweight || sign || anchor || digest_name || message.is_some() {
             return Err(format!("unexpected arguments with --verify\n{TAG_USAGE}"));
         }
-        let dig = verify_bolt_tag(&mut repo, &tag)?;
-        println!("OK {} ({})", tag.strip_prefix("refs/tags/").unwrap_or(&tag), to_hex(&dig));
+        let v = verify_anchor_tag(&mut repo, &tag, verify_sig, strict, false)?;
+        let sig_note = if v.signature_verified { ", sig verified" } else { "" };
+        println!("OK {} ({}{sig_note})", v.tag, to_hex(&v.digest));
         return Ok(());
     }
 
     if verify_all {
-        if !positionals.is_empty() || lightweight || message.is_some() {
+        if !positionals.is_empty() || lightweight || sign || anchor || digest_name || message.is_some() {
             return Err(format!("unexpected arguments with --verify-all\n{TAG_USAGE}"));
         }
-        let count = verify_all_bolt_tags(&mut repo, only_digest_bound)?;
+        let count = verify_all_anchor_tags(&mut repo, only_digest_bound, verify_sig, strict, false)?;
         println!("OK: verified {count} digest-bound tag(s).");
         return Ok(());
     }
@@ -437,14 +458,26 @@ usage:
     let rev = positionals.get(1).map_or("HEAD", String::as_str);
 
     if format_only {
-        if lightweight || message.is_some() {
-            return Err(format!("cannot combine --format with -m/--message or --lightweight\n{TAG_USAGE}"));
+        if lightweight || sign || anchor || digest_name || message.is_some() {
+            return Err(format!("cannot combine --format with -m/--message, --lightweight, -s, or --anchor\n{TAG_USAGE}"));
         }
         let (tag, _, _) = format_bolt_tag(&mut repo, prefix, rev)?;
         println!("{tag}");
         return Ok(());
     }
 
+    if anchor {
+        if lightweight {
+            return Err(format!("cannot combine --lightweight with -s/--sign or --anchor\n{TAG_USAGE}"));
+        }
+        let tag = create_anchor_tag(&mut repo, prefix, rev, &AnchorTagOptions { sign, digest_name, message, allow_shallow: false })?;
+        println!("{tag}");
+        return Ok(());
+    }
+
+    if digest_name {
+        return Err(format!("--digest-name is only valid with -s/--sign or --anchor\n{TAG_USAGE}"));
+    }
     if lightweight && message.is_some() {
         return Err(format!("cannot combine --lightweight with -m/--message\n{TAG_USAGE}"));
     }
