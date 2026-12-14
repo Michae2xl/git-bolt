@@ -1,6 +1,6 @@
 # Security
 
-> Status: **Official 1.0** (Servil Software Factory). `git-bolt-blake3-v1` is frozen; audited by repeated cross-family AI audit rounds and Lean proofs of the canonical core, not yet by a human security auditor. See [README.md](README.md) and [QUALITY.md](QUALITY.md).
+> Status: **v2.0 candidate ("Anchors & Notebook")** (Servil Software Factory). `git-bolt-blake3-v1` is frozen; audited by repeated cross-family AI audit rounds (including Round 1 Security & Correctness, Round 2 Simplicity/Elegance, and pre-PR signed-tag/cache Rule 2 audits) and Lean 4 proofs of the canonical core. An independent human security review has not yet been performed. See [README.md](README.md) and [QUALITY.md](QUALITY.md).
 
 ## Reporting vulnerabilities
 
@@ -8,33 +8,37 @@ If you find a security issue, please open a private advisory through GitHub's se
 
 ## Threat model
 
+Assume an attacker can already generate two distinct Git objects with the same SHA-1 hash that pass Git's built-in SHA1DC collision detector undetected.
+
 ### Adversaries considered
 
-1. A compromised Git host or mirror attempting to serve a SHA-1 collision or silently alter a blob, tree, commit, or ancestor commit in history.
-2. A contributor who crafts a SHA-1 collision in a branch or pull request.
+1. A compromised Git host, mirror, or upstream action repository attempting to serve a SHA-1 collision or silently alter a blob, tree, commit, or ancestor commit in history.
+2. A contributor or PR attempting to sneak a SHA-1 collision, YAML parser evasion, or SSRF remote into workflow files or `.bolt.lock`.
+3. A poisoned CI cache (`actions/cache`) attempting to hijack `--cache-dir` bare mirrors via repo-local Git config, hooks, or alternates.
 
-### What git-bolt stops
+### What git-bolt v2.0 stops
 
-- **Collision detection below an authentic carrying commit** (`bolt.missing = ignore` or `warn`): whenever a verifier already holds an authentic carrying commit (or verifies a tip against an out-of-band BLAKE3 pin), git-bolt recomputes the 256-bit BLAKE3 hashes of its tree, blobs, and parent commits and aborts on any mismatch, exposing retroactive SHA-1-colliding swaps of any blob, tree, or ancestor beneath that anchor.
-- **Explicit pins (`+blake3-<64-hex>` in a ref name or `--expect <64-hex>` in `git bolt check --no-shallow`):** any mismatch between that pinned commit ID and the verified commit chain is rejected fail-closed regardless of `bolt.missing`.
-- **Header-coverage policy (`bolt.missing = error`, see [ADVANCED.md](ADVANCED.md)):** rejects incoming remote branch tips and tags lacking verified `bolt-*` headers. This is a **coverage and hygiene policy** ensuring tips stay stamped — not an authentication boundary against a malicious mirror (which can compute valid headers over arbitrary content).
+- **Retroactive swaps anywhere in history (zero commit editing):** Swapping any file, folder, or past commit beneath a signed `Bolt-Commit: blake3:<64-hex>` anchor tag (`git bolt tag -s`), a `# blake3:<64-hex>` workflow pin or `.bolt.lock` entry (`git bolt check-pins`), a previously recorded local notebook entry (`git bolt scan` / `fetch` / `watch` / `audit`), or a carrying commit fails verification closed.
+- **Colliding trees hiding behind signed Git tags (`git tag -s`):** `git bolt tag -s` writes `Bolt-Commit: blake3:<64-hex>` into the tag message before signing, and `git bolt tag --verify --verify-sig` checks the cryptographic signature, verifies the signed `tag <name>` header matches the ref name (blocking tag-rename spoofing), strips trailing post-signature text before parsing, and recomputes `b3_commit` over every file, tree, and ancestor commit.
+- **Swapped upstream GitHub Actions (`uses: owner/repo@<sha>`) and `.bolt.lock` pins:** `git bolt check-pins` verifies pins in `permissions: contents: read` CI — either against publisher-signed `Bolt-Commit` tags (`--signed-tag-repo` / `--verify-tags` / `--allowed-signers`, eliminating consumer-side TOFU and Dependabot comment churn) or inline `# blake3:<64-hex>` / `.bolt.lock` digests.
+- **Local cross-repo collision detection (`Notebook`):** `~/.local/share/git-bolt/notebook.tsv` records `(kind, git_oid) -> blake3` for every reachable commit, tree, blob, `.git/FETCH_HEAD` entry, and direct blob/tree ref under an exclusive file lock (`FileLock`) with reload-and-recheck-under-lock before atomic persistence, refusing symlink targets.
+- **Explicit refname pins (`+blake3-<64-hex>`) and optional `--stamp-commits` chains:** enforced unconditionally on `git fetch` (`reference-transaction`), `git bolt check`, and `git bolt fsck`.
 
 ### What git-bolt does NOT stop
 
-- **Unpinned tip substitution:** `bolt-*` headers are unauthenticated. Without an out-of-band BLAKE3 pin (`+blake3-<64-hex>` or `--expect <64-hex>`) or an honest carrying descendant already held locally, an attacker with chosen-prefix SHA-1 collisions (or a malicious mirror) can serve a different commit carrying self-consistent `bolt-*` headers, even under `bolt.missing = error`.
-- **Fetch blocking via forged or broken `bolt-*` headers (denial of service):** because `bolt-*` headers are unauthenticated, any contributor with push access (or a malicious mirror, or a history-rewriting tool such as GitHub's "Rebase and merge" on a multi-commit carrying PR) can introduce a commit whose `bolt-*` headers disagree with its content or parents. Plain Git accepts the commit silently, while `git-bolt` fails closed and refuses `git fetch` / `git pull` on that branch until the broken commit is replaced. This is a denial-of-service vector rather than an integrity bypass; inspect the disagreeing commit before using `GIT_BOLT_SKIP_HOOK=1` so routine false alarms do not train contributors to disable verification.
-- **Fetch paths without ref updates:** objects arriving without triggering `reference-transaction` (e.g., `git pull <url> <branch>`, `FETCH_HEAD`, bundles, `git am`) are not checked until a later `git bolt check` or `git bolt fsck`.
-- Signed commits when re-signing is disabled or unavailable, and annotated tags: by default (`bolt.resign = true`), git-bolt hooks cryptographically verify the original signature, insert `bolt-*` headers, and re-sign locally created SSH, OpenPGP, and X.509 signed commits (verifying the replacement signature and signer-key equality) so the signature covers the BLAKE3 headers too; if `bolt.resign = false`, if re-signing fails/mismatches keys, or if a commit carries `gpgsig-sha256`, the original signed commit is left untouched. Annotated tags never carry `bolt-*` headers (only their target commits are checked).
-- Commits created on a forge web UI or by bots without git-bolt: these carry no headers and are rejected under `bolt.missing = error`.
-- Server-side enforcement: verification happens only on client machines running git-bolt (unless enforced separately via CI / org rulesets or `git-bolt-app`).
-- Unmigrated submodules: gitlinks without a locally checked-out, verified BLAKE3 submodule commit embed a legacy 20-byte SHA-1 commit ID (`0x01`), so a SHA-1 collision inside an unmigrated submodule is not detected.
-- Compromised local host, `GIT_BOLT_SKIP_HOOK=1`, malicious `.git/config` hooks, or compromised `git` binary.
+- **Day-0 simultaneous split-view with zero shared BLAKE3 anchor:** `git-bolt` intentionally uses no remote transparency server, witness, or quorum. If an attacker prepares colliding objects A and B upfront, serves A to Alice and B to Bob simultaneously, and *no* BLAKE3 anchor (signed tag, `# blake3:` pin, `.bolt.lock` entry, or shared `git bolt id`) ever crosses between them, Bob's machine cannot know what Alice saw until an anchor crosses.
+- **Reusable workflows & malicious hosted CI backends:** For job-level reusable workflows (`uses: org/repo/.github/workflows/ci.yml@<sha>`), GitHub does not check the workflow out under `_actions/`, so `git bolt check-pins` verifies a separate fetch of that SHA (catching upstream/mirror/collision swaps) rather than inspecting internal bytes executed by GitHub's runner. If a hosted CI provider's own backend is malicious, it already controls runner execution without needing a SHA-1 collision.
+- **Unpinned tips and unauthenticated `bolt-*` headers:** Without a signed `Bolt-Commit` tag, out-of-band BLAKE3 pin, or previously seen local notebook entry / honest carrying descendant, `bolt-*` headers alone are unauthenticated (`bolt.missing = error` is a coverage policy, not an authentication boundary).
+- **Fetch blocking via broken `bolt-*` headers (optional `--stamp-commits` mode):** Any pusher or history-rewriting UI button (such as GitHub's "Rebase and merge" on a multi-commit carrying PR) can introduce a commit whose `bolt-*` headers disagree with its parents; plain `git-bolt v2.0` Anchors & Notebook mode is unaffected because commits stay plain.
+- **Unmigrated submodules:** Gitlinks without a locally checked-out, verified BLAKE3 submodule commit embed a legacy 20-byte SHA-1 commit ID (`0x01`) in SHA-1 repos.
+- **Compromised local host, `GIT_BOLT_SKIP_HOOK=1`, malicious `.git/config` hooks, or compromised `git` binary.**
 
-## Hardening in Git subprocess calls
+## Hardening in Git subprocess calls, pins, and caches
 
-Every stock `git` command launched by git-bolt passes `--no-replace-objects`, `GIT_NO_REPLACE_OBJECTS=1`, and `GIT_NO_LAZY_FETCH=1`. Without these flags, a hostile repository could use `refs/replace/*` or a promisor remote to feed the verifier different objects from the ones recorded in history.
-
-Explicit verification commands (`git bolt fsck`, `git bolt check`, `git bolt id`, `git bolt coverage`) always build a fresh, memory-only digest map and never read or write any on-disk cache. Hook paths (`post-commit`, `post-merge`, `post-rewrite`, and `reference-transaction`) use a strictly local `<common_dir>/bolt-cache` protected by a domain-separated unkeyed BLAKE3 integrity checksum (relying on local `.git/` write isolation just like `.git/config`, `.git/hooks/`, and `.git/refs/`), where every cached entry is bound to its immutable packfile hash and file fingerprint (`dev, ino, size, mtime, ctime`, or loose-object fingerprint with a 1-second racy-git smudge guard); any newly fetched packfile or loose object, any duplicate OID across packs/loose files, or any corrupted cache file is a guaranteed cache miss, and rejected fetches never write to the cache (set `GIT_BOLT_NO_CACHE=1` to force memory-only hooks). Metadata object reads (`tree`, `commit`, `tag`) and hook stdin are capped at 64 MiB; if an object or hook input exceeds 64 MiB, git-bolt returns an error and aborts verification rather than allocating unbounded memory.
+- **Subprocess isolation:** Every stock `git` command launched by `git-bolt` scrubs inherited `GIT_*` steering variables (`scrubbed_git_cmd`) and sets `--no-replace-objects`, `GIT_NO_REPLACE_OBJECTS=1`, and `GIT_NO_LAZY_FETCH=1`. `git bolt fetch` additionally rejects repo-redirecting and unsafe flags (`-C`, `-c`, `--git-dir`, `--work-tree`, `--config-env`, `--upload-pack`, `--exec-path`) and opens the target `cwd` repository before fetching.
+- **`.bolt.lock` SSRF restriction & fail-closed YAML parsing (`src/pins.rs`):** `.bolt.lock` accepts only `owner/repo` slugs and `https://` URLs by default (`file://`, `http://`, and `ssh://` require explicit `--allow-non-https-remotes` or CLI `--map`). Workflow YAML parsing fails closed on unsupported `uses:` forms (flow mappings `{ uses: ... }`, quoted `"uses":`/`'uses':`, block scalars `|`/`>`, empty multi-line `uses:`, and YAML anchors/aliases).
+- **Poison-resistant `--cache-dir` bare mirrors (`src/pins.rs`):** Before invoking any Git subprocess inside a cached bare mirror, `sanitize_bare_mirror` refuses symlinks, atomically overwrites `<mirror>/config` with a minimal known-clean bare config, and deletes `<mirror>/hooks` and `objects/info/alternates` (preventing poisoned `actions/cache` `gpg.ssh.program`, `url.*.insteadOf`, `protocol.*.allow`, or hook hijacks). Canonical BLAKE3 digests and cryptographic tag signatures are always recomputed from raw Git objects on every check.
+- **Memory-only explicit checks & bounded reads:** Explicit verification commands (`fsck`, `check`, `id`, `coverage`, `scan`, `audit`, `check-pins`) compute digests from raw objects in memory. Optional hook paths (`enable` / `enable --stamp-commits`) use a strictly local BLAKE3-checksummed `<common_dir>/bolt-cache` bound to immutable packfile hashes and file fingerprints (`GIT_BOLT_NO_CACHE=1` disables it). Metadata reads (`tree`, `commit`, `tag`, `FETCH_HEAD`) and hook stdin are capped at 64 MiB.
 
 ## Clearing objects from a rejected fetch
 

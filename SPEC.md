@@ -242,3 +242,43 @@ Passing `git bolt check` or `git bolt fsck` locally makes **no claim** about:
 - Whether the local store was modified between a fetch and a subsequent build unless verification runs over the exact commit/tree consumed by the build.
 
 Any claim about what a remote host serves requires authenticated evidence from that host or independent observers — such as host-signed ref advertisements/receipts, host-issued OIDC/SLSA build provenance, or an append-only transparency log / multi-vantage witness monitoring advertised refs.
+
+## 6. Anchors & Notebook formats (v2.0, zero commit mutation)
+
+The canonical `git-bolt-blake3-v1` object digests (§1–§2) are unchanged and work identically on plain untouched Git repositories without `bolt-*` commit headers. Version 2.0 layers three strictly parsed text formats over those exact digests:
+
+### 6.1 Signed BLAKE3 anchor tags (`Bolt-Commit: blake3:<64-hex>`)
+
+An annotated or signed Git tag object carries its canonical target commit digest as a trailer line in the tag message body (strictly before any signature armor delimiter `-----BEGIN `):
+
+```text
+Bolt-Commit: blake3:<64-lowercase-hex>
+```
+
+Normative verification rules:
+1. Ignore all bytes at and after the first line starting with `-----BEGIN ` (so unsigned text appended after signature armor cannot spoof or inject a trailer).
+2. If multiple `Bolt-Commit:` lines appear before signature armor, all MUST be valid lowercase 64-hex and equal; any malformed or conflicting line MUST be rejected.
+3. The tag object's signed `tag <name>` header MUST exactly equal the ref name stripped of `refs/tags/` (rejecting server-side tag-rename spoofing).
+4. If the tag name ALSO carries a `+blake3-<64-hex>` suffix (§4), both digests MUST agree.
+5. Recompute `b3_commit` of the peeled target commit (§2) and verify exact equality. When signature verification is requested (`--verify-sig`, `--verify-tags`, or `--signed-tag-repo`), `git verify-tag` MUST succeed before accepting the tag.
+
+### 6.2 Local append-only collision notebook (`# git-bolt-notebook-v1`)
+
+A UTF-8 TSV file (default `~/.local/share/git-bolt/notebook.tsv`, mode `0600` on Unix):
+
+```text
+# git-bolt-notebook-v1
+<kind>\t<git-oid>\t<64-lowercase-hex-blake3>
+```
+
+where `<kind>` is one of `blob`, `tree`, or `commit`, and `<git-oid>` is 40 lowercase hex (SHA-1) or 64 lowercase hex (SHA-256). Blank lines and `#`-prefixed comments after line 1 are ignored. Duplicate `(kind, git-oid)` rows with different BLAKE3 digests MUST be rejected as a collision. Concurrent writers MUST serialize via an exclusive sidecar lock, reload and re-check the latest on-disk state under lock before atomic replacement, and refuse symlink targets.
+
+### 6.3 External pin files (`# blake3:<64-hex>` workflow comments & `.bolt.lock`)
+
+- **GitHub Actions workflow YAML comments:** On a single-line block `uses: <owner>/<repo>[/<subpath>]@<40-or-64-hex>`, an optional trailing YAML comment contains whitespace-delimited `blake3:<64-lowercase-hex>`. Conflicting or malformed `blake3:` tokens, floating refs (unless `--allow-unpinned`), or unsupported YAML `uses:` constructs (flow mappings `{ uses: ... }`, quoted `"uses":`/`'uses':`, block scalars `|`/`>`, empty multi-line `uses:`, or anchors/aliases) MUST fail closed.
+- **Lockfile (`.bolt.lock`, header `# git-bolt-pins-v1`):** Strict UTF-8 TSV:
+  ```text
+  # git-bolt-pins-v1
+  <repo-spec>\t<git-oid>\t<64-lowercase-hex-blake3>
+  ```
+  where `<repo-spec>` is `owner/repo` or `https://...` by default (non-HTTPS schemes require explicit opt-in via `--allow-non-https-remotes` or CLI `--map`). Conflicting entries for the same `(repo-spec, git-oid)` MUST be rejected.

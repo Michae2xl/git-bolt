@@ -272,7 +272,78 @@ def run_smoke(bin_path: Path) -> None:
         require(left.returncode != 0, f"hook.bolt-* entries remained after disable:\n{left.stdout.decode()}")
         print("  [11/11] global disable clean teardown: OK")
 
-        print("PASS: all 11 clean-$HOME real-user smoke scenarios succeeded.")
+        # v2.0 zero-mutation Anchors & Notebook real-user workflow (zero write hooks!).
+        v2_up = tmp / "v2-upstream"
+        v2_up.mkdir()
+        run(["git", "init", "-b", "main"], v2_up, env)
+        write_and_commit(v2_up, env, "app.txt", "plain v2 content\n", "plain v2 commit")
+        plain_sha = run(["git", "rev-parse", "HEAD"], v2_up, env).stdout.decode().strip()
+
+        has_ssh = shutil.which("ssh-keygen") is not None
+        allowed_signers = tmp / "v2-allowed-signers"
+        if has_ssh:
+            key = tmp / "v2_ed25519"
+            run(["ssh-keygen", "-t", "ed25519", "-N", "", "-f", str(key)], tmp, env)
+            pub_txt = (tmp / "v2_ed25519.pub").read_text(encoding="utf-8").strip()
+            allowed_signers.write_text(f"smoke@example.invalid {pub_txt}\n", encoding="utf-8")
+            run(["git", "config", "gpg.format", "ssh"], v2_up, env)
+            run(["git", "config", "user.signingkey", str(key)], v2_up, env)
+            run(["git", "config", "gpg.ssh.allowedSignersFile", str(allowed_signers)], v2_up, env)
+            run(["git", "bolt", "tag", "-s", "v2.0.0", "-m", "Release v2.0.0"], v2_up, env)
+            run(["git", "bolt", "tag", "--verify", "v2.0.0", "--verify-sig"], v2_up, env)
+        else:
+            run(["git", "bolt", "tag", "--anchor", "v2.0.0", "-m", "Release v2.0.0"], v2_up, env)
+            run(["git", "bolt", "tag", "--verify", "v2.0.0"], v2_up, env)
+
+        # Clone into clean consumer repo, run scan/fetch/watch/audit without mutating commits.
+        v2_local = tmp / "v2-local"
+        run(["git", "clone", file_url(v2_up), str(v2_local)], non_repo, env)
+        nb_file = tmp / "v2-notebook.tsv"
+        alert_log = tmp / "v2-alerts.log"
+        run(["git", "bolt", "scan", "--notebook", str(nb_file)], v2_local, env)
+        require(plain_sha in nb_file.read_text(encoding="utf-8"), "v2 scan must record plain commit in notebook")
+        run(["git", "bolt", "watch", "--once", "--notebook", str(nb_file), "--alert-log", str(alert_log), str(v2_local)], non_repo, env)
+
+        # Safe zero-hook fetch + audit + signed-tag check-pins with bare-mirror cache.
+        write_and_commit(v2_up, env, "app2.txt", "second plain\n", "plain v2 second")
+        run(["git", "bolt", "fetch", "--notebook", str(nb_file), "origin"], v2_local, env)
+        run(["git", "bolt", "audit", "--notebook", str(nb_file), "--skip-pins"], v2_local, env)
+
+        if has_ssh:
+            wf_dir = v2_local / ".github" / "workflows"
+            wf_dir.mkdir(parents=True, exist_ok=True)
+            (wf_dir / "ci.yml").write_text(
+                f"jobs:\n  ci:\n    uses: org/v2-up/.github/workflows/ci.yml@{plain_sha} # v2.0.0\n",
+                encoding="utf-8",
+            )
+            pin_cache = tmp / "v2-pin-cache"
+            run(
+                [
+                    "git",
+                    "bolt",
+                    "check-pins",
+                    "--signed-tag-repo",
+                    "org/v2-up",
+                    "--allowed-signers",
+                    str(allowed_signers),
+                    "--cache-dir",
+                    str(pin_cache),
+                    "--map",
+                    f"org/v2-up={file_url(v2_up)}",
+                ],
+                v2_local,
+                env,
+            )
+
+        # Default `git bolt enable` is read-only (reference-transaction only) and NEVER rewrites commits.
+        run(["git", "bolt", "enable"], non_repo, env)
+        write_and_commit(v2_local, env, "ro.txt", "read-only enable\n", "plain under default enable")
+        ro_raw = run(["git", "cat-file", "-p", "HEAD"], v2_local, env).stdout.decode("utf-8", errors="replace")
+        require("\nbolt-tree " not in ro_raw, f"default v2 enable must not stamp commits:\n{ro_raw}")
+        run(["git", "bolt", "disable"], non_repo, env)
+        print("  [v2] zero-mutation Anchors & Notebook (scan/tag/check-pins/fetch/watch/audit/ro-enable): OK")
+
+        print("PASS: all clean-$HOME real-user smoke scenarios succeeded.")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
