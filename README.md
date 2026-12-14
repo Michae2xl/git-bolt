@@ -54,7 +54,7 @@ Git's native SHA-256 format is now supported on GitHub, while existing SHA-1 rep
 
 **git-bolt** is an additional, backwards-compatible strengthening alongside Git's SHA-256 support: a set of native Git hooks that fit your workflow and stamp every commit you create—in both SHA-1 and native SHA-256 repositories—with a 256-bit BLAKE3 commitment over its full tree and prior history.
 
-**Our recommendation:** install `git-bolt` right now—it is fast, easy, and backwards-compatible with every tool and collaborator you already work with. Then upgrade your repositories to Git's native SHA-256 format when you can. Upgrading to SHA-256 is a larger transition because rewriting object IDs can disrupt tools or collaborators that interoperate with your repository. Whether you upgrade right away or later, `git-bolt` works the same way before, during, and after the transition, so install `git-bolt` now and upgrade to SHA-256 too whenever you can.
+**Our recommendation:** install `git-bolt` right now—it is fast, easy to adopt solo, and backwards-compatible with stock Git and collaborators who do not install it (with specific caveats for partial clones, GitHub's *Rebase and merge* button, and scripts that scrape `git commit` porcelain stdout; see [What it costs and what it doesn't cover](#what-it-costs-and-what-it-doesnt-cover)). Then upgrade your repositories to Git's native SHA-256 format when you can. Upgrading to SHA-256 is a larger transition because rewriting object IDs can disrupt tools or collaborators that interoperate with your repository. Whether you upgrade right away or later, `git-bolt` works the same way before, during, and after the transition, so install `git-bolt` now and upgrade to SHA-256 too whenever you can.
 
 - **Works automatically across BOTH SHA-1 and native SHA-256 Git repos.** Install `git-bolt`, run `git bolt enable` once, and keep typing plain `git` in every SHA-1 *and* SHA-256 (`git init --object-format=sha256`) repo on your machine — zero per-repo setup, existing GitHub/CI/tools unchanged.
 - **Same canonical BLAKE3 commit ID across SHA-1 → SHA-256 migration.** Converting a repository from SHA-1 to SHA-256 (`git fast-export --all | git fast-import`) preserves the exact same 64-hex canonical BLAKE3 commit ID (for trees without unasserted submodules), and new SHA-256 commits continue anchoring prior history by that identical ID.
@@ -89,7 +89,9 @@ git bolt enable
 
 Nothing changes in the repository, yet the moment Dana runs `git fetch`, git-bolt automatically checks every commit Maya wrote since Monday — hashing every file, subtree, and parent link with BLAKE3. Sam's plain commits pass silently under the default policy, so Dana is never blocked by teammates who have not installed git-bolt yet. When Dana pushes her own commits, Maya's next `git fetch` checks Dana's commits automatically too.
 
-### Months later — a Tuesday morning bombshell
+### Months later — a hypothetical Tuesday morning bombshell
+
+*(Hypothetical scenario illustrating how anchored BLAKE3 commitments behave if a future attack bypasses SHA1DC.)*
 
 On an ordinary Tuesday morning, no cryptographer publishes a polite academic paper. Instead, forensic investigators disclose that they have caught SHA1DC-evading SHA-1 collisions already being exploited in the wild — slipping straight past Git's collision-detecting SHA-1 defense without triggering a single alarm. Nobody knows how the attackers are generating them, and nobody knows how long they have had the capability. Engineering teams everywhere scramble to answer the same sickening question: did anyone sneak a colliding file or swapped tree into our history months ago, and how could we even tell now?
 
@@ -139,9 +141,27 @@ Or from a local checkout:
 cargo install --path . --locked
 ```
 
-## Transparent merge-time stamping on GitHub (`/bolt-merge`)
+## CI verification (read-only) and optional merge-time stamping
 
-If you want every PR merged into `main` to carry a verified BLAKE3 commitment even when external contributors do not have `git-bolt` installed locally, you can drop a ~10-line reusable GitHub Actions workflow into `.github/workflows/bolt-merge.yml` (zero external server to host):
+### Read-only CI checks (`permissions: contents: read` — verify, don't write)
+
+If your CI policy avoids write-from-comment workflows (or uses branch rulesets / merge queues), you can verify commits and digest-bound tags in CI with **read-only** permissions using the SHA-256-verified `git-bolt` binary:
+
+```yaml
+permissions:
+  contents: read
+# After `actions/checkout` with `fetch-depth: 0` and verifying the `git-bolt` binary's SHA-256:
+#   git-bolt fsck                              # verify all carrying chains in the repo
+#   git-bolt check HEAD --expect <64-hex> --strict --no-shallow  # pin a specific BLAKE3 commit ID
+```
+
+Ready-made read-only workflows are also published in `servil-software-factory/.github` at commit `dc34962ea7f36a3d8c4dde38a4b4f2c769c3a012`:
+- [`require-git-bolt.yml`](https://github.com/servil-software-factory/.github/blob/dc34962ea7f36a3d8c4dde38a4b4f2c769c3a012/.github/workflows/require-git-bolt.yml) — enforces `git-bolt check <sha> --strict --no-shallow` on every commit in a PR (`contents: read` only).
+- [`verify-bolt-tag.yml`](https://github.com/servil-software-factory/.github/blob/dc34962ea7f36a3d8c4dde38a4b4f2c769c3a012/.github/workflows/verify-bolt-tag.yml) — verifies pushed `<prefix>+blake3-<64-hex>` tags against their target commit (`contents: read` only).
+
+### Optional merge-time stamping on GitHub (`/bolt-merge`)
+
+If you want every PR merged into `main` to carry a verified BLAKE3 commitment even when external contributors do not have `git-bolt` installed locally, you can opt into a ~10-line reusable GitHub Actions workflow in `.github/workflows/bolt-merge.yml` (zero external server to host):
 
 ```yaml
 name: bolt-merge
@@ -154,10 +174,10 @@ permissions:
 jobs:
   merge:
     if: github.event.issue.pull_request && startsWith(github.event.comment.body, '/bolt-merge')
-    uses: servil-software-factory/.github/.github/workflows/bolt-merge.yml@e91e461f710bb10b9b00d725ce51cfe39d182999
+    uses: servil-software-factory/.github/.github/workflows/bolt-merge.yml@dc34962ea7f36a3d8c4dde38a4b4f2c769c3a012
 ```
 
-Collaborators with `write`, `maintain`, or `admin` permission comment `/bolt-merge` (or `/bolt-merge squash`) on an open, green PR; the workflow performs a zero-checkout bare-repo `git merge-tree` + `git commit-tree`, stamps and strictly verifies the merge commit with the SHA-256-verified `git-bolt 1.2.1` binary, and pushes atomically fast-forward. A standalone self-hosted GitHub App is also available at [`servil-software-factory/git-bolt-app`](https://github.com/servil-software-factory/git-bolt-app).
+Collaborators with `write`, `maintain`, or `admin` permission comment `/bolt-merge` (or `/bolt-merge squash`) on an open, green PR; the workflow performs a zero-checkout bare-repo `git merge-tree` + `git commit-tree`, stamps and strictly verifies the merge commit with the SHA-256-verified `git-bolt 1.3.0` binary, and pushes atomically fast-forward. Note that `/bolt-merge` requires `issue_comment` + `contents: write` and does not integrate with GitHub Merge Queues; teams whose CI policies disallow write-from-comment workflows should prefer the read-only checks above or the standalone self-hosted GitHub App at [`servil-software-factory/git-bolt-app`](https://github.com/servil-software-factory/git-bolt-app).
 
 ## Everyday commands
 
@@ -185,7 +205,7 @@ Read these limits before using git-bolt:
 - **Commits created or rewritten on GitHub:** pull-request merges, squash merges, web edits, and bot commits carry no headers; they pass silently in default mode and fail only if you opt into `bolt.missing = error`. Avoid GitHub's **Rebase and merge** button on multi-commit carrying pull requests: GitHub rewrites committer timestamps without updating `bolt-parent` headers, which breaks chain verification on child commits (prefer fast-forward push, merge commit, or squash merge).
 - **Unpinned tips and strict mode:** `bolt-*` headers are unauthenticated — anyone can compute valid headers over arbitrary content. "Verified" means the commit's tree and ancestor chain are internally consistent with its `bolt-*` headers, **not** that an unpinned tip is authentic. `bolt.missing = error` is a coverage/hygiene policy ensuring incoming tips carry consistent headers; preventing a malicious mirror from substituting an unpinned branch tip requires an out-of-band BLAKE3 pin (`+blake3-<64-hex>` or `--expect <64-hex>`) or an honest carrying descendant already held locally.
 - **Partial and shallow clones:** partial clones (`--filter=...`) are incompatible with `git-bolt` because `GIT_NO_LAZY_FETCH=1` refuses on-demand blob fetches. Shallow clones cannot verify plain ancestry past `.git/shallow` grafts (use `--no-shallow` to require full history).
-- **Client-side verification only:** checks run only on machines with git-bolt installed. GitHub and other Git hosts check nothing.
+- **Client-side verification only (host-resolved SHA-1 pins are not covered):** checks run only where `git-bolt` executes. GitHub and other Git hosts resolve pins on their own servers without running `git-bolt` — so `git-bolt` does **not** protect GitHub Actions `uses: org/repo/...@<sha>` pins, forge-fetched submodules, or any other ref the host resolves for you before your code runs. Where you control the checkout inside CI, run `git-bolt check HEAD --expect <64-hex> --strict --no-shallow` (or `git-bolt fsck`) after checkout.
 - **Unmigrated submodules:** if a submodule is not checked out locally at commit time, its tree entry embeds its native Git commit ID (`0x01 || sha1[20]` in SHA-1 repos, `0x03 || sha256[32]` in SHA-256 repos) rather than a BLAKE3 `bolt-gitlink` assertion; in SHA-1 repos, a SHA-1 collision inside an unmigrated submodule is not detected.
 
 ## Documentation
