@@ -1,0 +1,31 @@
+You are conducting a defensive pre-release code, correctness, and specification-conformance audit of `git-bolt` (`{{RELEASE}}`), an open-source Rust CLI (`#![forbid(unsafe_code)]`, zero external runtime dependencies beyond `blake3-servil-core`) that adds 256-bit BLAKE3 collision resistance to ordinary Git repositories.
+
+Target under review:
+- Repository: {{REPOSITORY}}
+- Release candidate: {{RELEASE}}
+- Previous release tag: {{BASE_REF}}
+- Candidate commit: {{CANDIDATE_COMMIT}}
+- Canonical `git-bolt` BLAKE3 ID: {{CANDIDATE_BOLT_ID}}
+- Partition: {{PARTITION_NAME}}
+
+### Defensive Design Assumptions & Properties to Review
+`git-bolt` is designed so that colliding SHA-1 Git objects (including collisions that evade SHA1DC), malformed or unexpected remote Git repositories or tags, unverified pull-request changes to workflow or `.bolt/` files, and concurrent local Git operations cannot cause silent verification bypasses, wrong exit codes, or state corruption.
+
+This candidate incorporates remediation fixes from Round 1 plus a whole-codebase simplicity refactoring and pre-release UX fixes. Audit EVERY file in this partition with fresh eyes—looking carefully for subtle regressions introduced by the refactoring or remediation, overlooked edge cases, or remaining correctness/defensive gaps across:
+
+1. **Fail-closed verification & digest integrity:** Any path where a mismatched, malformed, truncated, duplicated, shallow, renamed, or substituted commit/tree/blob/tag/pin/notebook entry can silently pass verification, be misclassified, or exit with the wrong exit code (`0` vs `1` vs `2`).
+2. **Specification conformance (`SPEC.md`):** Any discrepancy between canonical encoding/parsing/verification rules and code, including SHA-1 vs SHA-256 repos, non-UTF-8 paths/headers/refnames, bodyless commits, submodules/gitlinks, shallow grafts, and `Bolt-Tree` / `Bolt-Commit` / `+blake3-` interactions.
+3. **Subprocess, filesystem, concurrency, and OS boundaries (Linux, macOS, Windows):** Safe argv/flag/config passing, `GIT_*` environment isolation, symlink and path-containment validation, filesystem race conditions, lock ordering/deadlocks/partial writes, bounded memory/CPU on oversized or malformed inputs, and Windows path/quoting behavior.
+4. **CLI & compatibility correctness:** Option parsing edge cases, silent error swallowing, misleading status/error output, and regressions against `1.x` library/wire compatibility guarantees.
+
+### Output Format
+- Focus strictly on **concrete, high-signal correctness, reliability, and defensive-integrity defects** (skip purely cosmetic style nits).
+- For each finding, provide:
+  - **ID & Severity** (`Critical` / `High` / `Medium` / `Low`)
+  - **Location** (exact file path, function/symbol, and quoting the offending code)
+  - **Concrete Failure Mode** (step-by-step trigger or edge case)
+  - **Minimal Defensive Fix** (exact recommended change)
+- If you find zero concrete defects in this partition, state `PASS — no concrete defects found.` clearly.
+
+=== SOURCE FILES FOR PARTITION {{PARTITION_NAME}} ===
+{{CONTEXT}}

@@ -1,0 +1,76 @@
+{
+  "schema": "ssf-preregistered-audit-v1",
+  "repository": "https://github.com/servil-software-factory/git-bolt",
+  "release": "v2.0.0-r2",
+  "base_ref": "v1.3.0+blake3-eac202bc277e4893a1b4e60d2614218e7ecc7f9a89136ca967d9fc79ac178efd",
+  "candidate_commit": "52b9cc7846574bbd176783b81ada1f24946e64bf",
+  "candidate_bolt_id": "8974e0b9b78069510dde6540a9891cffee4d474d3238d6481b77959fbb21e1b2",
+  "max_tokens": 128000,
+  "min_output_tokens": 32000,
+  "models": [
+    {
+      "id": "anthropic/claude-fable-5.2",
+      "reasoning_effort": "high",
+      "temperature": 0.2
+    },
+    {
+      "id": "google/gemini-4-neon",
+      "reasoning_effort": "high",
+      "temperature": 0.2
+    },
+    {
+      "id": "openai/gpt-6.3-astra",
+      "reasoning_effort": "high",
+      "temperature": 0.2
+    }
+  ],
+  "partitions": [
+    {
+      "name": "p1-v2-anchors-pins-spec",
+      "mode": "git-files",
+      "paths": [
+        "SPEC.md",
+        "src/anchor.rs",
+        "src/pins/policy.rs",
+        "src/pins/mod.rs"
+      ],
+      "template": "prompt-template.txt"
+    },
+    {
+      "name": "p2-v2-notebook-hooks-cli",
+      "mode": "git-files",
+      "paths": [
+        "src/lib.rs",
+        "src/notebook.rs",
+        "src/hooks.rs",
+        "src/main.rs"
+      ],
+      "template": "prompt-template.txt"
+    },
+    {
+      "name": "p3-core-chain-canonical",
+      "mode": "git-files",
+      "paths": [
+        "src/hex.rs",
+        "src/canonical.rs",
+        "src/chain/mod.rs",
+        "src/chain/parse.rs",
+        "src/chain/hash.rs",
+        "src/chain/verify.rs",
+        "src/chain/stamp.rs",
+        "src/chain/cache.rs"
+      ],
+      "template": "prompt-template.txt"
+    },
+    {
+      "name": "p4-core-git-cache-sign",
+      "mode": "git-files",
+      "paths": [
+        "src/git.rs",
+        "src/cache.rs",
+        "src/sign.rs"
+      ],
+      "template": "prompt-template.txt"
+    }
+  ]
+}
