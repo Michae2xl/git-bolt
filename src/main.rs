@@ -7,7 +7,9 @@ use git_bolt::hooks::{
     format_verify_report_oid_json, fsck_repo_with_options, inspect_revision_oid, run_post_commit_hook, run_post_merge_hook, run_post_rewrite_hook,
     run_reference_transaction_hook, set_missing_policy, verify_all_bolt_tags, verify_bolt_tag,
 };
+use git_bolt::notebook::{Notebook, scan_repo};
 use std::env;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 const USAGE: &str = "\
@@ -23,6 +25,7 @@ Commands:
   git bolt tag --verify <tag> | --verify-all [--only-digest-bound]     cryptographically verify digest-bound tag(s)
   git bolt check|verify [<rev>] [--expect <64-hex>] [--no-shallow] [--strict] [--verify-submodules] [--json]  verify a revision's BLAKE3 chain
   git bolt fsck [--no-shallow]                   verify all refs in the repository
+  git bolt scan [--notebook <path>] [--no-shallow] [--read-only]  read-only scan & verify against local BLAKE3 notebook
   git bolt doctor                                check Git version, hook setup, policy, and repo compatibility
   git bolt version
 ";
@@ -45,6 +48,9 @@ fn subcommand_help(cmd: &str) -> Option<&'static str> {
             "usage: git bolt check [<rev>] [--expect <64-hex>] [--no-shallow] [--strict] [--verify-submodules] [--json]\n\nVerify a revision's BLAKE3 tree and parent chain (default: HEAD).\n",
         ),
         "fsck" => Some("usage: git bolt fsck [--no-shallow]\n\nVerify BLAKE3 chains across all refs in the repository (memory-only, ignores disk cache).\n"),
+        "scan" => Some(
+            "usage: git bolt scan [--notebook <path>] [--no-shallow] [--read-only]\n\nRead-only scan of every reachable commit, tree, and blob against your local append-only BLAKE3 notebook (never edits Git objects or config).\n",
+        ),
         "doctor" => {
             Some("usage: git bolt doctor\n\nRead-only check of Git 2.56+ availability, hook binary paths, bolt policy, and current repo compatibility.\n")
         }
@@ -85,6 +91,7 @@ fn main() -> ExitCode {
         "tag" => cmd_tag(&args[1..]),
         "check" | "verify" => cmd_check(&args[1..]),
         "fsck" => cmd_fsck(&args[1..]),
+        "scan" => cmd_scan(&args[1..]),
         "doctor" => cmd_doctor(&args[1..]),
         "-V" | "--version" | "version" => {
             if args.get(1).is_some_and(|a| matches!(a.as_str(), "-h" | "--help")) {
@@ -285,6 +292,51 @@ fn cmd_fsck(args: &[String]) -> Result<(), String> {
     }
     let mut repo = GitRepo::open(None)?;
     println!("{}", fsck_repo_with_options(&mut repo, !no_shallow)?);
+    Ok(())
+}
+
+fn cmd_scan(args: &[String]) -> Result<(), String> {
+    let mut notebook_path: Option<PathBuf> = None;
+    let mut no_shallow = false;
+    let mut read_only = false;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                print!("{}", subcommand_help("scan").unwrap());
+                return Ok(());
+            }
+            "--notebook" => {
+                let p = it.next().ok_or("--notebook requires a file path")?;
+                notebook_path = Some(PathBuf::from(p));
+            }
+            "--no-shallow" => no_shallow = true,
+            "--read-only" => read_only = true,
+            other => return Err(format!("unknown option for scan: {other}")),
+        }
+    }
+    let path = match notebook_path {
+        Some(p) => p,
+        None => Notebook::default_path()?,
+    };
+    let mut nb = Notebook::load(&path)?;
+    let mut repo = GitRepo::open(None)?;
+    let report = scan_repo(&mut repo, &mut nb, !no_shallow)?;
+    if !read_only && report.added > 0 {
+        nb.save(&path)?;
+    }
+    let mode = if read_only { " (read-only)" } else { "" };
+    println!(
+        "git-bolt scan{mode}: {} ref(s), {} commit(s), {} tree(s), {} blob(s) checked (+{} new, {} matched; {} total in {})",
+        report.refs_checked,
+        report.commits_checked,
+        report.trees_checked,
+        report.blobs_checked,
+        report.added,
+        report.matched,
+        report.total_entries,
+        path.display(),
+    );
     Ok(())
 }
 

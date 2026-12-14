@@ -169,4 +169,13 @@ impl DigestCache {
     pub(super) fn verified_count(&self) -> usize {
         self.memo.commits.values().filter(|m| m.verified.as_ref().is_some_and(|info| info.status == super::verify::CommitmentStatus::Verified)).count()
     }
+
+    /// Iterate every `(ObjKind, GitOid, B3Digest)` computed in memory during this operation.
+    pub fn iter_computed_digests(&self) -> impl Iterator<Item = (crate::git::ObjKind, GitOid, B3Digest)> + '_ {
+        use crate::git::ObjKind;
+        let blobs = self.memo.blobs.iter().map(|(&oid, &(d, _))| (ObjKind::Blob, oid, d));
+        let trees = self.memo.trees_plain.iter().filter_map(|(&oid, m)| m.digest().map(|d| (ObjKind::Tree, oid, d)));
+        let commits = self.memo.commits.iter().filter_map(|(&oid, m)| m.digest.as_ref().map(|&(d, _)| (ObjKind::Commit, oid, d)));
+        blobs.chain(trees).chain(commits)
+    }
 }

@@ -135,7 +135,7 @@ impl From<Oid> for GitOid {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ObjKind {
     Blob,
     Tree,

@@ -17,4 +17,5 @@ pub mod chain;
 pub mod git;
 pub mod hex;
 pub mod hooks;
+pub mod notebook;
 pub(crate) mod sign;
