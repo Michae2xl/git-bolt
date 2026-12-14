@@ -106,6 +106,24 @@ CONTROLS = [
         "Some(gd) => GitRepo::open_with_git_dir(std::path::Path::new(&gd)),",
         "Some(_) => GitRepo::open(None),",
     ),
+    (
+        "skip_notebook_collision_reject",
+        "src/notebook.rs",
+        "if !collisions.is_empty() {",
+        "if false && !collisions.is_empty() {",
+    ),
+    (
+        "skip_anchor_tag_rename_reject",
+        "src/anchor.rs",
+        "if inner_name != bare {",
+        "if false && inner_name != bare {",
+    ),
+    (
+        "skip_pin_mismatch_reject",
+        "src/pins.rs",
+        "if observed != expected {",
+        "if false && observed != expected {",
+    ),
 ]
 
 

@@ -124,7 +124,7 @@ fn overlay_hooks_policy_and_tamper_detection() {
 
     // Enable global hooks without touching core.hooksPath.
     run_git_ok(&repo_dir, &home, &["init", "-b", "main"]);
-    run_bolt_ok(&repo_dir, &home, &["enable", "--global"]);
+    run_bolt_ok(&repo_dir, &home, &["enable", "--global", "--stamp-commits"]);
     assert!(!run_git(&repo_dir, &home, &["config", "--global", "--get", "core.hooksPath"]).status.success());
 
     // Normal workflow: plain git commits automatically gain bolt-tree & bolt-parent headers.
@@ -774,8 +774,13 @@ fn post_commit_prints_blake3_and_final_sha1() {
     assert!(!String::from_utf8_lossy(&pc2.stderr).contains("git-bolt: blake3"), "no-op post-commit must not reprint blake3 line");
 
     // 3. End-to-end `git commit` with `git bolt enable --local` on Git 2.56+.
-    let enable =
-        Command::new(bolt_bin()).args(["enable", "--local"]).current_dir(&repo_dir).env("HOME", &home).env("GIT_CONFIG_NOSYSTEM", "1").output().unwrap();
+    let enable = Command::new(bolt_bin())
+        .args(["enable", "--local", "--stamp-commits"])
+        .current_dir(&repo_dir)
+        .env("HOME", &home)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
     if enable.status.success() {
         fs::write(repo_dir.join("hello.txt"), b"hello v2\n").unwrap();
         run_git_ok(&repo_dir, &home, &["add", "hello.txt"]);

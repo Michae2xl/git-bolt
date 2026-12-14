@@ -80,7 +80,7 @@ fn init_ssh_repo(label: &str) -> (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf) {
     run_git_ok(&repo_dir, &home, &["config", "gpg.ssh.allowedSignersFile", allowed.to_str().unwrap()]);
     run_git_ok(&repo_dir, &home, &["config", "commit.gpgsign", "true"]);
 
-    let en = run_bolt(&repo_dir, &home, &["enable", "--local"]);
+    let en = run_bolt(&repo_dir, &home, &["enable", "--local", "--stamp-commits"]);
     assert!(en.status.success(), "enable failed: {}", String::from_utf8_lossy(&en.stderr));
     (root, home, repo_dir, key_path, allowed)
 }
@@ -352,7 +352,7 @@ fn openpgp_mock_program_resigns_enforces_key_match_and_handles_failure() {
     run_git_ok(&repo_dir, &home, &["config", "user.signingkey", "KEYA"]);
     run_git_ok(&repo_dir, &home, &["config", "commit.gpgsign", "true"]);
 
-    let en = run_bolt(&repo_dir, &home, &["enable", "--local"]);
+    let en = run_bolt(&repo_dir, &home, &["enable", "--local", "--stamp-commits"]);
     assert!(en.status.success());
 
     // 1. Matching OpenPGP key -> carrying + PGP signature preserved!
@@ -444,7 +444,7 @@ fn x509_mock_program_resigns_and_enforces_signer_id_match() {
     run_git_ok(&repo_dir, &home, &["config", "user.signingkey", "CERTA"]);
     run_git_ok(&repo_dir, &home, &["config", "commit.gpgsign", "true"]);
 
-    let en = run_bolt(&repo_dir, &home, &["enable", "--local"]);
+    let en = run_bolt(&repo_dir, &home, &["enable", "--local", "--stamp-commits"]);
     assert!(en.status.success());
 
     // 1. Matching X.509 cert -> re-signs cleanly!

@@ -49,7 +49,25 @@ fn subcommands_accept_help_flags_and_help_subcommand() {
     use std::process::Command;
 
     let bin = env!("CARGO_BIN_EXE_git-bolt");
-    for sub in ["enable", "disable", "policy", "coverage", "id", "tag", "check", "verify", "fsck", "version"] {
+    for sub in [
+        "enable",
+        "disable",
+        "policy",
+        "coverage",
+        "id",
+        "tag",
+        "check",
+        "verify",
+        "fsck",
+        "scan",
+        "check-pins",
+        "pin-workflows",
+        "audit",
+        "fetch",
+        "watch",
+        "doctor",
+        "version",
+    ] {
         for args in [&[sub, "--help"][..], &[sub, "-h"][..], &["help", sub][..]] {
             let out = Command::new(bin).args(args).output().expect("run git-bolt");
             assert!(out.status.success(), "git-bolt {args:?} should exit 0, got {:?}: stderr={}", out.status.code(), String::from_utf8_lossy(&out.stderr));

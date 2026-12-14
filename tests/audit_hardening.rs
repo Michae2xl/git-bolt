@@ -987,7 +987,7 @@ fn issue_75_global_git_clone_honors_git_dir_from_non_repo_and_other_repo() {
     run_git(&other_repo, &home, &["commit", "-m", "unrelated"]);
 
     // Enable global hooks (only if Git 2.56+ native hooks are supported).
-    let en = run_bolt_raw(&non_repo, &home, &["enable"]);
+    let en = run_bolt_raw(&non_repo, &home, &["enable", "--stamp-commits"]);
     if !en.status.success() {
         let _ = fs::remove_dir_all(&root);
         return;

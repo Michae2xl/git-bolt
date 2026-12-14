@@ -61,7 +61,7 @@ def main():
             t0 = time.perf_counter()
             run([GIT, "commit", "-q", "-m", f"plain {i}"], repo, env)
             plain_ts.append((time.perf_counter() - t0) * 1000.0)
-        run([BOLT, "enable", "--local"], repo, env)
+        run([BOLT, "enable", "--local", "--stamp-commits"], repo, env)
         for i in range(5):
             with open(os.path.join(repo, "tick.txt"), "w") as f:
                 f.write(f"hook {i}\n")

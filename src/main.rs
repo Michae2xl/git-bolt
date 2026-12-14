@@ -1,45 +1,51 @@
 use git_bolt::anchor::{AnchorTagOptions, create_anchor_tag, verify_all_anchor_tags, verify_anchor_tag};
 use git_bolt::canonical::ContextKeys;
 use git_bolt::chain::{peel_to_commit_oid, verify_commit_chain_oid};
-use git_bolt::git::GitRepo;
+use git_bolt::git::{GitRepo, resolve_real_git};
 use git_bolt::hex::{decode_lower_hex, to_hex};
 use git_bolt::hooks::{
-    coverage_report_verbose, create_bolt_tag, disable_bolt, doctor_report, enable_bolt, format_bolt_tag, format_verify_report_oid_human,
+    coverage_report_verbose, create_bolt_tag, disable_bolt, doctor_report, enable_bolt, enable_bolt_read_only, format_bolt_tag, format_verify_report_oid_human,
     format_verify_report_oid_json, fsck_repo_with_options, inspect_revision_oid, run_post_commit_hook, run_post_merge_hook, run_post_rewrite_hook,
     run_reference_transaction_hook, set_missing_policy,
 };
 use git_bolt::notebook::{Notebook, scan_repo};
 use git_bolt::pins::{PinOptions, check_pins, collect_workflow_files, pin_workflow_files};
+use git_bolt::watch::{check_repo_once, resolve_alert_log_path, watch_repos};
 use std::env;
 use std::path::PathBuf;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
+use std::time::Duration;
 
 const USAGE: &str = "\
 git-bolt — transparent BLAKE3 integrity overlay for Git
 
-Commands:
-  git bolt enable [--global | --local]           install native Git hooks (default: --global)
-  git bolt disable [--global | --local]          remove git-bolt hooks (default: --global)
-  git bolt coverage [--verbose]                  report how many ref tips carry BLAKE3 headers
-  git bolt policy --missing ignore|warn|error [--global | --local]   set missing-header policy (default: --local)
-  git bolt id [<rev>]                            print a commit's canonical 64-hex BLAKE3 ID
-  git bolt tag [-s|--sign|--anchor] <name> [<rev>] [-m <msg>] [--digest-name]  create a signed/annotated BLAKE3 anchor tag (plain or carrying repo)
-  git bolt tag <prefix> [<rev>] [-m <msg> | --lightweight] [--format]  create or format a digest-bound tag (<prefix>+blake3-<64-hex>)
+Commands (v2.0 default: zero commit editing, zero Git 2.56 required):
+  git bolt audit [--notebook <path>] [--read-only] [--verify-sig] [--skip-pins] [--allow-unpinned]  run all read-only checks (notebook + anchor tags + pins)
+  git bolt scan [--notebook <path>] [--no-shallow] [--read-only]       read-only scan & verify against local BLAKE3 notebook
+  git bolt tag [-s|--sign|--anchor] <name> [<rev>] [-m <msg>] [--digest-name]  create a signed/annotated BLAKE3 anchor tag
   git bolt tag --verify <tag> [--verify-sig] [--strict]                verify a BLAKE3 anchor or digest-bound tag
   git bolt tag --verify-all [--only-digest-bound] [--verify-sig] [--strict]  verify all BLAKE3 tags in the repository
-  git bolt check|verify [<rev>] [--expect <64-hex>] [--no-shallow] [--strict] [--verify-submodules] [--json]  verify a revision's BLAKE3 chain
-  git bolt fsck [--no-shallow]                   verify all refs in the repository
-  git bolt scan [--notebook <path>] [--no-shallow] [--read-only]  read-only scan & verify against local BLAKE3 notebook
   git bolt check-pins [<path>...] [--lockfile <path>] [--allow-unpinned] [--github-base <url>] [--map <slug>=<url>]  verify `# blake3:` workflow & `.bolt.lock` pins
-  git bolt pin-workflows [<path>...] [--write] [--update] [--github-base <url>] [--map <slug>=<url>]  compute/write `# blake3:` pins in GitHub Actions workflows
-  git bolt doctor                                check Git version, hook setup, policy, and repo compatibility
+  git bolt pin-workflows [<path>...] [--write] [--update] [--github-base <url>] [--map <slug>=<url>]  compute/write `# blake3:` pins in workflows
+  git bolt fetch [--notebook <path>] [--read-only] [--verify-sig] [--] [<git-fetch-args>...]  safe zero-hook `git fetch` + read-only verification
+  git bolt watch [<repo>...] [--interval <secs>] [--once] [--notebook <path>] [--alert-log <path>]  read-only background ref watcher
+  git bolt id [<rev>]                                                  print a commit's canonical 64-hex BLAKE3 ID
+  git bolt check|verify [<rev>] [--expect <64-hex>] [--no-shallow] [--strict] [--verify-submodules] [--json]  verify a revision's BLAKE3 chain
+  git bolt fsck [--no-shallow]                                         verify all refs in the repository
+  git bolt doctor                                                      check Git version, hook setup, policy, and repo compatibility
   git bolt version
+
+Hooks (optional; Git 2.56+ native `[hook]` entries):
+  git bolt enable [--global | --local] [--stamp-commits]               install read-only fetch hook (default), or per-commit stamping with `--stamp-commits`
+  git bolt disable [--global | --local]                                remove git-bolt hooks (default: --global)
+  git bolt coverage [--verbose]                                        report how many ref tips carry BLAKE3 headers
+  git bolt policy --missing ignore|warn|error [--global | --local]     set missing-header policy (default: --local)
 ";
 
 fn subcommand_help(cmd: &str) -> Option<&'static str> {
     match cmd {
         "enable" => Some(
-            "usage: git bolt enable [--global | --local]\n\nInstall native Git 2.56+ `hook.bolt-*` entries (default: --global; leaves `core.hooksPath` untouched).\n",
+            "usage: git bolt enable [--global | --local] [--stamp-commits]\n\nInstall Git 2.56+ read-only `reference-transaction` verification hook by default (commits are never rewritten). Pass `--stamp-commits` for advanced per-commit `bolt-*` header stamping (default scope: --global; leaves `core.hooksPath` untouched).\n",
         ),
         "disable" => Some("usage: git bolt disable [--global | --local]\n\nRemove `hook.bolt-*` entries from Git config (default: --global).\n"),
         "policy" => Some(
@@ -62,6 +68,15 @@ fn subcommand_help(cmd: &str) -> Option<&'static str> {
         ),
         "pin-workflows" => Some(
             "usage: git bolt pin-workflows [<path>...] [--write] [--update] [--github-base <url>] [--map <slug>=<url>]\n\nCompute canonical BLAKE3 digests for SHA-pinned `uses:` lines in GitHub Actions workflows and optionally write `# blake3:<64-hex>` comments in place.\n",
+        ),
+        "audit" => Some(
+            "usage: git bolt audit [--notebook <path>] [--no-shallow] [--read-only] [--verify-sig] [--skip-pins] [--allow-unpinned] [--github-base <url>] [--map <slug>=<url>]\n\nRun all zero-mutation v2.0 checks in one pass: local notebook scan + BLAKE3-anchored tags + workflow/`.bolt.lock` pins.\n",
+        ),
+        "fetch" => Some(
+            "usage: git bolt fetch [--notebook <path>] [--read-only] [--verify-sig] [--] [<git-fetch-args>...]\n\nRun stock `git fetch` (works on any Git version, zero hooks) and immediately verify fetched refs against your notebook and anchored tags.\n",
+        ),
+        "watch" => Some(
+            "usage: git bolt watch [<repo>...] [--interval <secs>] [--once] [--read-only] [--verify-sig] [--notebook <path>] [--alert-log <path>]\n\nRead-only background watcher monitoring `.git/HEAD` and `.git/refs/` across one or more repositories and logging collision/tamper alarms.\n",
         ),
         "doctor" => {
             Some("usage: git bolt doctor\n\nRead-only check of Git 2.56+ availability, hook binary paths, bolt policy, and current repo compatibility.\n")
@@ -106,6 +121,9 @@ fn main() -> ExitCode {
         "scan" => cmd_scan(&args[1..]),
         "check-pins" => cmd_check_pins(&args[1..]),
         "pin-workflows" => cmd_pin_workflows(&args[1..]),
+        "audit" => cmd_audit(&args[1..]),
+        "fetch" => cmd_fetch(&args[1..]),
+        "watch" => cmd_watch(&args[1..]),
         "doctor" => cmd_doctor(&args[1..]),
         "-V" | "--version" | "version" => {
             if args.get(1).is_some_and(|a| matches!(a.as_str(), "-h" | "--help")) {
@@ -159,10 +177,15 @@ impl ScopeFlags {
 fn cmd_enable_disable(args: &[String], enable: bool) -> Result<(), String> {
     let cmd = if enable { "enable" } else { "disable" };
     let mut scope = ScopeFlags::default();
+    let mut stamp_commits = false;
     for a in args {
         if matches!(a.as_str(), "-h" | "--help") {
             print!("{}", subcommand_help(cmd).unwrap());
             return Ok(());
+        }
+        if enable && a == "--stamp-commits" {
+            stamp_commits = true;
+            continue;
         }
         if !scope.take(a) {
             return Err(format!("unknown option: {a}"));
@@ -171,8 +194,15 @@ fn cmd_enable_disable(args: &[String], enable: bool) -> Result<(), String> {
     let global = scope.resolve(true)?;
     let label = if global { "global" } else { "local" };
     if enable {
-        enable_bolt(global)?;
-        println!("Enabled git-bolt ({label} native Git hooks `hook.bolt-*`; `core.hooksPath` untouched).");
+        if stamp_commits {
+            enable_bolt(global)?;
+            println!("Enabled git-bolt ({label} advanced per-commit stamping `hook.bolt-*`; `core.hooksPath` untouched).");
+        } else {
+            enable_bolt_read_only(global)?;
+            println!(
+                "Enabled git-bolt ({label} read-only verification hook `hook.bolt-reference-transaction`; commits are never rewritten; pass `--stamp-commits` for per-commit headers)."
+            );
+        }
     } else {
         disable_bolt(global)?;
         println!("Disabled git-bolt ({label}).");
@@ -458,6 +488,158 @@ fn cmd_pin_workflows(args: &[String]) -> Result<(), String> {
     let verb = if write { "updated" } else { "would update (pass --write to apply)" };
     println!("git-bolt pin-workflows: {total} SHA-pinned `uses:` line(s) inspected; {updated} {verb}");
     Ok(())
+}
+
+fn cmd_audit(args: &[String]) -> Result<(), String> {
+    let mut nb_path: Option<PathBuf> = None;
+    let mut no_shallow = false;
+    let mut read_only = false;
+    let mut verify_sig = false;
+    let mut skip_pins = false;
+    let mut pin_opts = PinOptions::default();
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                print!("{}", subcommand_help("audit").unwrap());
+                return Ok(());
+            }
+            "--notebook" => nb_path = Some(PathBuf::from(it.next().ok_or("--notebook requires a file path")?)),
+            "--no-shallow" => no_shallow = true,
+            "--read-only" => read_only = true,
+            "--verify-sig" => verify_sig = true,
+            "--skip-pins" => skip_pins = true,
+            "--allow-unpinned" => pin_opts.allow_unpinned = true,
+            "--github-base" => pin_opts.github_base = it.next().ok_or("--github-base requires a URL")?.clone(),
+            "--map" => {
+                let (k, v) = parse_remote_map_arg(it.next().ok_or("--map requires `<slug>=<url>`")?)?;
+                pin_opts.remote_map.insert(k, v);
+            }
+            other => return Err(format!("unknown option for audit: {other}")),
+        }
+    }
+    let path = match nb_path {
+        Some(p) => p,
+        None => Notebook::default_path()?,
+    };
+    let mut nb = Notebook::load(&path)?;
+    let mut repo = GitRepo::open(None)?;
+
+    let scan = scan_repo(&mut repo, &mut nb, !no_shallow)?;
+    let tags = verify_all_anchor_tags(&mut repo, true, verify_sig, false, !no_shallow)?;
+
+    let pin_summary = if skip_pins {
+        "pins skipped".to_owned()
+    } else {
+        let mut wf_paths = Vec::new();
+        let def_wf = PathBuf::from(".github").join("workflows");
+        if def_wf.is_dir() {
+            wf_paths.push(def_wf);
+        }
+        let def_lock = PathBuf::from(".bolt.lock");
+        let lockfile = def_lock.is_file().then_some(def_lock);
+        let wf_files = collect_workflow_files(&wf_paths)?;
+        if wf_files.is_empty() && lockfile.is_none() {
+            "0 pin files".to_owned()
+        } else {
+            let pr = check_pins(&wf_files, lockfile.as_deref(), &pin_opts)?;
+            format!("{} pin(s) verified", pr.pins_verified)
+        }
+    };
+
+    if !read_only && scan.added > 0 {
+        nb.save(&path)?;
+    }
+    println!(
+        "git-bolt audit: OK ({} commit(s), {} tree(s), {} blob(s) [+{} new, {} matched]; {} anchored tag(s); {pin_summary})",
+        scan.commits_checked, scan.trees_checked, scan.blobs_checked, scan.added, scan.matched, tags
+    );
+    Ok(())
+}
+
+fn cmd_fetch(args: &[String]) -> Result<(), String> {
+    let mut nb_path: Option<PathBuf> = None;
+    let mut read_only = false;
+    let mut verify_sig = false;
+    let mut git_args: Vec<String> = Vec::new();
+    let mut passthrough = false;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        if passthrough {
+            git_args.push(arg.clone());
+            continue;
+        }
+        match arg.as_str() {
+            "-h" | "--help" => {
+                print!("{}", subcommand_help("fetch").unwrap());
+                return Ok(());
+            }
+            "--notebook" => nb_path = Some(PathBuf::from(it.next().ok_or("--notebook requires a file path")?)),
+            "--read-only" => read_only = true,
+            "--verify-sig" => verify_sig = true,
+            "--" => passthrough = true,
+            _ => git_args.push(arg.clone()),
+        }
+    }
+    let real_git = resolve_real_git()?;
+    let status = Command::new(&real_git).arg("fetch").args(&git_args).status().map_err(|e| format!("run git fetch: {e}"))?;
+    if !status.success() {
+        return Err(format!("git fetch failed with exit status {:?}", status.code()));
+    }
+    let path = match nb_path {
+        Some(p) => p,
+        None => Notebook::default_path()?,
+    };
+    let cwd = env::current_dir().map_err(|e| format!("current_dir: {e}"))?;
+    match check_repo_once(&cwd, &path, read_only, true, verify_sig) {
+        Ok(summary) => {
+            println!("git-bolt fetch: OK ({summary})");
+            Ok(())
+        }
+        Err(err) => Err(format!("{err}\nHint: to purge dangling fetched objects run `git gc --prune=now --no-cruft`")),
+    }
+}
+
+fn cmd_watch(args: &[String]) -> Result<(), String> {
+    let mut repos: Vec<PathBuf> = Vec::new();
+    let mut interval_secs: u64 = 5;
+    let mut once = false;
+    let mut read_only = false;
+    let mut verify_sig = false;
+    let mut nb_path: Option<PathBuf> = None;
+    let mut alert_log: Option<PathBuf> = None;
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                print!("{}", subcommand_help("watch").unwrap());
+                return Ok(());
+            }
+            "--interval" => {
+                let s = it.next().ok_or("--interval requires seconds (>= 1)")?;
+                interval_secs = s.parse::<u64>().map_err(|_| format!("invalid --interval {s:?}"))?;
+                if interval_secs == 0 {
+                    return Err("--interval must be at least 1 second".into());
+                }
+            }
+            "--once" => once = true,
+            "--read-only" => read_only = true,
+            "--verify-sig" => verify_sig = true,
+            "--notebook" => nb_path = Some(PathBuf::from(it.next().ok_or("--notebook requires a file path")?)),
+            "--alert-log" => alert_log = Some(PathBuf::from(it.next().ok_or("--alert-log requires a file path")?)),
+            other if other.starts_with('-') => return Err(format!("unknown option for watch: {other}")),
+            other => repos.push(PathBuf::from(other)),
+        }
+    }
+    if repos.is_empty() {
+        repos.push(env::current_dir().map_err(|e| format!("current_dir: {e}"))?);
+    }
+    let nb = match nb_path {
+        Some(p) => p,
+        None => Notebook::default_path()?,
+    };
+    let al = resolve_alert_log_path(alert_log)?;
+    watch_repos(&repos, &nb, &al, Duration::from_secs(interval_secs), once, read_only, verify_sig)
 }
 
 fn cmd_doctor(args: &[String]) -> Result<(), String> {

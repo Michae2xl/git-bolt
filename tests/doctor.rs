@@ -65,7 +65,7 @@ fn doctor_reports_healthy_setup_and_detects_missing_hook_binary_and_bad_policy()
 
     // 3. Inside an enabled repo with a carrying commit: all checks pass.
     assert!(git(&repo, &home, &["init", "-b", "main"]).status.success());
-    assert!(bolt(&repo, &home, &["enable", "--local"]).status.success());
+    assert!(bolt(&repo, &home, &["enable", "--local", "--stamp-commits"]).status.success());
     assert!(git(&repo, &home, &["commit", "--allow-empty", "-m", "first"]).status.success());
     let healthy = bolt(&repo, &home, &["doctor"]);
     let h_txt = String::from_utf8_lossy(&healthy.stdout);
@@ -81,7 +81,7 @@ fn doctor_reports_healthy_setup_and_detects_missing_hook_binary_and_bad_policy()
     assert!(bh_txt.contains("FAIL hook.post-commit (local): binary missing"));
 
     // Restore valid hook, then test invalid bolt.missing policy.
-    assert!(bolt(&repo, &home, &["enable", "--local"]).status.success());
+    assert!(bolt(&repo, &home, &["enable", "--local", "--stamp-commits"]).status.success());
     assert!(git(&repo, &home, &["config", "--local", "bolt.missing", "bogus"]).status.success());
     let bad_pol = bolt(&repo, &home, &["doctor"]);
     let bp_txt = String::from_utf8_lossy(&bad_pol.stdout);

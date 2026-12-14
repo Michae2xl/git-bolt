@@ -60,7 +60,13 @@ fn missing_binary_fails_closed_with_recovery_hint_and_hooks_still_forward_args()
     git_ok(&repo, &home, &["init", "-q", "-b", "main"]);
 
     let bolt = linked_bolt(&root);
-    let en = Command::new(&bolt).args(["enable", "--local"]).current_dir(&repo).env("HOME", &home).env("GIT_CONFIG_NOSYSTEM", "1").output().unwrap();
+    let en = Command::new(&bolt)
+        .args(["enable", "--local", "--stamp-commits"])
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
     if !en.status.success() {
         // Git older than native config hooks: `enable` declines by design, nothing to test.
         let _ = fs::remove_dir_all(&root);

@@ -21,3 +21,4 @@ pub mod hooks;
 pub mod notebook;
 pub mod pins;
 pub(crate) mod sign;
+pub mod watch;

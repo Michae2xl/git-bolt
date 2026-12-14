@@ -119,7 +119,7 @@ def run_smoke(bin_path: Path) -> None:
         run(["git", "config", "--global", "init.defaultBranch", "main"], non_repo, env)
 
         # 1. Global enable + plain SHA-1 commits.
-        run(["git", "bolt", "enable"], non_repo, env)
+        run(["git", "bolt", "enable", "--stamp-commits"], non_repo, env)
         hooks_path = run(["git", "config", "--global", "--get", "core.hooksPath"], non_repo, env, check=False)
         require(hooks_path.returncode != 0, "git bolt enable must not touch core.hooksPath")
 

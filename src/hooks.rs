@@ -98,7 +98,29 @@ fn supports_native_config_hooks(real_git: &Path) -> bool {
     })
 }
 
-/// Install Git 2.56+ native `[hook]` entries (`hook.bolt-*`; leaves `core.hooksPath` untouched).
+/// Install Git 2.56+ native `[hook]` entries for **read-only verification** (v2.0 default):
+/// installs only `hook.bolt-reference-transaction` and removes any commit-rewriting hooks
+/// (`post-commit`, `post-merge`, `post-rewrite`) in that scope so commits are never mutated.
+pub fn enable_bolt_read_only(global: bool) -> Result<(), String> {
+    let real_git = resolve_real_git()?;
+    if !supports_native_config_hooks(&real_git) {
+        return Err("git-bolt enable requires Git 2.56+ native config hooks (`git hook list`); \
+             on older Git versions use zero-hook `git bolt scan`, `git bolt audit`, `git bolt fetch`, or `git bolt watch`"
+            .into());
+    }
+    let exe = current_exe_str()?;
+    for event in ["post-commit", "post-merge", "post-rewrite"] {
+        run_git_config(global, &["--unset-all", &format!("hook.bolt-{event}.event")], &[5])?;
+        run_git_config(global, &["--unset-all", &format!("hook.bolt-{event}.command")], &[5])?;
+    }
+    let event = "reference-transaction";
+    run_git_config(global, &["--replace-all", &format!("hook.bolt-{event}.event"), event], &[])?;
+    run_git_config(global, &["--replace-all", &format!("hook.bolt-{event}.command"), &hook_command(&exe, event, global)], &[])?;
+    Ok(())
+}
+
+/// Install all four Git 2.56+ native `[hook]` entries (`hook.bolt-*`; leaves `core.hooksPath`
+/// untouched) for advanced per-commit header stamping (`--stamp-commits`).
 pub fn enable_bolt(global: bool) -> Result<(), String> {
     let real_git = resolve_real_git()?;
     if !supports_native_config_hooks(&real_git) {
@@ -366,8 +388,23 @@ pub fn verify_single_ref(
     _skip_local_when_ignore: bool,
     session: &mut VerifySession,
 ) -> Result<Option<bool>, String> {
-    let b3_pin: Option<B3Digest> = extract_blake3_pin_from_refname(refname)?;
+    let mut b3_pin: Option<B3Digest> = extract_blake3_pin_from_refname(refname)?;
     let is_local_ref = is_local_operational_ref(repo.is_bare, refname);
+
+    // If this ref is an annotated/signed tag carrying a `Bolt-Commit: blake3:<64-hex>`
+    // anchor trailer, verify the signed `tag <name>` header matches the ref name and
+    // enforce the anchored BLAKE3 commitment alongside any `+blake3-` refname pin.
+    if let Some(bare_tag) = refname.strip_prefix("refs/tags/") {
+        if let Ok((ObjKind::Tag, raw_tag)) = repo.read_object_oid(new_oid) {
+            let (inner_name, body_dig) = crate::anchor::parse_anchor_tag_object(&raw_tag)?;
+            if body_dig.is_some() && inner_name != bare_tag {
+                return Err(format!("ref {}: tag rename mismatch (signed tag header names {:?})", sanitize_for_tty(refname), sanitize_for_tty(&inner_name)));
+            }
+            b3_pin = agree(b3_pin, body_dig, |a, b| {
+                format!("ref {}: conflicting +blake3- name ({}) vs Bolt-Commit body ({})", sanitize_for_tty(refname), to_hex(a), to_hex(b))
+            })?;
+        }
+    }
 
     let commit_oid = match peel_to_commit_oid(repo, new_oid) {
         Ok(c) => c,
@@ -1024,9 +1061,14 @@ pub fn doctor_report() -> DoctorReport {
         }
     }
     if configured == 0 {
-        lines.push("INFO hooks: no `hook.bolt-*` entries configured (run `git bolt enable` or `git bolt enable --local`)".into());
+        lines.push("INFO hooks: no `hook.bolt-*` entries configured (zero-hook Anchors & Notebook mode; run `git bolt scan`/`audit`/`watch`, or `git bolt enable` for read-only fetch hooks)".into());
+    } else if configured == 1 && missing_events == ["post-commit", "post-merge", "post-rewrite"] {
+        lines.push("PASS hooks: read-only verification mode (`reference-transaction` only; commits are never rewritten)".into());
     } else if !missing_events.is_empty() {
-        lines.push(format!("WARN hooks: incomplete hook config (missing: {}); run `git bolt enable` to repair", missing_events.join(", ")));
+        lines.push(format!(
+            "WARN hooks: incomplete hook config (missing: {}); run `git bolt enable` or `git bolt enable --stamp-commits` to repair",
+            missing_events.join(", ")
+        ));
     }
 
     // Effective policy keys (works both inside and outside a repo).
