@@ -1,6 +1,6 @@
 # Quality
 
-> Status: **v2.0 candidate ("Anchors & Notebook")** (Servil Software Factory). Audited by repeated cross-family AI audit rounds (including dedicated Round 1 Security & Correctness Audits and Round 2 Simplicity, Consistency & Elegance Audits on v2.0) and Lean 4 DAG proofs of the canonical core; an independent human security review has not yet been performed. See [README.md](README.md).
+> Status: **v2.0 candidate ("Anchors & Notebook")** (Servil Software Factory). Audited by a pre-registered, publicly published three-family audit ([`audits/v2.0.0/REPORT.md`](audits/v2.0.0/REPORT.md); pre-registration in [`audits/v2.0.0/PREREGISTRATION.md`](audits/v2.0.0/PREREGISTRATION.md), remediation in [#133](https://github.com/servil-software-factory/git-bolt/pull/133)), prior cross-family security and simplicity rounds, and Lean 4 DAG proofs of the canonical core; an independent human security review has not yet been performed. See [README.md](README.md).
 
 Following the Servil Software Factory manual, every protection layer below is stated beside what remains outside it.
 
@@ -69,6 +69,14 @@ Limit: causal testing verifies that every fix has a real failing witness and sur
 20. `skip_signed_tag_pin_verify` (`src/pins/mod.rs`) — disables publisher-signed `Bolt-Tree` / `Bolt-Commit` tag verification requirement in `git bolt verify pins`.
 
 Limit: these 20 controls confirm that the core verification, signing, notebook, anchor-tag, and pin checks are exercised by integration tests; they do not cover every branch in the codebase.
+
+## Pre-registered & published pre-release audit (`v2.0.0`)
+
+Following [Servil Software Factory Manual — Chapter 5](https://github.com/servil-software-factory/.github/blob/main/manual/05-preregistered-audits.md), the `v2.0.0` candidate (`700ce73f`, BLAKE3 `72770641...`) underwent a pre-registered, externally timestamped three-family audit (`anthropic/claude-fable-5.2`, `google/gemini-4-neon`, `openai/gpt-6.3-astra` across 4 clean-room partitions covering 100% of `src/` + `SPEC.md`):
+
+- **Pre-registration:** [`audits/v2.0.0/PREREGISTRATION.md`](audits/v2.0.0/PREREGISTRATION.md) ([`manifest.json`](audits/v2.0.0/manifest.json), [`prompts.json`](audits/v2.0.0/prompts.json); externally timestamped on an immutable digest-bound Git tag, X, Bluesky, and the Internet Archive Wayback Machine before spending any audit tokens).
+- **Published report & unedited raw outputs:** [`audits/v2.0.0/REPORT.md`](audits/v2.0.0/REPORT.md), [`audits/v2.0.0/runs.json`](audits/v2.0.0/runs.json), and all 12 unedited [`audits/v2.0.0/raw/*.raw.md`](audits/v2.0.0/raw/) transcripts (`2,534 s` parallel wall-clock / `4,569.50 s` sum, `472,107` prompt + `486,260` completion [`434,491` reasoning] tokens, `$17.1056` USD spent).
+- **Remediation:** Every verified Critical, High, Medium, and Low defect was fixed with regression tests in [#133](https://github.com/servil-software-factory/git-bolt/pull/133) (`4c12c55`, 116/116 `cargo nextest`, 20/20 `tools/controls.py`, 12/12 clean-`$HOME` real-user smoke tests) before publishing the unedited transcripts.
 
 ## Tested platforms and CI
 

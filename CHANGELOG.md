@@ -45,6 +45,13 @@ keeping per-commit `bolt-*` header stamping available as an optional advanced mo
   three-family E.B. White editorial pass (`openai/gpt-6.3-astra`, `google/gemini-4-neon`,
   `anthropic/claude-fable-5.2`) with an immediate 30-second busy-user Call to Action, and
   synced `ANCHOR-AND-NOTEBOOK.md`, `SPEC.md`, `SECURITY.md`, `QUALITY.md`, and `ADVANCED.md`.
+- **Pre-registered & published three-family `v2.0.0` audit (`#132`, `#133`, `#134`):**
+  pre-registered across 4 independent public timestamps (immutable digest-bound tag, X,
+  Bluesky, Wayback Machine) before executing 12 clean-room runs (`anthropic/claude-fable-5.2`,
+  `google/gemini-4-neon`, `openai/gpt-6.3-astra`), remediated every verified finding with
+  regression tests in `#133` (`4c12c55`, 116/116 `cargo nextest`, 20/20 `tools/controls.py`),
+  and published full unedited transcripts, wall-clock time, token counts, USD spend, and
+  primary-source disposition ledger in `audits/v2.0.0/REPORT.md`.
 - **Empirical compiler lint baseline & retirement of `tools/counts.py` (`#110`, `#111`).**
 
 ## 1.3.0 — 2026-12-13
