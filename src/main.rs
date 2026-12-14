@@ -9,6 +9,7 @@ use git_bolt::hooks::{
     run_reference_transaction_hook, set_missing_policy,
 };
 use git_bolt::notebook::{Notebook, scan_repo};
+use git_bolt::pins::{PinOptions, check_pins, collect_workflow_files, pin_workflow_files};
 use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -29,6 +30,8 @@ Commands:
   git bolt check|verify [<rev>] [--expect <64-hex>] [--no-shallow] [--strict] [--verify-submodules] [--json]  verify a revision's BLAKE3 chain
   git bolt fsck [--no-shallow]                   verify all refs in the repository
   git bolt scan [--notebook <path>] [--no-shallow] [--read-only]  read-only scan & verify against local BLAKE3 notebook
+  git bolt check-pins [<path>...] [--lockfile <path>] [--allow-unpinned] [--github-base <url>] [--map <slug>=<url>]  verify `# blake3:` workflow & `.bolt.lock` pins
+  git bolt pin-workflows [<path>...] [--write] [--update] [--github-base <url>] [--map <slug>=<url>]  compute/write `# blake3:` pins in GitHub Actions workflows
   git bolt doctor                                check Git version, hook setup, policy, and repo compatibility
   git bolt version
 ";
@@ -53,6 +56,12 @@ fn subcommand_help(cmd: &str) -> Option<&'static str> {
         "fsck" => Some("usage: git bolt fsck [--no-shallow]\n\nVerify BLAKE3 chains across all refs in the repository (memory-only, ignores disk cache).\n"),
         "scan" => Some(
             "usage: git bolt scan [--notebook <path>] [--no-shallow] [--read-only]\n\nRead-only scan of every reachable commit, tree, and blob against your local append-only BLAKE3 notebook (never edits Git objects or config).\n",
+        ),
+        "check-pins" => Some(
+            "usage: git bolt check-pins [<path>...] [--lockfile <path>] [--allow-unpinned] [--github-base <url>] [--map <slug>=<url>]\n\nRead-only verification of `# blake3:<64-hex>` pins in `.github/workflows/*.yml` and `.bolt.lock` against fetched canonical BLAKE3 digests.\n",
+        ),
+        "pin-workflows" => Some(
+            "usage: git bolt pin-workflows [<path>...] [--write] [--update] [--github-base <url>] [--map <slug>=<url>]\n\nCompute canonical BLAKE3 digests for SHA-pinned `uses:` lines in GitHub Actions workflows and optionally write `# blake3:<64-hex>` comments in place.\n",
         ),
         "doctor" => {
             Some("usage: git bolt doctor\n\nRead-only check of Git 2.56+ availability, hook binary paths, bolt policy, and current repo compatibility.\n")
@@ -95,6 +104,8 @@ fn main() -> ExitCode {
         "check" | "verify" => cmd_check(&args[1..]),
         "fsck" => cmd_fsck(&args[1..]),
         "scan" => cmd_scan(&args[1..]),
+        "check-pins" => cmd_check_pins(&args[1..]),
+        "pin-workflows" => cmd_pin_workflows(&args[1..]),
         "doctor" => cmd_doctor(&args[1..]),
         "-V" | "--version" | "version" => {
             if args.get(1).is_some_and(|a| matches!(a.as_str(), "-h" | "--help")) {
@@ -340,6 +351,112 @@ fn cmd_scan(args: &[String]) -> Result<(), String> {
         report.total_entries,
         path.display(),
     );
+    Ok(())
+}
+
+fn parse_remote_map_arg(raw: &str) -> Result<(String, String), String> {
+    let Some((k, v)) = raw.split_once('=') else {
+        return Err(format!("--map requires `<slug>=<url>`, got {raw:?}"));
+    };
+    if k.is_empty() || v.is_empty() {
+        return Err(format!("--map requires non-empty `<slug>=<url>`, got {raw:?}"));
+    }
+    Ok((k.to_owned(), v.to_owned()))
+}
+
+fn cmd_check_pins(args: &[String]) -> Result<(), String> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut lockfile: Option<PathBuf> = None;
+    let mut opts = PinOptions::default();
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                print!("{}", subcommand_help("check-pins").unwrap());
+                return Ok(());
+            }
+            "--lockfile" => {
+                let p = it.next().ok_or("--lockfile requires a file path")?;
+                lockfile = Some(PathBuf::from(p));
+            }
+            "--allow-unpinned" => opts.allow_unpinned = true,
+            "--github-base" => {
+                let u = it.next().ok_or("--github-base requires a URL")?;
+                opts.github_base = u.clone();
+            }
+            "--map" => {
+                let m = it.next().ok_or("--map requires `<slug>=<url>`")?;
+                let (k, v) = parse_remote_map_arg(m)?;
+                opts.remote_map.insert(k, v);
+            }
+            other if other.starts_with('-') => return Err(format!("unknown option for check-pins: {other}")),
+            other => paths.push(PathBuf::from(other)),
+        }
+    }
+    if paths.is_empty() {
+        let def_wf = PathBuf::from(".github").join("workflows");
+        if def_wf.is_dir() {
+            paths.push(def_wf);
+        }
+    }
+    if lockfile.is_none() {
+        let def_lock = PathBuf::from(".bolt.lock");
+        if def_lock.is_file() {
+            lockfile = Some(def_lock);
+        }
+    }
+    let wf_files = collect_workflow_files(&paths)?;
+    if wf_files.is_empty() && lockfile.is_none() {
+        return Err("no workflow files or `.bolt.lock` found (pass workflow path(s) or `--lockfile <path>`)".into());
+    }
+    let report = check_pins(&wf_files, lockfile.as_deref(), &opts)?;
+    println!(
+        "git-bolt check-pins: {} file(s) scanned, {} pin(s) verified ({} unpinned, {} unique remote commit(s) fetched)",
+        report.files_scanned, report.pins_verified, report.pins_unpinned, report.unique_commits_fetched
+    );
+    Ok(())
+}
+
+fn cmd_pin_workflows(args: &[String]) -> Result<(), String> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut write = false;
+    let mut update = false;
+    let mut opts = PinOptions::default();
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                print!("{}", subcommand_help("pin-workflows").unwrap());
+                return Ok(());
+            }
+            "--write" => write = true,
+            "--update" => update = true,
+            "--github-base" => {
+                let u = it.next().ok_or("--github-base requires a URL")?;
+                opts.github_base = u.clone();
+            }
+            "--map" => {
+                let m = it.next().ok_or("--map requires `<slug>=<url>`")?;
+                let (k, v) = parse_remote_map_arg(m)?;
+                opts.remote_map.insert(k, v);
+            }
+            other if other.starts_with('-') => return Err(format!("unknown option for pin-workflows: {other}")),
+            other => paths.push(PathBuf::from(other)),
+        }
+    }
+    if paths.is_empty() {
+        let def_wf = PathBuf::from(".github").join("workflows");
+        if def_wf.is_dir() {
+            paths.push(def_wf);
+        }
+    }
+    let wf_files = collect_workflow_files(&paths)?;
+    if wf_files.is_empty() {
+        return Err("no workflow files found (pass path(s) or run inside a repo with `.github/workflows`)".into());
+    }
+    let (updated, total) = pin_workflow_files(&wf_files, write, update, &opts)?;
+    let verb = if write { "updated" } else { "would update (pass --write to apply)" };
+    println!("git-bolt pin-workflows: {total} SHA-pinned `uses:` line(s) inspected; {updated} {verb}");
     Ok(())
 }
 
