@@ -381,12 +381,15 @@ fn p2_cli_subdir_verify_symlinks_all_refs_invalid_missing_fetch_flags_and_versio
     fs::write(repo.join("sub/file.txt"), "hi\n").unwrap();
     fs::create_dir_all(repo.join(".github/workflows")).unwrap();
     fs::write(repo.join(".github/workflows/ci.yml"), "steps:\n  - uses: evil/action@main\n").unwrap();
+    fs::create_dir_all(repo.join(".bolt")).unwrap();
+    fs::write(repo.join(".bolt/policy"), "# git-bolt-policy-v2\nunlisted = error\n").unwrap();
     git_ok(&repo, &home, &["add", "."]);
     git_ok(&repo, &home, &["commit", "--quiet", "-m", "init"]);
 
     let sub_out = bolt(&repo.join("sub"), &home, &["verify"]);
     assert!(!sub_out.status.success(), "verify from subdirectory must not skip workflow pins");
     assert!(String::from_utf8_lossy(&sub_out.stderr).contains("UNPINNED"));
+    fs::remove_file(repo.join(".bolt/policy")).unwrap();
 
     #[cfg(unix)]
     {
@@ -549,4 +552,60 @@ fn ux_polish_doctor_prefers_bin_git_over_git_core_and_tag_errors_preserve_readab
     let stderr = String::from_utf8_lossy(&tag_fail.stderr);
     assert!(!stderr.contains("??"), "multi-line git stderr must not be garbled with ??: {stderr}");
     assert!(stderr.contains("--unsigned"), "signed tag failure should mention --unsigned hint: {stderr}");
+}
+
+#[test]
+fn dogfood_fixes_bare_verify_lock_unpinned_git_exec_path_and_pin_stderr() {
+    let dir = temp_dir("dogfood-fixes");
+    let home = dir.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let repo = dir.join("repo");
+    fs::create_dir_all(repo.join(".github/workflows")).unwrap();
+    git_ok(&repo, &home, &["init", "--quiet", "-b", "main"]);
+    fs::write(repo.join(".github/workflows/ci.yml"), "steps:\n  - uses: actions/checkout@v4\n").unwrap();
+    git_ok(&repo, &home, &["add", "."]);
+    git_ok(&repo, &home, &["commit", "--quiet", "-m", "init"]);
+
+    // 1. Bare `git bolt verify` on an ordinary GitHub repo WITHOUT `.bolt/policy` or `.bolt/pins.lock`
+    //    must verify Notebook + anchor tags cleanly and exit 0 (while `verify pins` still fails closed!).
+    let bare = bolt(&repo, &home, &["verify"]);
+    assert!(bare.status.success(), "bare verify without .bolt/ must succeed: {}", String::from_utf8_lossy(&bare.stderr));
+    let bare_out = String::from_utf8_lossy(&bare.stdout);
+    assert!(bare_out.contains("pins not configured"), "expected opt-in note: {bare_out}");
+    let vp = bolt(&repo, &home, &["verify", "pins"]);
+    assert_eq!(vp.status.code(), Some(1), "explicit verify pins must still fail closed on unpinned ref");
+
+    // 2. `git bolt lock` must fail closed on unpinned floating refs under default `unlisted = error`
+    //    (never silently exiting 0 with +0 entries!).
+    let lock_out = bolt(&repo, &home, &["lock"]);
+    assert_eq!(lock_out.status.code(), Some(1), "lock must fail closed on unpinned @v4 ref");
+    let lock_err = String::from_utf8_lossy(&lock_out.stderr);
+    assert!(lock_err.contains("UNPINNED REF"), "expected UNPINNED REF error: {lock_err}");
+    assert!(!repo.join(".bolt/pins.lock").exists(), "failed lock must not write partial pins.lock");
+
+    // 3. `scrubbed_git_cmd` must remove poisoned `GIT_EXEC_PATH` so child git binaries never load
+    //    mismatched helpers from an invoking git installation.
+    let bad_exec_path = dir.join("nonexistent-git-core");
+    let sub = Command::new(env!("CARGO_BIN_EXE_git-bolt"))
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_EXEC_PATH", &bad_exec_path)
+        .args(["scan"])
+        .output()
+        .unwrap();
+    assert!(sub.status.success(), "poisoned GIT_EXEC_PATH must be scrubbed by git-bolt: {}", String::from_utf8_lossy(&sub.stderr));
+
+    // 4. Multi-line `git fetch` stderr in `pins` is joined with ` | ` instead of garbling `\n` into `?`.
+    let bad_wf = dir.join("bad-remote-repo");
+    fs::create_dir_all(bad_wf.join(".github/workflows")).unwrap();
+    git_ok(&bad_wf, &home, &["init", "--quiet", "-b", "main"]);
+    let fake_sha = "a".repeat(40);
+    fs::write(bad_wf.join(".github/workflows/ci.yml"), format!("steps:\n  - uses: org/missing@{fake_sha}\n")).unwrap();
+    let missing_url = format!("file://{}", dir.join("no-such-remote").display());
+    let fetch_fail = bolt(&bad_wf, &home, &["lock", "--allow-custom-remotes", "--map", &format!("org/missing={missing_url}")]);
+    assert_eq!(fetch_fail.status.code(), Some(1));
+    let ferr = String::from_utf8_lossy(&fetch_fail.stderr);
+    assert!(!ferr.contains('?'), "multi-line git fetch stderr must not garble newlines into '?': {ferr}");
 }

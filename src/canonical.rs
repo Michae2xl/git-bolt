@@ -106,6 +106,12 @@ pub fn sanitize_for_tty(s: &str) -> String {
     out
 }
 
+/// Join non-empty lines of Git subprocess stderr with `" | "` before scrubbing TTY control/bidi chars.
+pub(crate) fn sanitize_multiline_stderr(raw: &str) -> String {
+    let joined = raw.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" | ");
+    sanitize_for_tty(&joined)
+}
+
 /// Split raw commit bytes at the first `\n\n` into `(header_bytes, Some(body_bytes))`,
 /// or `(raw, None)` if `\n\n` is absent.
 pub fn split_header_body(raw: &[u8]) -> (&[u8], Option<&[u8]>) {

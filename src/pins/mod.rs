@@ -11,7 +11,7 @@
 pub mod policy;
 
 use crate::anchor::{AnchorDigestMode, verify_signed_anchor_tag_for_commit_typed};
-use crate::canonical::{B3Digest, ContextKeys, sanitize_for_tty};
+use crate::canonical::{B3Digest, ContextKeys, sanitize_for_tty, sanitize_multiline_stderr};
 use crate::chain::{ChainError, ChainErrorKind, CommitmentStatus, compute_commit_tree_digest_oid, peel_to_commit_oid, verify_commit_chain_oid};
 use crate::git::{GitOid, GitRepo, ObjectFormat, resolve_real_git, scrubbed_git_cmd};
 use crate::hex::to_hex;
@@ -191,7 +191,7 @@ fn init_bare_temp(real_git: &Path, dir: &Path, fmt: ObjectFormat) -> Result<(), 
     };
     let out = run_temp_git(real_git, dir, args, "git init --bare")?;
     if !out.status.success() {
-        return Err(format!("git init --bare failed: {}", sanitize_for_tty(String::from_utf8_lossy(&out.stderr).trim())));
+        return Err(format!("git init --bare failed: {}", sanitize_multiline_stderr(&String::from_utf8_lossy(&out.stderr))));
     }
     Ok(())
 }
@@ -218,7 +218,7 @@ fn ls_remote_matching_refs(real_git: &Path, dir: &Path, remote_url: &str, oid_he
     args.extend(["--", remote_url]);
     let out = run_temp_git(real_git, dir, &args, &format!("git ls-remote {}", sanitize_for_tty(remote_url)))?;
     if !out.status.success() {
-        return Err(format!("git ls-remote {} failed: {}", sanitize_for_tty(remote_url), sanitize_for_tty(String::from_utf8_lossy(&out.stderr).trim())));
+        return Err(format!("git ls-remote {} failed: {}", sanitize_for_tty(remote_url), sanitize_multiline_stderr(&String::from_utf8_lossy(&out.stderr))));
     }
     let mut refs = BTreeSet::new();
     for line in String::from_utf8_lossy(&out.stdout).lines() {
@@ -271,7 +271,7 @@ fn fetch_and_compute(remote_url: &str, oid: GitOid, scope: PinScope, need_signed
                 return Err(PinError::policy(format!(
                     "git fetch tags {} ({oid_hex}) failed: {}",
                     sanitize_for_tty(remote_url),
-                    sanitize_for_tty(String::from_utf8_lossy(&out.stderr).trim())
+                    sanitize_multiline_stderr(&String::from_utf8_lossy(&out.stderr))
                 )));
             }
         }
@@ -292,7 +292,7 @@ fn fetch_and_compute(remote_url: &str, oid: GitOid, scope: PinScope, need_signed
                 return Err(PinError::policy(format!(
                     "git fetch {} ({oid_hex}) failed: {}",
                     sanitize_for_tty(remote_url),
-                    sanitize_for_tty(String::from_utf8_lossy(&fb.stderr).trim())
+                    sanitize_multiline_stderr(&String::from_utf8_lossy(&fb.stderr))
                 )));
             }
         }
@@ -666,13 +666,31 @@ pub fn lock_pins(
     let mut computed: HashMap<(String, GitOid, PinScope, bool), FetchedPin> = HashMap::new();
     let mut checked = 0usize;
 
+    let effective_unlisted = opts.unlisted_override.unwrap_or_else(|| {
+        if layers.is_empty() || layers.iter().any(|l| l.unlisted == UnlistedPolicy::Error) { UnlistedPolicy::Error } else { UnlistedPolicy::Ignore }
+    });
+    let mut unpinned_errors = ErrorCollector::default();
+
     for wf in workflow_files {
         for pin in parse_workflow_file(wf).map_err(PinError::policy)? {
+            let policy = RepoPolicy::resolve(&pin.repo, layers, opts.full_history);
             let Some(oid) = pin.git_oid else {
+                if policy.is_governed() || effective_unlisted == UnlistedPolicy::Error {
+                    let loc = format!("{}:{}", pin.source.display(), pin.line_no);
+                    unpinned_errors.push_pre(
+                        &pin.repo,
+                        pin.git_ref.clone(),
+                        loc,
+                        format!(
+                            "UNPINNED REF: `{}@{}` must pin a full 40/64-hex commit SHA before running `git bolt lock`",
+                            pin.repo,
+                            sanitize_for_tty(&pin.git_ref)
+                        ),
+                    );
+                }
                 continue;
             };
             workflow_repos.insert(pin.repo.clone());
-            let policy = RepoPolicy::resolve(&pin.repo, layers, opts.full_history);
             if policy.is_signed_only() {
                 continue;
             }
@@ -711,6 +729,7 @@ pub fn lock_pins(
             desired.insert(key, entry);
         }
     }
+    unpinned_errors.finish()?;
 
     // Preserve standalone lockfile entries for repositories not referenced by any workflow file.
     for (k, &v) in &existing {

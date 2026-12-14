@@ -332,7 +332,16 @@ pub struct GitRepo {
 /// never steer discovery, object reads, or hook probes to another repository.
 pub fn scrubbed_git_cmd(real_git: &Path, git_dir: Option<&Path>) -> Command {
     let mut cmd = Command::new(real_git);
-    for var in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_INDEX_FILE", "GIT_GRAFT_FILE"] {
+    for var in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_INDEX_FILE",
+        "GIT_GRAFT_FILE",
+        "GIT_EXEC_PATH",
+    ] {
         cmd.env_remove(var);
     }
     cmd.arg("--no-replace-objects").env("GIT_NO_REPLACE_OBJECTS", "1").env("GIT_NO_LAZY_FETCH", "1");

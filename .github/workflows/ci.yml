@@ -118,6 +118,10 @@ jobs:
         if: matrix.os == 'ubuntu-24.04'
         run: python3 tools/land.py --skip-clean-check
 
+      - name: Dogfood git-bolt v2 verification (notebook, anchor tags, and workflow pins)
+        if: matrix.os == 'ubuntu-24.04'
+        run: ./target/debug/git-bolt verify --read-only
+
       - name: Run landing gate without serial planted-fault controls (macos-15)
         if: matrix.os != 'ubuntu-24.04'
         run: python3 tools/land.py --skip-clean-check --skip-controls

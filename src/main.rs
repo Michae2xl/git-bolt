@@ -294,6 +294,10 @@ impl PinCliArgs {
         }
     }
 
+    fn explicitly_configured(&self) -> bool {
+        self.policy.is_some() || self.lockfile.is_some() || self.opts.unlisted_override.is_some()
+    }
+
     fn verify_and_print(&self, wf: &[PathBuf], layers: &[PolicyLayer], locks: &BTreeMap<(String, GitOid), LockEntry>) -> Result<PinVerifyReport, CliErr> {
         let report = verify_pins(wf, layers, locks, &self.opts).map_err(CliErr::from_pin)?;
         for line in &report.verified_lines {
@@ -549,8 +553,8 @@ fn cmd_verify_all(args: &[String]) -> CliResult {
         let wf_files = discover_workflows(&root, &[])?;
         let layers = pin_args.load_policy(&root)?;
         let locks = pin_args.load_lockfile(&root)?;
-        if wf_files.is_empty() && locks.is_empty() && layers.is_empty() {
-            "0 pin files".to_owned()
+        if layers.is_empty() && locks.is_empty() && !pin_args.explicitly_configured() {
+            if wf_files.is_empty() { "0 pin files".to_owned() } else { "pins not configured (no .bolt/policy or .bolt/pins.lock)".to_owned() }
         } else {
             let pr = pin_args.verify_and_print(&wf_files, &layers, &locks)?;
             format!("{} pin(s) verified", pr.pins_verified)

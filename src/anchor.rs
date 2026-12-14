@@ -7,7 +7,7 @@
 //! compatibility with Git 2.0+, plain SemVer tag names, GitHub UI merges,
 //! Squash, Rebase-and-merge, Merge Queues, bots, and cloud coding agents.
 
-use crate::canonical::{B3Digest, ContextKeys, sanitize_for_tty, split_header_body};
+use crate::canonical::{B3Digest, ContextKeys, sanitize_for_tty, sanitize_multiline_stderr, split_header_body};
 use crate::chain::{compute_commit_tree_digest_oid, peel_to_commit_oid, verify_commit_chain_oid};
 use crate::git::{GitOid, GitRepo, ObjKind};
 use crate::hex::{agree, decode_lower_hex, extract_blake3_pin_from_refname, to_hex};
@@ -187,11 +187,6 @@ pub fn create_anchor_tag(repo: &mut GitRepo, name: &str, rev: &str, opts: &Ancho
         return Err(err);
     }
     Ok(tag_name)
-}
-
-fn sanitize_multiline_stderr(raw: &str) -> String {
-    let joined = raw.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" | ");
-    sanitize_for_tty(&joined)
 }
 
 /// Format `git verify-tag` failure output so the actual failure cause leads
