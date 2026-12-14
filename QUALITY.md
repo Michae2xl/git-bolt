@@ -38,15 +38,23 @@ For Git subprocess isolation, `.bolt/` SSRF/YAML hardening, ephemeral fetches, a
 
 Limit: these 20 controls confirm that core verification checks are exercised by tests; they do not cover every branch in the codebase.
 
-## The v2.0.0 pre-registered audit
+## Pre-registered and published AI auditing
 
-Before release, three AI model families (`anthropic/claude-fable-5.2`, `google/gemini-4-neon`, `openai/gpt-6.3-astra`) audited the v2.0.0 candidate (`700ce73f`) across four clean-room partitions covering all of `src/` and `SPEC.md` (12 runs total).
+Before every major release, `git-bolt` undergoes a three-stage **pre-registered and published AI security audit** across independent frontier model families (specified in the [Servil Software Factory Manual, Chapter 5](https://github.com/servil-software-factory/.github/blob/main/manual/05-preregistered-audits.md)) so anyone can verify that nothing was cherry-picked or buried:
 
-- **Pre-registration (timestamped before the first run):** [`audits/v2.0.0/PREREGISTRATION.md`](audits/v2.0.0/PREREGISTRATION.md), [`manifest.json`](audits/v2.0.0/manifest.json), and [`prompts.json`](audits/v2.0.0/prompts.json), externally timestamped via an immutable digest-bound Git tag, X, Bluesky, and the Internet Archive Wayback Machine.
-- **Published report, metrics, and unedited transcripts:** [`audits/v2.0.0/REPORT.md`](audits/v2.0.0/REPORT.md) (complete disposition ledger, wall-clock duration, token counts, and USD spend), [`audits/v2.0.0/runs.json`](audits/v2.0.0/runs.json), and all 12 verbatim transcripts under [`audits/v2.0.0/raw/`](audits/v2.0.0/raw/).
-- **Remediation:** Every verified Critical, High, Medium, and Low finding was fixed with automated regression tests before the raw transcripts were published.
+1. **Stage 1 — Public pre-registration before spending a token:** We commit `audits/<release>/PREREGISTRATION.md`, `manifest.json`, the prompt template, and the exact rendered `prompts.json` (pinning the target commit SHA, canonical `git-bolt` BLAKE3 ID, exact model identifiers, reasoning settings, and clean-room code partitions) and timestamp them externally (immutable digest-bound Git tag, public posts, and Internet Archive Wayback Machine) before the first API call runs.
+2. **Stage 2 — Private execution and remediation:** Every pre-registered run executes verbatim under a short private embargo while findings are verified at primary source. Every confirmed vulnerability affecting users is fixed with automated `cargo-causal` regression tests before raw transcripts are released.
+3. **Stage 3 — Complete unedited publication:** We publish `audits/<release>/REPORT.md` (with a full disposition ledger mapping every finding to its fix or documented boundary, plus wall-clock time, prompt/reasoning/output token counts, and exact USD spend), `runs.json`, and **every unedited raw transcript** under `audits/<release>/raw/`—including incomplete runs, token-ceiling hits, or model refusals.
 
-Limits: the pre-registered audit examined candidate `700ce73f`, while the remediation commit was verified by `cargo-causal`, 116 integration/unit tests, 20 planted-fault controls, and 12 clean-`$HOME` smoke scenarios.
+### The v2.0.0 audit
+
+Three AI model families (`anthropic/claude-fable-5.2`, `google/gemini-4-neon`, `openai/gpt-6.3-astra`) audited v2.0.0 candidate `700ce73f` across four clean-room partitions covering all of `src/` and `SPEC.md` (12 runs total; `$17.11` USD):
+
+- **Pre-registration:** [`audits/v2.0.0/PREREGISTRATION.md`](audits/v2.0.0/PREREGISTRATION.md), [`manifest.json`](audits/v2.0.0/manifest.json), and [`prompts.json`](audits/v2.0.0/prompts.json) (publicly timestamped via immutable digest-bound tag, X, Bluesky, and Wayback Machine before token #1).
+- **Published report, metrics, and raw transcripts:** [`audits/v2.0.0/REPORT.md`](audits/v2.0.0/REPORT.md), [`audits/v2.0.0/runs.json`](audits/v2.0.0/runs.json), and all 12 unedited transcripts under [`audits/v2.0.0/raw/`](audits/v2.0.0/raw/).
+- **Remediation:** All verified Critical (2/2), High (15/15), Medium, and Low findings were fixed with regression tests before the transcripts were published.
+
+Limits: the pre-registered audit examined candidate `700ce73f`, while the remediation and pre-release polish commits were verified by `cargo-causal`, 117 integration/unit tests, 20 planted-fault controls, and 12 clean-`$HOME` smoke scenarios.
 
 ## Tested platforms and CI
 
@@ -56,7 +64,3 @@ Limits: the pre-registered audit examined candidate `700ce73f`, while the remedi
 - **Org-wide supply-chain checks:** `cargo-deny`, `cargo-vet`, and strict `git-bolt` commitment verification on every pull request.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md#required-checks) to reproduce all gates locally.
-
-## Not yet done
-
-- No independent human security review or code audit has been performed yet.

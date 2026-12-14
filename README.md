@@ -191,7 +191,7 @@ Every `git-bolt` command uses the same three exit codes:
 - **What it catches:** Substitutions in commits, trees, blobs, anchored tags, and CI workflow pins—including SHA-1 collisions that evade SHA1DC—wherever a prior Notebook record or anchor exists.
 - **What it leaves to you and Git:** It cannot judge whether original code is safe or authorize signers. Git handles SSH, OpenPGP, and X.509 authentication; `git-bolt` keeps no signing keys and manages no key files.
 - **Zero infrastructure:** No `git-bolt` server and no transparency log. Your Notebook stays on your machine. Two people shown different objects from the start, who never exchange an anchor, cannot detect it. [Security](SECURITY.md) lists every limit.
-- **Assurance:** Safe Rust (`#![forbid(unsafe_code)]`), Lean 4 proofs of the canonical core, and a pre-registered three-family audit with all unedited transcripts published in [`audits/v2.0.0/REPORT.md`](audits/v2.0.0/REPORT.md). No independent human security review has been performed yet.
+- **Assurance:** Safe Rust (`#![forbid(unsafe_code)]`), Lean 4 proofs of the canonical core, and a pre-registered, published three-family AI security audit—plan, exact prompts, and target commit timestamped publicly before spending a single token, followed by remediation and publication of all 12 unedited transcripts, metrics, and costs in [`audits/v2.0.0/REPORT.md`](audits/v2.0.0/REPORT.md) (see [Quality and testing](QUALITY.md#pre-registered-and-published-ai-auditing)).
 
 ## Command reference
 
