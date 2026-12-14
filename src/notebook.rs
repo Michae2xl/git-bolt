@@ -22,11 +22,15 @@ const HEADER: &str = "# git-bolt-notebook-v1";
 const MAX_TAG_PEEL_DEPTH: usize = 64;
 static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Create `dir` (and parents) and restrict permissions to `0700` on Unix.
+/// Create `dir` (and parents). Only sets `0700` on Unix when `dir` did not already exist
+/// so passing `--notebook ./notebook.tsv` or `--alert-log /tmp/alerts.log` never alters
+/// permissions of an existing unrelated parent directory.
 pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    let existed = fs::symlink_metadata(dir).is_ok();
     fs::create_dir_all(dir).map_err(|e| format!("create dir {}: {e}", dir.display()))?;
     #[cfg(unix)]
-    {
+    if !existed {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
     }
@@ -41,6 +45,21 @@ pub(crate) fn refuse_symlink(path: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Read a regular (non-symlink) UTF-8 file bounded by `MAX_METADATA_OBJECT_BYTES`.
+pub(crate) fn read_bounded_regular_file(path: &Path) -> Result<String, String> {
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("refusing to read symlinked path {}", path.display()));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!("refusing to read non-regular file {}", path.display()));
+    }
+    if meta.len() > MAX_METADATA_OBJECT_BYTES as u64 {
+        return Err(format!("file {} exceeds {MAX_METADATA_OBJECT_BYTES}-byte safety limit", path.display()));
+    }
+    fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))
 }
 
 /// Atomically write `path` via a unique `create_new` sibling temp file + `sync_all` + rename,
@@ -210,14 +229,14 @@ impl Notebook {
     }
 
     /// Load a notebook from disk. A non-existent file yields an empty notebook;
-    /// any malformed line or conflicting duplicate entry fails closed.
+    /// any symlink, non-regular file, malformed line, or conflicting duplicate entry fails closed.
     pub fn load(path: &Path) -> Result<Self, String> {
-        refuse_symlink(path)?;
-        let raw = match fs::read_to_string(path) {
-            Ok(s) => s,
+        match fs::symlink_metadata(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(e) => return Err(format!("read notebook {}: {e}", path.display())),
-        };
+            Err(e) => return Err(format!("stat notebook {}: {e}", path.display())),
+            Ok(_) => {}
+        }
+        let raw = read_bounded_regular_file(path)?;
         Self::parse(&raw).map_err(|e| format!("notebook {}: {e}", path.display()))
     }
 
@@ -228,7 +247,7 @@ impl Notebook {
             return Ok(Self::default());
         };
         if first != HEADER {
-            return Err(format!("line 1: expected header {HEADER:?}, got {first:?}"));
+            return Err(format!("line 1: expected header {HEADER:?}"));
         }
         let mut nb = Self::default();
         for (idx, line) in lines {
@@ -312,9 +331,11 @@ impl Notebook {
         Ok((added, matched))
     }
 
-    /// Under an exclusive sidecar lock, reload the latest on-disk notebook at `path`,
-    /// re-verify every observation in `observed` (catching concurrent-writer collisions!),
-    /// and persist any newly seen entries atomically if `!read_only`.
+    /// Reload the latest on-disk notebook at `path`, re-verify every observation in
+    /// `observed`, and persist any newly seen entries atomically if `!read_only`.
+    /// When `!read_only`, acquires an exclusive sidecar lock so concurrent writers
+    /// never lose updates or miss collisions; when `read_only` is true, creates no
+    /// lockfile so verification works on read-only mounts.
     pub fn merge_and_save_locked(path: &Path, observed: &[(ObjKind, GitOid, B3Digest)], read_only: bool) -> Result<(usize, usize, usize), String> {
         let _lock = if read_only { None } else { Some(FileLock::acquire(path)?) };
         let mut nb = Self::load(path)?;
@@ -518,6 +539,18 @@ mod tests {
         Notebook::merge_and_save_locked(&nb, &[(ObjKind::Commit, oid, [0xaa; 32])], false).unwrap();
         let err = Notebook::merge_and_save_locked(&nb, &[(ObjKind::Commit, oid, [0xbb; 32])], false).unwrap_err();
         assert!(err.contains("COLLISION DETECTED"), "err={err}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let existing = dir.join("shared-existing");
+            fs::create_dir_all(&existing).unwrap();
+            fs::set_permissions(&existing, fs::Permissions::from_mode(0o755)).unwrap();
+            let nb2 = existing.join("nb.tsv");
+            Notebook::merge_and_save_locked(&nb2, &[(ObjKind::Commit, oid, [0xaa; 32])], false).unwrap();
+            let mode = fs::metadata(&existing).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755, "ensure_private_dir must not chmod an already-existing parent dir");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -118,6 +118,13 @@ fn plain_repo_anchor_tag_create_verify_rename_rejection_and_conflict_rejection()
     git_ok(&repo_dir, &home, &["tag", &lw_name, "HEAD"]);
     assert!(!bolt(&repo_dir, &home, &["tag", "--verify", &lw_name, "--verify-sig"]).status.success());
 
+    // 7. Reserved lines (`-----BEGIN `, `Bolt-Commit:`) in `-m` rejected BEFORE leaving any orphan tag ref!
+    assert!(!bolt(&repo_dir, &home, &["tag", "--anchor", "v-bad-msg", "-m", "hello\n-----BEGIN FAKE-----"]).status.success());
+    assert!(!bolt(&repo_dir, &home, &["tag", "--anchor", "v-bad-msg", "-m", "Bolt-Commit: blake3:00"]).status.success());
+    let check_orphan =
+        Command::new(resolve_real_git().unwrap()).current_dir(&repo_dir).args(["rev-parse", "--verify", "--quiet", "refs/tags/v-bad-msg"]).output().unwrap();
+    assert!(!check_orphan.status.success(), "failed tag creation must not leave orphan ref behind");
+
     let _ = fs::remove_dir_all(&root);
 }
 

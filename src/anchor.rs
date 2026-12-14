@@ -63,13 +63,13 @@ fn signed_tag_body(body: &[u8]) -> &[u8] {
 /// - Fails closed on malformed `Bolt-Commit:` lines or conflicting duplicate digests.
 pub fn parse_anchor_tag_object(raw_tag: &[u8]) -> Result<(String, Option<B3Digest>), String> {
     let (header, body) = split_header_body(raw_tag);
-    let header_str = std::str::from_utf8(header).map_err(|_| "tag header is not valid UTF-8".to_string())?;
     let mut inner_name: Option<String> = None;
-    for line in header_str.split('\n') {
-        if let Some(name) = line.strip_prefix("tag ") {
+    for line in header.split(|&b| b == b'\n') {
+        if let Some(name_bytes) = line.strip_prefix(b"tag ") {
             if inner_name.is_some() {
                 return Err("malformed tag object: duplicate `tag ` header".into());
             }
+            let name = std::str::from_utf8(name_bytes).map_err(|_| "malformed tag object: `tag ` header is not valid UTF-8".to_string())?;
             if name.is_empty() {
                 return Err("malformed tag object: empty `tag ` header".into());
             }
@@ -119,6 +119,15 @@ pub fn create_anchor_tag(repo: &mut GitRepo, name: &str, rev: &str, opts: &Ancho
     }
 
     let base_msg = opts.message.as_deref().unwrap_or(name).trim_end_matches('\n');
+    for raw_line in base_msg.lines() {
+        let trimmed_cr = raw_line.trim_end_matches('\r');
+        if trimmed_cr.starts_with("-----BEGIN ") {
+            return Err("tag message must not contain a line starting with `-----BEGIN ` (reserved for signature armor)".into());
+        }
+        if trimmed_cr.starts_with("Bolt-Commit:") {
+            return Err("tag message must not contain a manual `Bolt-Commit:` line (git-bolt appends it automatically)".into());
+        }
+    }
     let full_msg =
         if base_msg.is_empty() { format!("{BOLT_COMMIT_TRAILER_PREFIX}{dig_hex}\n") } else { format!("{base_msg}\n\n{BOLT_COMMIT_TRAILER_PREFIX}{dig_hex}\n") };
 
@@ -128,7 +137,10 @@ pub fn create_anchor_tag(repo: &mut GitRepo, name: &str, rev: &str, opts: &Ancho
     if !out.status.success() {
         return Err(format!("git tag {flag} failed for {:?}: {}", sanitize_for_tty(&tag_name), String::from_utf8_lossy(&out.stderr).trim()));
     }
-    let _ = verify_anchor_tag(repo, &tag_name, false, false, opts.allow_shallow)?;
+    if let Err(err) = verify_anchor_tag(repo, &tag_name, false, false, opts.allow_shallow) {
+        let _ = repo.run_output(["tag", "-d", "--", &tag_name]);
+        return Err(err);
+    }
     Ok(tag_name)
 }
 
@@ -163,6 +175,8 @@ pub fn verify_anchor_tag_with_signers(
         if obj_kind != ObjKind::Tag {
             return Err(format!("tag {:?} is lightweight (not a signed tag object)", sanitize_for_tty(bare)));
         }
+        // Verify the exact resolved immutable tag OID (not the mutable ref name) to prevent TOCTOU.
+        let ref_oid_hex = ref_oid.to_hex();
         let sig_out = if let Some(signers) = allowed_signers {
             let canon = std::fs::canonicalize(signers).map_err(|e| format!("resolve allowed_signers {}: {e}", signers.display()))?;
             let raw_s = canon.to_string_lossy();
@@ -175,9 +189,9 @@ pub fn verify_anchor_tag_with_signers(
             #[cfg(not(windows))]
             let path_s = raw_s;
             let cfg_val = format!("gpg.ssh.allowedSignersFile={path_s}");
-            repo.run_output(["-c", "gpg.format=ssh", "-c", &cfg_val, "verify-tag", "--", &full_ref])?
+            repo.run_output(["-c", "gpg.format=ssh", "-c", &cfg_val, "verify-tag", "--", &ref_oid_hex])?
         } else {
-            repo.run_output(["verify-tag", "--", &full_ref])?
+            repo.run_output(["verify-tag", "--", &ref_oid_hex])?
         };
         if !sig_out.status.success() {
             return Err(format!("git verify-tag failed for {:?}: {}", sanitize_for_tty(bare), String::from_utf8_lossy(&sig_out.stderr).trim()));
@@ -350,5 +364,13 @@ mod tests {
 
         let bad_fmt = format!("object {}\ntype commit\ntag v1.4.0\ntagger Alice <a@e> 1 +0000\n\nBolt-Commit: sha256:{good_hex}\n", "1".repeat(40));
         assert!(parse_anchor_tag_object(bad_fmt.as_bytes()).is_err());
+
+        // Legacy non-UTF-8 bytes in `tagger` header must still parse cleanly.
+        let mut non_utf8 = format!("object {}\ntype commit\ntag v1.4.0\ntagger Ren", "1".repeat(40)).into_bytes();
+        non_utf8.push(0xe9); // Latin-1 'é'
+        non_utf8.extend_from_slice(format!(" <r@e> 1 +0000\n\nBolt-Commit: blake3:{good_hex}\n").as_bytes());
+        let (n2, d2) = parse_anchor_tag_object(&non_utf8).expect("non-UTF-8 tagger must parse");
+        assert_eq!(n2, "v1.4.0");
+        assert_eq!(d2, Some([0xaa; 32]));
     }
 }

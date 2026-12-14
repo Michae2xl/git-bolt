@@ -281,4 +281,4 @@ where `<kind>` is one of `blob`, `tree`, or `commit`, and `<git-oid>` is 40 lowe
   # git-bolt-pins-v1
   <repo-spec>\t<git-oid>\t<64-lowercase-hex-blake3>
   ```
-  where `<repo-spec>` is `owner/repo` or `https://...` by default (non-HTTPS schemes require explicit opt-in via `--allow-non-https-remotes` or CLI `--map`). Conflicting entries for the same `(repo-spec, git-oid)` MUST be rejected.
+  where `<repo-spec>` is `owner/repo` (case-insensitive, normalized to ASCII lowercase and resolved via `--github-base` or CLI `--map`) by default; raw URL remotes (`https://`, `http://`, `ssh://`, `file://`) require explicit opt-in via `--allow-custom-remotes` or CLI `--map`. Empty files, symlinks, non-regular files, and conflicting entries for the same `(repo-spec, git-oid)` MUST be rejected.

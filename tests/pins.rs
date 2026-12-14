@@ -147,23 +147,49 @@ fn check_pins_verifies_bolt_lockfile_for_sha1_and_sha256_remotes() {
     let lock = consumer.join(".bolt.lock");
     fs::write(&lock, format!("{LOCKFILE_HEADER}\n{}\t{sha1}\t{b3_1}\n{}\t{sha256}\t{b3_2}\n", file_url(&bare1), file_url(&bare2))).unwrap();
 
-    // By default `.bolt.lock` rejects non-HTTPS (`file://`) URLs to prevent PR SSRF.
+    // By default `.bolt.lock` rejects custom URLs (`file://`, `https://127.0.0.1`, etc.) to prevent PR SSRF.
     let refused = bolt(&consumer, &home, &["check-pins"]);
-    assert!(!refused.status.success(), "file:// in .bolt.lock must be refused without --allow-non-https-remotes");
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("refusing non-HTTPS remote specifier"));
+    assert!(!refused.status.success(), "file:// in .bolt.lock must be refused without --allow-custom-remotes");
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("refusing custom URL remote specifier"));
 
-    // With explicit `--allow-non-https-remotes`, both SHA-1 and SHA-256 local lockfile entries verify.
-    let ok = bolt(&consumer, &home, &["check-pins", "--allow-non-https-remotes"]);
+    // Arbitrary HTTPS URL in `.bolt.lock` must also be refused by default!
+    let ssrf_lock = root.join("ssrf.lock");
+    fs::write(&ssrf_lock, format!("{LOCKFILE_HEADER}\nhttps://127.0.0.1:8443/internal.git\t{sha1}\t{b3_1}\n")).unwrap();
+    let refused_https = bolt(&consumer, &home, &["check-pins", "--lockfile", ssrf_lock.to_str().unwrap()]);
+    assert!(!refused_https.status.success(), "arbitrary https:// in .bolt.lock must be refused by default");
+
+    // Empty `.bolt.lock` must fail closed (missing required header)!
+    let empty_lock = root.join("empty.lock");
+    fs::write(&empty_lock, b"").unwrap();
+    assert!(!bolt(&consumer, &home, &["check-pins", "--lockfile", empty_lock.to_str().unwrap()]).status.success());
+
+    // With explicit `--allow-custom-remotes`, both SHA-1 and SHA-256 local lockfile entries verify.
+    let ok = bolt(&consumer, &home, &["check-pins", "--allow-custom-remotes"]);
     assert!(ok.status.success(), "lockfile check-pins failed: {}", String::from_utf8_lossy(&ok.stderr));
     assert!(String::from_utf8_lossy(&ok.stdout).contains("2 pin(s) verified"));
 
     // Flip one digest in .bolt.lock -> fails closed!
     fs::write(&lock, format!("{LOCKFILE_HEADER}\n{}\t{sha1}\t{}\n", file_url(&bare1), "f".repeat(64))).unwrap();
-    assert!(!bolt(&consumer, &home, &["check-pins", "--allow-non-https-remotes"]).status.success());
+    assert!(!bolt(&consumer, &home, &["check-pins", "--allow-custom-remotes"]).status.success());
+    let _ = fs::remove_file(&lock);
 
-    // Unsupported YAML evasion forms (`{ uses: ... }`, `"uses": ...`, `uses: |`) must fail closed!
+    // Valid workflow with `run: echo "uses"` and a `run: |` multi-line shell block containing `uses:` MUST PASS!
     let wf_dir = consumer.join(".github").join("workflows");
     fs::create_dir_all(&wf_dir).unwrap();
+    let good_wf = wf_dir.join("valid-run.yml");
+    fs::write(
+        &good_wf,
+        format!(
+            "jobs:\n  test:\n    steps:\n      - uses: example/dep@{sha1} # blake3:{b3_1}\n      - run: echo \"uses\"\n      - run: |\n          echo 'testing uses:'\n          uses: not/a-real-action@floating\n"
+        ),
+    )
+    .unwrap();
+    let map_dep = format!("example/dep={}", file_url(&bare1));
+    let good_res = bolt(&consumer, &home, &["check-pins", good_wf.to_str().unwrap(), "--map", &map_dep]);
+    assert!(good_res.status.success(), "valid run: echo \"uses\" / run: | block must pass: {}", String::from_utf8_lossy(&good_res.stderr));
+    let _ = fs::remove_file(&good_wf);
+
+    // Unsupported YAML evasion forms (`{ uses: ... }`, `"uses": ...`, `uses: |`) must fail closed!
     for (idx, evil_yaml) in [
         "steps:\n  - { uses: evil/repo@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa }\n",
         "steps:\n  - \"uses\": evil/repo@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
@@ -291,12 +317,13 @@ fn check_pins_verifies_publisher_signed_tags_dependabot_bumps_and_bare_mirror_ca
     assert!(String::from_utf8_lossy(&ok1.stdout).contains("2 pin(s) verified"));
     assert!(fs::read_dir(&cache_dir).unwrap().count() >= 2, "bare mirror cache must be populated");
 
-    // 2. Dependabot bumps `org/shared-ci` from sha1 (v1.0.0) -> sha2 (v1.0.1) with ZERO `# blake3:` edits,
+    // 2. Dependabot bumps `org/shared-ci` from sha1 (v1.0.0) -> sha2 (v1.0.1) with mixed-case
+    //    `Org/Shared-CI` (verifying case-insensitive slug policy matching!) and ZERO `# blake3:` edits,
     //    reusing the exact same `--cache-dir` -> PASSES automatically!
     fs::write(
         &wf,
         format!(
-            "jobs:\n  ci:\n    uses: org/shared-ci/.github/workflows/ci.yml@{sha2} # v1.0.1\n  steps:\n    - uses: thirdparty/checkout@{tp_sha} # v4 blake3:{tp_b3}\n"
+            "jobs:\n  ci:\n    uses: Org/Shared-CI/.github/workflows/ci.yml@{sha2} # v1.0.1\n  steps:\n    - uses: thirdparty/checkout@{tp_sha} # v4 blake3:{tp_b3}\n"
         ),
     )
     .unwrap();

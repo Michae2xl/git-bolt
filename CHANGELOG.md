@@ -28,8 +28,8 @@ keeping per-commit `bolt-*` header stamping available as an optional advanced mo
   `--signed-tag-repo <owner/repo>`, `--allowed-signers <path>` — zero TOFU and compatible
   with Dependabot SHA bumps), and `# git-bolt-pins-v1` `.bolt.lock` files under
   `permissions: contents: read`, with optional bare-mirror caching (`--cache-dir` /
-  `$GIT_BOLT_PIN_CACHE`), HTTPS-only `.bolt.lock` defaults (`--allow-non-https-remotes` /
-  `--map` opt-in), and fail-closed YAML `uses:` parsing.
+  `$GIT_BOLT_PIN_CACHE`), slug-only `.bolt.lock` defaults (`--allow-custom-remotes` /
+  `--map` opt-in for raw URLs), and block-scalar-aware fail-closed YAML `uses:` parsing.
 - **Unified audit, safe fetch wrapper, and background watcher (`#121`, `#122`, `#123`, `#126`):**
   `git bolt audit`, `git bolt fetch` (hardened against repo-redirection flags and env),
   and `git bolt watch` (polling both `git_dir` and linked-worktree `common_dir` and

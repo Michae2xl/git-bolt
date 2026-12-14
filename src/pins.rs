@@ -11,7 +11,7 @@ use crate::canonical::{B3Digest, ContextKeys, sanitize_for_tty};
 use crate::chain::{peel_to_commit_oid, verify_commit_chain_oid};
 use crate::git::{GitOid, GitRepo, ObjectFormat, resolve_real_git, scrubbed_git_cmd};
 use crate::hex::{agree, decode_lower_hex, to_hex};
-use crate::notebook::{FileLock, atomic_write_new_file, ensure_private_dir, refuse_symlink};
+use crate::notebook::{FileLock, atomic_write_new_file, ensure_private_dir, read_bounded_regular_file, refuse_symlink};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::Write;
@@ -67,10 +67,10 @@ pub struct PinOptions {
     pub github_base: String,
     pub remote_map: BTreeMap<String, String>,
     pub allow_unpinned: bool,
-    /// Allow non-HTTPS schemes (`file://`, `http://`, `ssh://`) inside `.bolt.lock`
-    /// (default `false` to prevent SSRF / local-file fetches from untrusted PR lockfiles;
-    /// operator-supplied `--map` entries always remain allowed).
-    pub allow_non_https_remotes: bool,
+    /// Allow raw URL remotes (`https://`, `http://`, `file://`, `ssh://`) inside `.bolt.lock`
+    /// (default `false` so untrusted PR lockfiles can only name `owner/repo` slugs resolved
+    /// via `--github-base` or operator-supplied CLI `--map`, preventing HTTPS/internal SSRF).
+    pub allow_custom_remotes: bool,
     /// Require a cryptographically signed `Bolt-Commit: blake3:<64-hex>` tag on every
     /// pinned commit (eliminates consumer-side TOFU and Dependabot comment churn).
     pub verify_tags: bool,
@@ -86,9 +86,19 @@ pub struct PinOptions {
     pub cache_dir: Option<PathBuf>,
 }
 
+/// Normalize GitHub `owner/repo` slugs to ASCII lowercase (GitHub slugs are case-insensitive);
+/// preserve explicit URLs (`*://*`) verbatim.
+pub fn normalize_repo_key(repo: &str) -> String {
+    if repo.contains("://") { repo.to_owned() } else { repo.to_ascii_lowercase() }
+}
+
 impl PinOptions {
     pub fn requires_signed_tag(&self, repo: &str) -> bool {
-        self.verify_tags || self.signed_tag_repos.contains(repo)
+        if self.verify_tags {
+            return true;
+        }
+        let norm = normalize_repo_key(repo);
+        self.signed_tag_repos.iter().any(|r| normalize_repo_key(r) == norm)
     }
 }
 
@@ -98,7 +108,7 @@ impl Default for PinOptions {
             github_base: DEFAULT_GITHUB_BASE.to_owned(),
             remote_map: BTreeMap::new(),
             allow_unpinned: false,
-            allow_non_https_remotes: false,
+            allow_custom_remotes: false,
             verify_tags: false,
             signed_tag_repos: BTreeSet::new(),
             allowed_signers: None,
@@ -121,24 +131,21 @@ pub fn is_valid_repo_segment(seg: &str) -> bool {
     !seg.is_empty() && seg != "." && seg != ".." && !seg.starts_with('-') && seg.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
-fn validate_remote_spec(spec: &str, allow_non_https_remotes: bool) -> Result<(), String> {
+fn validate_remote_spec(spec: &str, allow_custom_remotes: bool) -> Result<(), String> {
     if spec.is_empty() || spec.starts_with('-') || spec.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
         return Err(format!("invalid remote repository specifier {:?}", sanitize_for_tty(spec)));
     }
-    if spec.starts_with("https://") {
-        return Ok(());
-    }
-    if spec.starts_with("http://") || spec.starts_with("file://") || spec.starts_with("ssh://") {
-        if allow_non_https_remotes {
+    if spec.starts_with("https://") || spec.starts_with("http://") || spec.starts_with("file://") || spec.starts_with("ssh://") {
+        if allow_custom_remotes {
             return Ok(());
         }
-        return Err(format!("refusing non-HTTPS remote specifier {:?} (pass --allow-non-https-remotes or --map to opt in)", sanitize_for_tty(spec)));
+        return Err(format!("refusing custom URL remote specifier {:?} (pass --allow-custom-remotes or --map to opt in)", sanitize_for_tty(spec)));
     }
     let parts: Vec<&str> = spec.split('/').collect();
     if parts.len() == 2 && is_valid_repo_segment(parts[0]) && is_valid_repo_segment(parts[1]) {
         return Ok(());
     }
-    Err(format!("unsupported remote repository specifier {:?} (expected `owner/repo` or `https://...`)", sanitize_for_tty(spec)))
+    Err(format!("unsupported remote repository specifier {:?} (expected `owner/repo`)", sanitize_for_tty(spec)))
 }
 
 fn parse_comment_blake3(comment: &str) -> Result<Option<B3Digest>, String> {
@@ -188,14 +195,66 @@ fn strip_yaml_comment_outside_quotes(line: &str) -> &str {
     line
 }
 
-fn detect_unsupported_uses_syntax(code_part: &str) -> Option<&'static str> {
-    if code_part.contains("\"uses\"") || code_part.contains("'uses'") {
+fn detect_unsupported_uses_syntax(after_dash: &str) -> Option<&'static str> {
+    // Only inspect YAML key positions (not `run: echo "uses"` values!).
+    let starts_quoted_uses =
+        after_dash.strip_prefix("\"uses\"").or_else(|| after_dash.strip_prefix("'uses'")).is_some_and(|rest| rest.trim_start().starts_with(':'));
+    if starts_quoted_uses {
         return Some("quoted `uses` key is not supported; use plain `uses: owner/repo@<sha>`");
     }
-    if code_part.contains('{') && code_part.contains("uses") && code_part.contains(':') {
+    let is_flow_mapping = if after_dash.starts_with('{') {
+        true
+    } else if let Some((key, val)) = after_dash.split_once(':') {
+        key.trim() != "run" && val.trim_start().starts_with('{')
+    } else {
+        false
+    };
+    if is_flow_mapping && after_dash.contains("uses") && after_dash.contains(':') {
         return Some("flow-mapping `{ uses: ... }` is not supported; use standard block `uses: owner/repo@<sha>`");
     }
     None
+}
+
+/// Minimal indentation-based tracker for YAML block scalars (`run: |`, `script: >-`, etc.)
+/// so shell script lines inside `run: |` are never misparsed as workflow `uses:` keys.
+#[derive(Default)]
+struct YamlBlockState {
+    block_indent: Option<usize>,
+}
+
+impl YamlBlockState {
+    /// Returns `true` if `line` is inside a previously opened non-`uses:` block scalar.
+    fn step_in_block(&mut self, line: &str) -> bool {
+        let indent = line.bytes().take_while(|&b| b == b' ').count();
+        let trimmed = line.trim_start();
+        if let Some(bi) = self.block_indent {
+            if trimmed.is_empty() || indent > bi {
+                return true;
+            }
+            self.block_indent = None;
+        }
+        false
+    }
+
+    /// Record block scalar start if a non-`uses:` key ends with `|` or `>` indicator.
+    fn note_non_uses_line(&mut self, line: &str) {
+        let indent = line.bytes().take_while(|&b| b == b' ').count();
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            return;
+        }
+        let code = strip_yaml_comment_outside_quotes(trimmed);
+        let after_dash = code.strip_prefix('-').map_or(code, str::trim_start);
+        if let Some((key, rhs)) = after_dash.split_once(':') {
+            if key.trim() == "uses" {
+                return;
+            }
+            let r = rhs.trim();
+            if r.starts_with('|') || r.starts_with('>') {
+                self.block_indent = Some(indent);
+            }
+        }
+    }
 }
 
 /// Parse a single workflow YAML line for an external `uses: owner/repo[/path]@<ref>` pin.
@@ -207,9 +266,10 @@ pub fn parse_workflow_uses_line(source: &Path, line_no: usize, line: &str) -> Re
         return Ok(None);
     }
     let code_part = strip_yaml_comment_outside_quotes(trimmed);
+    let after_dash_code = code_part.strip_prefix('-').map_or(code_part, str::trim_start);
     let after_dash = trimmed.strip_prefix('-').map_or(trimmed, str::trim_start);
     let Some(rhs) = after_dash.strip_prefix("uses").and_then(|s| s.trim_start().strip_prefix(':')) else {
-        if let Some(reason) = detect_unsupported_uses_syntax(code_part) {
+        if let Some(reason) = detect_unsupported_uses_syntax(after_dash_code) {
             return Err(format!("{}:{line_no}: {reason}", source.display()));
         }
         return Ok(None);
@@ -243,7 +303,7 @@ pub fn parse_workflow_uses_line(source: &Path, line_no: usize, line: &str) -> Re
     Ok(Some(PinSpec {
         source: source.to_path_buf(),
         line_no,
-        repo: format!("{owner}/{repo_name}"),
+        repo: format!("{}/{}", owner.to_ascii_lowercase(), repo_name.to_ascii_lowercase()),
         subpath,
         git_ref: git_ref.to_owned(),
         git_oid: GitOid::from_hex_auto(git_ref).ok(),
@@ -253,25 +313,32 @@ pub fn parse_workflow_uses_line(source: &Path, line_no: usize, line: &str) -> Re
 
 /// Parse all external `uses:` pins from a GitHub Actions workflow YAML file.
 pub fn parse_workflow_file(path: &Path) -> Result<Vec<PinSpec>, String> {
-    let raw = fs::read_to_string(path).map_err(|e| format!("read workflow {}: {e}", path.display()))?;
+    let raw = read_bounded_regular_file(path)?;
     let mut pins = Vec::new();
+    let mut block = YamlBlockState::default();
     for (idx, line) in raw.lines().enumerate() {
+        if block.step_in_block(line) {
+            continue;
+        }
         if let Some(pin) = parse_workflow_uses_line(path, idx + 1, line)? {
             pins.push(pin);
+        } else {
+            block.note_non_uses_line(line);
         }
     }
     Ok(pins)
 }
 
-/// Parse a strict `# git-bolt-pins-v1` `.bolt.lock` TSV file.
+/// Parse a strict `# git-bolt-pins-v1` `.bolt.lock` TSV file (refusing symlinks,
+/// non-regular files, and empty or headerless files).
 pub fn parse_lockfile(path: &Path) -> Result<Vec<PinSpec>, String> {
-    let raw = fs::read_to_string(path).map_err(|e| format!("read lockfile {}: {e}", path.display()))?;
+    let raw = read_bounded_regular_file(path)?;
     let mut lines = raw.lines().enumerate();
     let Some((_, first)) = lines.next() else {
-        return Ok(Vec::new());
+        return Err(format!("{}:1: empty lockfile (expected header {LOCKFILE_HEADER:?})", path.display()));
     };
     if first != LOCKFILE_HEADER {
-        return Err(format!("{}:1: expected header {LOCKFILE_HEADER:?}, got {first:?}", path.display()));
+        return Err(format!("{}:1: expected header {LOCKFILE_HEADER:?}", path.display()));
     }
     let mut pins = Vec::new();
     let mut seen: BTreeMap<(String, GitOid), B3Digest> = BTreeMap::new();
@@ -281,17 +348,18 @@ pub fn parse_lockfile(path: &Path) -> Result<Vec<PinSpec>, String> {
             continue;
         }
         let mut cols = line.split('\t');
-        let repo = cols.next().ok_or_else(|| format!("{}:{lineno}: missing repository column", path.display()))?;
+        let repo_raw = cols.next().ok_or_else(|| format!("{}:{lineno}: missing repository column", path.display()))?;
         let oid_s = cols.next().ok_or_else(|| format!("{}:{lineno}: missing git oid column", path.display()))?;
         let b3_s = cols.next().ok_or_else(|| format!("{}:{lineno}: missing blake3 column", path.display()))?;
         if cols.next().is_some() {
             return Err(format!("{}:{lineno}: unexpected extra column", path.display()));
         }
-        validate_remote_spec(repo, true).map_err(|e| format!("{}:{lineno}: {e}", path.display()))?;
+        validate_remote_spec(repo_raw, true).map_err(|e| format!("{}:{lineno}: {e}", path.display()))?;
+        let repo = normalize_repo_key(repo_raw);
         let oid = GitOid::from_hex_auto(oid_s)
             .map_err(|_| format!("{}:{lineno}: invalid git commit oid {:?} (expected 40-hex sha1 or 64-hex sha256)", path.display(), oid_s))?;
         let b3 = decode_lower_hex::<32>(b3_s).map_err(|e| format!("{}:{lineno}: invalid blake3 digest: {e}", path.display()))?;
-        if let Some(&prev) = seen.get(&(repo.to_owned(), oid)) {
+        if let Some(&prev) = seen.get(&(repo.clone(), oid)) {
             if prev != b3 {
                 return Err(format!(
                     "{}:{lineno}: conflicting lockfile entries for {}@{}: {} vs {}",
@@ -303,12 +371,12 @@ pub fn parse_lockfile(path: &Path) -> Result<Vec<PinSpec>, String> {
                 ));
             }
         } else {
-            seen.insert((repo.to_owned(), oid), b3);
+            seen.insert((repo.clone(), oid), b3);
         }
         pins.push(PinSpec {
             source: path.to_path_buf(),
             line_no: lineno,
-            repo: repo.to_owned(),
+            repo,
             subpath: None,
             git_ref: oid_s.to_owned(),
             git_oid: Some(oid),
@@ -319,15 +387,16 @@ pub fn parse_lockfile(path: &Path) -> Result<Vec<PinSpec>, String> {
 }
 
 fn resolve_remote_url(repo: &str, opts: &PinOptions) -> Result<String, String> {
-    if let Some(mapped) = opts.remote_map.get(repo) {
+    let norm = normalize_repo_key(repo);
+    if let Some((_, mapped)) = opts.remote_map.iter().find(|(k, _)| normalize_repo_key(k) == norm) {
         return Ok(mapped.clone());
     }
-    validate_remote_spec(repo, opts.allow_non_https_remotes)?;
+    validate_remote_spec(repo, opts.allow_custom_remotes)?;
     if repo.contains("://") {
         return Ok(repo.to_owned());
     }
     let base = opts.github_base.trim_end_matches('/');
-    Ok(format!("{base}/{repo}.git"))
+    Ok(format!("{base}/{norm}.git"))
 }
 
 #[derive(Clone, Debug)]
@@ -461,7 +530,7 @@ fn fetch_into_mirror(real_git: &Path, dir: &Path, remote_url: &str, oid_hex: &st
         let fallback = scrubbed_git_cmd(real_git, None)
             .current_dir(dir)
             .env("GIT_TERMINAL_PROMPT", "0")
-            .args(["fetch", "--no-tags", "--quiet", "--", remote_url, "refs/heads/*:refs/heads/*", "refs/tags/*:refs/tags/*"])
+            .args(["fetch", "--force", "--no-tags", "--quiet", "--", remote_url, "refs/heads/*:refs/heads/*", "refs/tags/*:refs/tags/*"])
             .output()
             .map_err(|e| format!("git fetch fallback {remote_url}: {e}"))?;
         if !fallback.status.success() {
@@ -661,14 +730,20 @@ pub fn pin_workflow_files(workflow_files: &[PathBuf], write: bool, allow_update:
     let mut total_pins = 0usize;
 
     for wf in workflow_files {
-        let raw = fs::read_to_string(wf).map_err(|e| format!("read workflow {}: {e}", wf.display()))?;
+        let raw = read_bounded_regular_file(wf)?;
         let had_trailing_nl = raw.ends_with('\n');
         let mut out_lines = Vec::new();
         let mut file_changed = false;
+        let mut block = YamlBlockState::default();
 
         for (idx, line) in raw.lines().enumerate() {
             let lineno = idx + 1;
+            if block.step_in_block(line) {
+                out_lines.push(line.to_owned());
+                continue;
+            }
             let Some(pin) = parse_workflow_uses_line(wf, lineno, line)? else {
+                block.note_non_uses_line(line);
                 out_lines.push(line.to_owned());
                 continue;
             };
