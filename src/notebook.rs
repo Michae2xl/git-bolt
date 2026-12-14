@@ -194,26 +194,62 @@ pub struct Notebook {
 }
 
 impl Notebook {
-    /// Resolve the default notebook path:
-    /// `$GIT_BOLT_NOTEBOOK`, else `$XDG_DATA_HOME/git-bolt/notebook.tsv`,
-    /// else `$HOME/.local/share/git-bolt/notebook.tsv` (on Windows:
-    /// `%LOCALAPPDATA%\git-bolt\notebook.tsv` or `%USERPROFILE%\.local\share\git-bolt\notebook.tsv`).
+    /// Resolve the default sharded notebook directory:
+    /// `$GIT_BOLT_NOTEBOOK`, else `$XDG_DATA_HOME/git-bolt/notebook`,
+    /// else `$HOME/.local/share/git-bolt/notebook` (on Windows:
+    /// `%LOCALAPPDATA%\git-bolt\notebook` or `%USERPROFILE%\.local\share\git-bolt\notebook`).
+    ///
+    /// Both a 256-way sharded directory (`<dir>/<00..ff>.tsv`, O(1) incremental hook
+    /// lookups even at 500k+ objects) and an explicit single `.tsv` file path are supported.
     pub fn default_path() -> Result<PathBuf, String> {
         if let Some(p) = env::var_os("GIT_BOLT_NOTEBOOK").filter(|v| !v.is_empty()) {
             return Ok(PathBuf::from(p));
         }
         if let Some(xdg) = env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
-            return Ok(PathBuf::from(xdg).join("git-bolt").join("notebook.tsv"));
+            return Ok(PathBuf::from(xdg).join("git-bolt").join("notebook"));
         }
         #[cfg(windows)]
         if let Some(local) = env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-            return Ok(PathBuf::from(local).join("git-bolt").join("notebook.tsv"));
+            return Ok(PathBuf::from(local).join("git-bolt").join("notebook"));
         }
         let home = env::var_os("HOME")
             .filter(|v| !v.is_empty())
             .or_else(|| env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
             .ok_or_else(|| "cannot determine home directory (set GIT_BOLT_NOTEBOOK or --notebook)".to_string())?;
-        Ok(PathBuf::from(home).join(".local").join("share").join("git-bolt").join("notebook.tsv"))
+        Ok(PathBuf::from(home).join(".local").join("share").join("git-bolt").join("notebook"))
+    }
+
+    /// True if `path` should be treated as a single flat `.tsv` file rather than
+    /// a 256-way sharded `<dir>/<00..ff>.tsv` directory.
+    pub fn is_single_file_path(path: &Path) -> bool {
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            return meta.file_type().is_file();
+        }
+        path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("tsv"))
+    }
+
+    /// Count total entries across a single-file notebook or a 256-way sharded directory.
+    /// Returns `Ok(0)` only when the path genuinely does not exist; permission, symlink, or parse errors fail closed.
+    pub fn count_entries_at(path: &Path) -> Result<usize, String> {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(format!("inspect notebook {}: {e}", path.display())),
+        };
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing to read symlinked notebook {}", path.display()));
+        }
+        if meta.file_type().is_file() {
+            return Ok(Self::load(path)?.len());
+        }
+        let mut total = 0usize;
+        for entry in fs::read_dir(path).map_err(|e| format!("read notebook dir {}: {e}", path.display()))? {
+            let p = entry.map_err(|e| format!("read notebook dir entry: {e}"))?.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("tsv") {
+                total += Self::load(&p)?.len();
+            }
+        }
+        Ok(total)
     }
 
     pub fn len(&self) -> usize {
@@ -331,19 +367,73 @@ impl Notebook {
         Ok((added, matched))
     }
 
-    /// Reload the latest on-disk notebook at `path`, re-verify every observation in
-    /// `observed`, and persist any newly seen entries atomically if `!read_only`.
-    /// When `!read_only`, acquires an exclusive sidecar lock so concurrent writers
-    /// never lose updates or miss collisions; when `read_only` is true, creates no
-    /// lockfile so verification works on read-only mounts.
+    /// Reload the latest on-disk notebook (single `.tsv` file OR 256-way sharded
+    /// `<dir>/<00..ff>.tsv` directory), re-verify every observation in `observed`
+    /// (failing atomically BEFORE writing any shard if any collision exists!), and
+    /// persist any newly seen entries atomically if `!read_only`.
+    /// When `!read_only`, acquires exclusive per-file/per-shard locks in deterministic
+    /// order so concurrent hooks and scans never race or deadlock; when `read_only`
+    /// is true, creates no lockfiles so verification works on read-only mounts.
     pub fn merge_and_save_locked(path: &Path, observed: &[(ObjKind, GitOid, B3Digest)], read_only: bool) -> Result<(usize, usize, usize), String> {
-        let _lock = if read_only { None } else { Some(FileLock::acquire(path)?) };
-        let mut nb = Self::load(path)?;
-        let (added, matched) = nb.merge_observations(observed)?;
-        if !read_only && added > 0 {
-            nb.save(path)?;
+        if Self::is_single_file_path(path) {
+            let _lock = if read_only { None } else { Some(FileLock::acquire(path)?) };
+            let mut nb = Self::load(path)?;
+            let (added, matched) = nb.merge_observations(observed)?;
+            if !read_only && added > 0 {
+                nb.save(path)?;
+            }
+            return Ok((added, matched, nb.len()));
         }
-        Ok((added, matched, nb.len()))
+
+        // 256-way sharded directory (`<path>/<00..ff>.tsv`): only touch shards present in `observed`!
+        refuse_symlink(path)?;
+        if !read_only {
+            ensure_private_dir(path)?;
+        }
+        let mut by_shard: BTreeMap<u8, Vec<(ObjKind, GitOid, B3Digest)>> = BTreeMap::new();
+        for &(kind, oid, dig) in observed {
+            if kind == ObjKind::Tag {
+                continue;
+            }
+            by_shard.entry(oid.as_bytes()[0]).or_default().push((kind, oid, dig));
+        }
+
+        // Lock shards in ascending byte order (00..ff) so concurrent writers never deadlock,
+        // and verify EVERY shard before writing ANY shard so a collision leaves disk untouched.
+        let mut locks: Vec<FileLock> = Vec::new();
+        let mut prepared: Vec<(PathBuf, Notebook, usize)> = Vec::new();
+        let mut total_added = 0usize;
+        let mut total_matched = 0usize;
+        let mut all_errors: Vec<String> = Vec::new();
+
+        for (shard_byte, items) in by_shard {
+            let shard_path = path.join(format!("{shard_byte:02x}.tsv"));
+            if !read_only {
+                locks.push(FileLock::acquire(&shard_path)?);
+            }
+            let mut nb = Self::load(&shard_path)?;
+            match nb.merge_observations(&items) {
+                Ok((added, matched)) => {
+                    total_added += added;
+                    total_matched += matched;
+                    prepared.push((shard_path, nb, added));
+                }
+                Err(err) => all_errors.push(err),
+            }
+        }
+        if !all_errors.is_empty() {
+            return Err(all_errors.join("\n"));
+        }
+        if !read_only {
+            for (shard_path, nb, added) in &prepared {
+                if *added > 0 {
+                    nb.save(shard_path)?;
+                }
+            }
+        }
+        drop(locks);
+        let touched_total: usize = prepared.iter().map(|(_, nb, _)| nb.len()).sum();
+        Ok((total_added, total_matched, touched_total))
     }
 }
 
@@ -500,7 +590,8 @@ pub fn scan_repo(repo: &mut GitRepo, notebook: &mut Notebook, allow_shallow: boo
 /// or miss a collision race.
 pub fn scan_repo_to_path(repo: &mut GitRepo, notebook_path: &Path, allow_shallow: bool, read_only: bool) -> Result<ScanReport, String> {
     let collected = collect_repo_digests(repo, allow_shallow)?;
-    let (added, matched, total_entries) = Notebook::merge_and_save_locked(notebook_path, &collected.observed, read_only)?;
+    let (added, matched, merged_total) = Notebook::merge_and_save_locked(notebook_path, &collected.observed, read_only)?;
+    let total_entries = if Notebook::is_single_file_path(notebook_path) { merged_total } else { Notebook::count_entries_at(notebook_path)? };
     Ok(collected.into_report(added, matched, total_entries))
 }
 

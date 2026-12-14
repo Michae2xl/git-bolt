@@ -20,8 +20,8 @@ use std::collections::{BTreeMap, HashMap};
 
 pub use cache::DigestCache;
 pub use hash::{
-    compute_commit_digest, compute_commit_digest_oid, compute_tree_digest, compute_tree_digest_oid, hash_blob_streaming, hash_blob_streaming_oid,
-    peel_to_commit, peel_to_commit_oid, resolve_local_gitlinks, resolve_local_gitlinks_oid,
+    compute_commit_digest, compute_commit_digest_oid, compute_commit_tree_digest_oid, compute_tree_digest, compute_tree_digest_oid, hash_blob_streaming,
+    hash_blob_streaming_oid, peel_to_commit, peel_to_commit_oid, resolve_local_gitlinks, resolve_local_gitlinks_oid,
 };
 pub use parse::{ChainError, ChainErrorKind, CommitClass, CommitClassOid, ParsedCommit, ParsedCommitOid, parse_commit, parse_commit_oid};
 pub(crate) use stamp::{StampOutcome, stamp_commit_in_cache, stamp_parsed_commit_in_cache};

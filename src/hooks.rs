@@ -3,11 +3,13 @@
 use crate::canonical::{B3Digest, CANONICAL_PROFILE_ID, ContextKeys, sanitize_for_tty};
 use crate::chain::{
     AncestryCoverageOid, ChainErrorKind, CommitClassOid, CommitmentStatus, DigestCache, ParsedCommitOid, StampOutcome, VerifyReport, VerifyReportOid,
-    VerifySession, inspect_commit_chain_oid, parse_commit_oid, peel_to_commit_oid, stamp_commit_in_cache, stamp_parsed_commit_in_cache,
-    verify_checked_out_submodules_oid_with_options, verify_commit_chain_in_session_oid,
+    VerifySession, compute_commit_tree_digest_oid, inspect_commit_chain_oid, parse_commit_oid, peel_to_commit_oid, stamp_commit_in_cache,
+    stamp_parsed_commit_in_cache, verify_checked_out_submodules_oid_with_options, verify_commit_chain_in_session_oid,
 };
 use crate::git::{GitOid, GitRepo, MAX_METADATA_OBJECT_BYTES, ObjKind, ObjectFormat, Oid, is_executable_file, resolve_real_git, scrubbed_git_cmd};
 use crate::hex::{agree, extract_blake3_pin_from_refname, to_hex};
+use crate::notebook::Notebook;
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io::{self, Read};
@@ -98,14 +100,15 @@ fn supports_native_config_hooks(real_git: &Path) -> bool {
     })
 }
 
-/// Install Git 2.56+ native `[hook]` entries for **read-only verification** (v2.0 default):
-/// installs only `hook.bolt-reference-transaction` and removes any commit-rewriting hooks
+/// Install Git 2.56+ native `[hook]` entries for **read-only verification** (v2 default):
+/// installs `hook.bolt-reference-transaction`, enables automatic sharded local Notebook
+/// recording (`bolt.notebook = true`), and removes any commit-rewriting hooks
 /// (`post-commit`, `post-merge`, `post-rewrite`) in that scope so commits are never mutated.
 pub fn enable_bolt_read_only(global: bool) -> Result<(), String> {
     let real_git = resolve_real_git()?;
     if !supports_native_config_hooks(&real_git) {
         return Err("git-bolt enable requires Git 2.56+ native config hooks (`git hook list`); \
-             on older Git versions use zero-hook `git bolt scan`, `git bolt audit`, `git bolt fetch`, or `git bolt watch`"
+             on older Git versions use zero-hook `git bolt scan`, `git bolt verify`, or `git bolt fetch`"
             .into());
     }
     let exe = current_exe_str()?;
@@ -116,6 +119,7 @@ pub fn enable_bolt_read_only(global: bool) -> Result<(), String> {
     let event = "reference-transaction";
     run_git_config(global, &["--replace-all", &format!("hook.bolt-{event}.event"), event], &[])?;
     run_git_config(global, &["--replace-all", &format!("hook.bolt-{event}.command"), &hook_command(&exe, event, global)], &[])?;
+    run_git_config(global, &["--replace-all", "bolt.notebook", "true"], &[])?;
     Ok(())
 }
 
@@ -134,6 +138,7 @@ pub fn enable_bolt(global: bool) -> Result<(), String> {
         run_git_config(global, &["--replace-all", &format!("hook.bolt-{event}.event"), event], &[])?;
         run_git_config(global, &["--replace-all", &format!("hook.bolt-{event}.command"), &hook_command(&exe, event, global)], &[])?;
     }
+    run_git_config(global, &["--replace-all", "bolt.notebook", "true"], &[])?;
     Ok(())
 }
 
@@ -154,12 +159,13 @@ fn hook_command(exe: &str, event: &str, global: bool) -> String {
     format!("[ -x {q_exe} ] || {{ {hint}; exit 1; }}; exec {q_exe} __hook-{event}")
 }
 
-/// Remove the four `hook.bolt-*` config entries.
+/// Remove the four `hook.bolt-*` config entries and `bolt.notebook`.
 pub fn disable_bolt(global: bool) -> Result<(), String> {
     for event in HOOK_EVENTS {
         run_git_config(global, &["--unset-all", &format!("hook.bolt-{event}.event")], &[5])?;
         run_git_config(global, &["--unset-all", &format!("hook.bolt-{event}.command")], &[5])?;
     }
+    run_git_config(global, &["--unset-all", "bolt.notebook"], &[5])?;
     Ok(())
 }
 
@@ -348,7 +354,22 @@ enum RefTargetOid {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RefUpdateOid {
     refname: String,
+    old_target: RefTargetOid,
     target: RefTargetOid,
+}
+
+fn bolt_notebook_enabled(repo: &GitRepo) -> Result<bool, String> {
+    if env::var_os("GIT_BOLT_NO_NOTEBOOK").is_some_and(|v| v == "1") {
+        return Ok(false);
+    }
+    match repo.config_get_checked("bolt.notebook")? {
+        None => Ok(false),
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => Ok(true),
+            "false" | "0" | "no" | "off" => Ok(false),
+            _ => Err(format!("invalid boolean value for bolt.notebook: {raw:?}")),
+        },
+    }
 }
 
 /// Read and strictly validate `bolt.missing` (`ignore` | `warn` | `error`, default `ignore`).
@@ -377,7 +398,79 @@ fn is_local_operational_ref(is_bare: bool, refname: &str) -> bool {
         || refname.starts_with("refs/jj/")
 }
 
-/// Verify a single ref pointing to `new_oid`, enforcing optional `+blake3-` pins and `missing_policy`.
+fn verify_single_ref_inner(
+    repo: &mut GitRepo,
+    ctx: &ContextKeys,
+    refname: &str,
+    new_oid: &GitOid,
+    missing_policy: MissingPolicy,
+    compute_plain_digest: bool,
+    session: &mut VerifySession,
+) -> Result<Option<(bool, GitOid, Option<B3Digest>)>, String> {
+    let mut b3_pin: Option<B3Digest> = extract_blake3_pin_from_refname(refname)?;
+    let mut tree_pin: Option<B3Digest> = None;
+    let is_local_ref = is_local_operational_ref(repo.is_bare, refname);
+
+    // If this ref is an annotated/signed tag carrying `Bolt-Tree:` and/or `Bolt-Commit:`
+    // trailers, verify the signed `tag <name>` header matches the ref name and enforce
+    // both anchored BLAKE3 commitments alongside any `+blake3-` refname pin.
+    if let Some(bare_tag) = refname.strip_prefix("refs/tags/") {
+        if let Ok((ObjKind::Tag, raw_tag)) = repo.read_object_oid(new_oid) {
+            let parsed = crate::anchor::parse_anchor_tag_object(&raw_tag)?;
+            let has_anchor = parsed.tree_digest.is_some() || parsed.commit_digest.is_some();
+            if has_anchor && parsed.inner_name != bare_tag {
+                return Err(format!(
+                    "ref {}: tag rename mismatch (signed tag header names {:?})",
+                    sanitize_for_tty(refname),
+                    sanitize_for_tty(&parsed.inner_name)
+                ));
+            }
+            tree_pin = parsed.tree_digest;
+            b3_pin = agree(b3_pin, parsed.commit_digest, |a, b| {
+                format!("ref {}: conflicting +blake3- name ({}) vs Bolt-Commit body ({})", sanitize_for_tty(refname), to_hex(a), to_hex(b))
+            })?;
+        }
+    }
+
+    let commit_oid = match peel_to_commit_oid(repo, new_oid) {
+        Ok(c) => c,
+        Err(e) if e.kind == ChainErrorKind::NotACommit => {
+            if b3_pin.is_some() || tree_pin.is_some() {
+                return Err(format!("ref {} pins a BLAKE3 commit digest but {}", sanitize_for_tty(refname), e.message));
+            }
+            return Ok(None);
+        }
+        Err(e) => return Err(format!("ref {}: {}", sanitize_for_tty(refname), e.message)),
+    };
+
+    if let Some(exp_tree) = tree_pin {
+        let actual_tree = compute_commit_tree_digest_oid(repo, ctx, &commit_oid).map_err(|e| format!("ref {}: {}", sanitize_for_tty(refname), e.message))?;
+        if actual_tree != exp_tree {
+            return Err(format!(
+                "ref {}: COLLISION / DIGEST MISMATCH on Bolt-Tree (expected {}, got {})",
+                sanitize_for_tty(refname),
+                to_hex(&exp_tree),
+                to_hex(&actual_tree)
+            ));
+        }
+    }
+
+    // Always verify reachable carrying ancestors even when a local ref's tip is plain
+    // under `bolt.missing=ignore`. Previously verified ancestors stay O(1) via DiskCache.
+    let report = verify_commit_chain_in_session_oid(repo, ctx, &commit_oid, b3_pin.as_ref(), compute_plain_digest, session)
+        .map_err(|e| format!("ref {}: {}", sanitize_for_tty(refname), e.message))?;
+
+    if !report.tip_carries_lines
+        && !is_local_ref
+        && let Some(warning) = enforce_missing_policy(missing_policy, refname)?
+    {
+        eprintln!("git-bolt: warning: {warning}");
+    }
+    Ok(Some((report.tip_carries_lines, commit_oid, report.digest)))
+}
+
+/// Verify a single ref pointing to `new_oid`, enforcing optional `+blake3-` / `Bolt-Tree:` /
+/// `Bolt-Commit:` pins and `missing_policy`.
 /// Returns `Ok(Some(tip_carries_lines))` for commit/commit-tag targets, or `Ok(None)` for unpinned non-commits.
 pub fn verify_single_ref(
     repo: &mut GitRepo,
@@ -388,49 +481,7 @@ pub fn verify_single_ref(
     _skip_local_when_ignore: bool,
     session: &mut VerifySession,
 ) -> Result<Option<bool>, String> {
-    let mut b3_pin: Option<B3Digest> = extract_blake3_pin_from_refname(refname)?;
-    let is_local_ref = is_local_operational_ref(repo.is_bare, refname);
-
-    // If this ref is an annotated/signed tag carrying a `Bolt-Commit: blake3:<64-hex>`
-    // anchor trailer, verify the signed `tag <name>` header matches the ref name and
-    // enforce the anchored BLAKE3 commitment alongside any `+blake3-` refname pin.
-    if let Some(bare_tag) = refname.strip_prefix("refs/tags/") {
-        if let Ok((ObjKind::Tag, raw_tag)) = repo.read_object_oid(new_oid) {
-            let (inner_name, body_dig) = crate::anchor::parse_anchor_tag_object(&raw_tag)?;
-            if body_dig.is_some() && inner_name != bare_tag {
-                return Err(format!("ref {}: tag rename mismatch (signed tag header names {:?})", sanitize_for_tty(refname), sanitize_for_tty(&inner_name)));
-            }
-            b3_pin = agree(b3_pin, body_dig, |a, b| {
-                format!("ref {}: conflicting +blake3- name ({}) vs Bolt-Commit body ({})", sanitize_for_tty(refname), to_hex(a), to_hex(b))
-            })?;
-        }
-    }
-
-    let commit_oid = match peel_to_commit_oid(repo, new_oid) {
-        Ok(c) => c,
-        Err(e) if e.kind == ChainErrorKind::NotACommit => {
-            if b3_pin.is_some() {
-                return Err(format!("ref {} pins a BLAKE3 commit digest but {}", sanitize_for_tty(refname), e.message));
-            }
-            return Ok(None);
-        }
-        Err(e) => return Err(format!("ref {}: {}", sanitize_for_tty(refname), e.message)),
-    };
-
-    // Always verify reachable carrying ancestors even when a local ref's tip is
-    // plain under `bolt.missing=ignore`: a plain tip commit must never mask a
-    // tampered carrying ancestor fetched directly onto a local branch.
-    // Previously verified ancestors stay O(1) via `session`'s DiskCache.
-    let report = verify_commit_chain_in_session_oid(repo, ctx, &commit_oid, b3_pin.as_ref(), false, session)
-        .map_err(|e| format!("ref {}: {}", sanitize_for_tty(refname), e.message))?;
-
-    if !report.tip_carries_lines
-        && !is_local_ref
-        && let Some(warning) = enforce_missing_policy(missing_policy, refname)?
-    {
-        eprintln!("git-bolt: warning: {warning}");
-    }
-    Ok(Some(report.tip_carries_lines))
+    Ok(verify_single_ref_inner(repo, ctx, refname, new_oid, missing_policy, false, session)?.map(|(c, _, _)| c))
 }
 
 fn verify_ref_batch_oid(repo: &mut GitRepo, updates: &[RefUpdateOid]) -> Result<(), String> {
@@ -439,9 +490,14 @@ fn verify_ref_batch_oid(repo: &mut GitRepo, updates: &[RefUpdateOid]) -> Result<
     }
     let ctx = ContextKeys::new();
     let missing_policy = load_missing_policy(repo)?;
+    let record_notebook = bolt_notebook_enabled(repo)?;
     let mut session = VerifySession::new_with_disk_cache(true);
+    let mut observed: BTreeMap<(ObjKind, GitOid), B3Digest> = BTreeMap::new();
 
     for u in updates {
+        if u.old_target == u.target {
+            continue;
+        }
         let new_oid = match &u.target {
             RefTargetOid::Delete => continue,
             RefTargetOid::Symbolic(_) => {
@@ -452,8 +508,33 @@ fn verify_ref_batch_oid(repo: &mut GitRepo, updates: &[RefUpdateOid]) -> Result<
             }
             RefTargetOid::Object(oid) => *oid,
         };
-        let _ = verify_single_ref(repo, &ctx, &u.refname, &new_oid, missing_policy, true, &mut session)?;
+        if let Some((_, commit_oid, maybe_dig)) = verify_single_ref_inner(repo, &ctx, &u.refname, &new_oid, missing_policy, record_notebook, &mut session)? {
+            if record_notebook {
+                if let Some(dig) = maybe_dig {
+                    let key = (ObjKind::Commit, commit_oid);
+                    if let Some(&prev) = observed.get(&key) {
+                        if prev != dig {
+                            return Err(format!(
+                                "COLLISION DETECTED: commit {} has conflicting BLAKE3 digests ({} vs {})",
+                                commit_oid.to_hex(),
+                                to_hex(&prev),
+                                to_hex(&dig)
+                            ));
+                        }
+                    } else {
+                        observed.insert(key, dig);
+                    }
+                }
+            }
+        }
     }
+
+    if record_notebook && !observed.is_empty() {
+        let nb_path = Notebook::default_path()?;
+        let obs_vec: Vec<(ObjKind, GitOid, B3Digest)> = observed.into_iter().map(|((k, o), d)| (k, o, d)).collect();
+        let _ = Notebook::merge_and_save_locked(&nb_path, &obs_vec, false)?;
+    }
+
     session.persist_cache();
     Ok(())
 }
@@ -465,6 +546,7 @@ pub fn verify_ref_batch(repo: &mut GitRepo, updates: &[RefUpdate]) -> Result<(),
         .iter()
         .map(|u| RefUpdateOid {
             refname: u.refname.clone(),
+            old_target: RefTargetOid::Delete,
             target: match &u.target {
                 RefTarget::Delete => RefTargetOid::Delete,
                 RefTarget::Object(o) => RefTargetOid::Object(GitOid::Sha1(*o)),
@@ -525,13 +607,13 @@ fn parse_ref_tx_lines(stdin_bytes: &[u8], expected: Option<ObjectFormat>) -> Res
         }
         let old_s = std::str::from_utf8(old_b).map_err(|_| "malformed reference-transaction old ID: non-UTF-8".to_string())?;
         let new_s = std::str::from_utf8(new_b).map_err(|_| "malformed reference-transaction new ID: non-UTF-8".to_string())?;
-        let _ = parse_ref_tx_token(old_s, "old ID", &mut detected_fmt)?;
+        let old_target = parse_ref_tx_token(old_s, "old ID", &mut detected_fmt)?;
         let target = parse_ref_tx_token(new_s, "new ID", &mut detected_fmt)?;
         // Git refnames are byte strings; decode lossily if non-UTF-8 so valid
         // non-UTF-8 refnames cannot abort transactions while ASCII hex OIDs
         // remain strictly validated.
         let refname = String::from_utf8_lossy(refname_b).into_owned();
-        updates.push(RefUpdateOid { refname, target });
+        updates.push(RefUpdateOid { refname, old_target, target });
     }
     Ok((updates, detected_fmt))
 }
@@ -1061,9 +1143,9 @@ pub fn doctor_report() -> DoctorReport {
         }
     }
     if configured == 0 {
-        lines.push("INFO hooks: no `hook.bolt-*` entries configured (zero-hook Anchors & Notebook mode; run `git bolt scan`/`audit`/`watch`, or `git bolt enable` for read-only fetch hooks)".into());
+        lines.push("INFO hooks: no `hook.bolt-*` entries configured (zero-hook mode; run `git bolt enable` for automatic read-only fetch verification + local notebook)".into());
     } else if configured == 1 && missing_events == ["post-commit", "post-merge", "post-rewrite"] {
-        lines.push("PASS hooks: read-only verification mode (`reference-transaction` only; commits are never rewritten)".into());
+        lines.push("PASS hooks: read-only verification mode (`reference-transaction` + local notebook; commits are never rewritten)".into());
     } else if !missing_events.is_empty() {
         lines.push(format!(
             "WARN hooks: incomplete hook config (missing: {}); run `git bolt enable` or `git bolt enable --stamp-commits` to repair",
@@ -1133,6 +1215,95 @@ pub fn doctor_report() -> DoctorReport {
     }
 
     DoctorReport { lines, ok }
+}
+
+/// Concise 5-line status summary for `git bolt status`.
+pub fn status_report() -> Result<String, String> {
+    let real_git = resolve_real_git()?;
+    let mut configured: Vec<&str> = Vec::new();
+    for event in HOOK_EVENTS {
+        let key = format!("hook.bolt-{event}.command");
+        if scrubbed_git_cmd(&real_git, None).args(["config", "--get", &key]).output().is_ok_and(|o| o.status.success()) {
+            configured.push(event);
+        }
+    }
+    let hooks_line = if configured.is_empty() {
+        "none (zero-hook mode; run `git bolt enable` for automatic fetch verification)".to_owned()
+    } else if configured == ["reference-transaction"] {
+        "read-only (reference-transaction + sharded notebook; commits untouched)".to_owned()
+    } else if configured.len() == HOOK_EVENTS.len() {
+        "stamp-commits (all 4 hooks active)".to_owned()
+    } else {
+        format!("partial ({}; run `git bolt doctor`)", configured.join(", "))
+    };
+
+    let nb_path = Notebook::default_path()?;
+    let nb_line = match Notebook::count_entries_at(&nb_path) {
+        Ok(n) => format!("{} ({n} entries)", nb_path.display()),
+        Err(e) => format!("{} (invalid: {e})", nb_path.display()),
+    };
+
+    let policy_path = Path::new(crate::pins::DEFAULT_POLICY_REL);
+    let policy_line = if policy_path.is_file() {
+        match crate::pins::parse_policy_file(policy_path, "repo") {
+            Ok(p) => format!(
+                "{} ({} signed-tag, {} pin; unlisted={})",
+                policy_path.display(),
+                p.signed_tags.len(),
+                p.required_pins.len(),
+                match p.unlisted {
+                    crate::pins::UnlistedPolicy::Error => "error",
+                    crate::pins::UnlistedPolicy::Ignore => "ignore",
+                }
+            ),
+            Err(e) => format!("{} (invalid: {e})", policy_path.display()),
+        }
+    } else {
+        "none".to_owned()
+    };
+
+    let lock_path = Path::new(crate::pins::DEFAULT_LOCKFILE_REL);
+    let lock_line = if lock_path.is_file() {
+        match crate::pins::parse_lockfile(lock_path) {
+            Ok(m) => format!("{} ({} entries)", lock_path.display(), m.len()),
+            Err(e) => format!("{} (invalid: {e})", lock_path.display()),
+        }
+    } else {
+        "none".to_owned()
+    };
+
+    let repo_line = if let Ok(mut repo) = GitRepo::open(None) {
+        let fmt = repo.object_format.as_str();
+        let head_desc = match repo.run_output(["rev-parse", "--verify", "--quiet", "HEAD"]) {
+            Ok(o) if !o.status.success() => {
+                if repo.run_output(["symbolic-ref", "--quiet", "HEAD"]).is_ok_and(|s| s.status.success()) {
+                    "unborn HEAD".to_owned()
+                } else {
+                    "HEAD unavailable".to_owned()
+                }
+            }
+            Ok(_) => match repo.rev_parse_oid("HEAD").and_then(|o| peel_to_commit_oid(&mut repo, &o).map_err(|e| e.message)) {
+                Ok(c) => match repo
+                    .read_object_oid(&c)
+                    .map_err(|e| format!("{e:?}"))
+                    .and_then(|(_, raw)| parse_commit_oid(raw, repo.object_format).map_err(|e| e.message))
+                {
+                    Ok(p) => {
+                        let kind = if matches!(p.class, CommitClassOid::Carrying { .. }) { "carrying" } else { "plain" };
+                        format!("HEAD {} ({kind})", &c.to_hex()[..7])
+                    }
+                    Err(e) => format!("HEAD {} (unreadable: {e})", &c.to_hex()[..7]),
+                },
+                Err(e) => format!("HEAD invalid ({e})"),
+            },
+            Err(e) => format!("HEAD error ({e})"),
+        };
+        format!("{fmt}, {head_desc}")
+    } else {
+        "not inside a Git repository".to_owned()
+    };
+
+    Ok(format!("hooks:    {hooks_line}\nnotebook: {nb_line}\npolicy:   {policy_line}\npins:     {lock_line}\nrepo:     {repo_line}"))
 }
 
 #[cfg(test)]

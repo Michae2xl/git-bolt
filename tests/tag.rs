@@ -190,17 +190,17 @@ fn cli_bolt_tag_subcommand_end_to_end() {
     assert!(!run_bolt(&["tag", "--verify", &expected_tag, "--verify-all"]).status.success());
     assert!(!run_bolt(&["tag", "--only-digest-bound"]).status.success());
 
-    let mk = run_bolt(&["tag", "v2.0.0", "-m", "Release v2.0.0"]);
+    let mk = run_bolt(&["tag", "v2.0.0", "--unsigned", "--digest-name", "-m", "Release v2.0.0"]);
     assert!(mk.status.success(), "stderr: {}", String::from_utf8_lossy(&mk.stderr));
     assert_eq!(String::from_utf8_lossy(&mk.stdout).trim(), expected_tag);
 
-    let ver = run_bolt(&["tag", "--verify", &expected_tag]);
+    let ver = run_bolt(&["verify", "tag", &expected_tag, "--allow-unsigned"]);
     assert!(ver.status.success(), "stderr: {}", String::from_utf8_lossy(&ver.stderr));
     assert!(String::from_utf8_lossy(&ver.stdout).contains(&expected_tag));
 
     let all = run_bolt(&["tag", "--verify-all"]);
     assert!(all.status.success(), "stderr: {}", String::from_utf8_lossy(&all.stderr));
-    assert!(String::from_utf8_lossy(&all.stdout).contains("verified 1 digest-bound tag(s)"));
+    assert!(String::from_utf8_lossy(&all.stdout).contains("verified 1 anchored tag(s)"));
 
     let _ = fs::remove_dir_all(&root);
 }

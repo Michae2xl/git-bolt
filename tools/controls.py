@@ -120,13 +120,13 @@ CONTROLS = [
     ),
     (
         "skip_pin_mismatch_reject",
-        "src/pins.rs",
+        "src/pins/mod.rs",
         "if observed != expected {",
         "if false && observed != expected {",
     ),
     (
         "skip_signed_tag_pin_verify",
-        "src/pins.rs",
+        "src/pins/mod.rs",
         "if need_signed_tag && self.verified_tag.is_none() {",
         "if false && need_signed_tag && self.verified_tag.is_none() {",
     ),

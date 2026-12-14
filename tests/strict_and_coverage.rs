@@ -387,10 +387,10 @@ fn simplicity_pass_status_helpers_error_conversions_and_header_blocks() {
     let stamped_tlf = git_bolt::chain::insert_bolt_headers_oid(trailing_lf_no_body, &tree_oid, &tree_b3, &[], &gl);
     assert!(stamped_tlf.ends_with(b"\n") && !stamped_tlf.windows(2).any(|w| w == b"\n\n"), "body-less trailing LF must not turn into \\n\\n separator");
 
-    // 4. CLI USAGE lists the `verify` alias cleanly.
+    // 4. CLI USAGE lists the unified `verify` surface cleanly.
     let help = Command::new(env!("CARGO_BIN_EXE_git-bolt")).arg("--help").output().unwrap();
     assert!(help.status.success());
-    assert!(String::from_utf8_lossy(&help.stdout).contains("git bolt check|verify"));
+    assert!(String::from_utf8_lossy(&help.stdout).contains("git bolt verify [pins|tag|history]"));
 }
 
 #[test]

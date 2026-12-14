@@ -240,6 +240,24 @@ pub fn compute_tree_digest_oid(
     compute_tree_digest_with_coverage(repo, ctx, root_oid, gitlinks, cache).map(|(dig, _, _)| dig)
 }
 
+/// Compute the canonical pure-BLAKE3 root tree digest (`b3_tree`, `CTX_DIR` + `CTX_FILE`)
+/// for a single commit object. Works on `--depth=1` shallow clones with zero parent walk
+/// and incorporates any `bolt-gitlink` assertions carried by the commit.
+pub fn compute_commit_tree_digest_oid(repo: &mut GitRepo, ctx: &ContextKeys, commit_oid: &GitOid) -> Result<B3Digest, ChainError> {
+    let (kind, raw) = repo.read_object_oid(commit_oid).map_err(ChainError::store)?;
+    if kind != ObjKind::Commit {
+        return Err(ChainError::not_a_commit(format!("object {} is {}, not commit", commit_oid.to_hex(), kind.as_str())));
+    }
+    let parsed = super::parse::parse_commit_oid(raw, repo.object_format)?;
+    let empty = GitlinkOidMap::new();
+    let gl = match &parsed.class {
+        super::parse::CommitClassOid::Carrying { gitlinks, .. } => gitlinks,
+        _ => &empty,
+    };
+    let mut cache = DigestCache::memory_only();
+    compute_tree_digest_oid(repo, ctx, &parsed.tree, gl, &mut cache)
+}
+
 /// Compute the canonical BLAKE3 directory digest for a SHA-1 tree (1.x compatibility API).
 pub fn compute_tree_digest(
     repo: &mut GitRepo,

@@ -74,35 +74,55 @@ fn plain_repo_anchor_tag_create_verify_rename_rejection_and_conflict_rejection()
     let head_oid = git_ok(&repo_dir, &home, &["rev-parse", "HEAD"]);
     assert!(!git_ok(&repo_dir, &home, &["cat-file", "commit", "HEAD"]).contains("bolt-tree"));
 
-    // 1. Create plain-named annotated anchor tag via CLI (`--anchor`) — leaves commits untouched.
-    let mk = bolt(&repo_dir, &home, &["tag", "--anchor", "v1.4.0", "-m", "Release v1.4.0"]);
+    // 1. Create plain-named annotated anchor tag via CLI (`--unsigned`) — leaves commits untouched
+    //    and embeds BOTH `Bolt-Tree:` and `Bolt-Commit:` trailers!
+    let mk = bolt(&repo_dir, &home, &["tag", "--unsigned", "v1.4.0", "-m", "Release v1.4.0"]);
     assert!(mk.status.success(), "stderr={}", String::from_utf8_lossy(&mk.stderr));
     assert_eq!(String::from_utf8_lossy(&mk.stdout).trim(), "v1.4.0");
     assert_eq!(git_ok(&repo_dir, &home, &["rev-parse", "HEAD"]), head_oid, "commit must not be rewritten");
 
     let raw_tag = git_ok(&repo_dir, &home, &["cat-file", "tag", "v1.4.0"]);
+    assert!(raw_tag.contains("Bolt-Tree: blake3:"), "tag={raw_tag}");
     assert!(raw_tag.contains("Bolt-Commit: blake3:"), "tag={raw_tag}");
 
-    // 2. Verify plain-named anchor tag succeeds on plain repo, while `--strict` requires carrying commits.
-    let ok = bolt(&repo_dir, &home, &["tag", "--verify", "v1.4.0"]);
+    // 2. `git bolt verify tag` checks signatures ON by default (rejecting unsigned tag);
+    //    `--allow-unsigned` verifies both Bolt-Tree & Bolt-Commit on plain repo, while `--strict` requires carrying.
+    assert!(!bolt(&repo_dir, &home, &["verify", "tag", "v1.4.0"]).status.success(), "verify tag must require sig by default");
+    let ok = bolt(&repo_dir, &home, &["verify", "tag", "v1.4.0", "--allow-unsigned"]);
     assert!(ok.status.success(), "stderr={}", String::from_utf8_lossy(&ok.stderr));
-    let strict_plain = bolt(&repo_dir, &home, &["tag", "--verify", "v1.4.0", "--strict"]);
+    let strict_plain = bolt(&repo_dir, &home, &["verify", "tag", "v1.4.0", "--allow-unsigned", "--strict"]);
     assert!(!strict_plain.status.success(), "--strict must reject plain commits");
+
+    // 2b. Shallow `--depth=1` clone verifies cleanly with `verify tag --tree-only --allow-unsigned`!
+    let shallow_dir = root.join("shallow");
+    let repo_url = format!("file://{}", repo_dir.to_str().unwrap().replace('\\', "/"));
+    git_ok(&root, &home, &["clone", "--depth=1", "--quiet", &repo_url, shallow_dir.to_str().unwrap()]);
+    git_ok(&shallow_dir, &home, &["fetch", "--depth=1", "--quiet", "origin", "tag", "v1.4.0"]);
+    let sh_ok = bolt(&shallow_dir, &home, &["verify", "tag", "v1.4.0", "--allow-unsigned", "--tree-only"]);
+    assert!(sh_ok.status.success(), "shallow --tree-only verify failed: {}", String::from_utf8_lossy(&sh_ok.stderr));
+    let id_tree = bolt(&shallow_dir, &home, &["id", "--tree", "v1.4.0"]);
+    assert!(id_tree.status.success());
+    assert!(raw_tag.contains(&format!("Bolt-Tree: blake3:{}", String::from_utf8_lossy(&id_tree.stdout).trim())));
 
     // 3. Tag-rename attack: point `refs/tags/v1.4.1` at `v1.4.0`'s tag object -> MUST FAIL CLOSED!
     let tag_obj_oid = git_ok(&repo_dir, &home, &["rev-parse", "refs/tags/v1.4.0"]).trim().to_owned();
     git_ok(&repo_dir, &home, &["update-ref", "refs/tags/v1.4.1", &tag_obj_oid]);
-    let renamed = bolt(&repo_dir, &home, &["tag", "--verify", "v1.4.1"]);
+    let renamed = bolt(&repo_dir, &home, &["verify", "tag", "v1.4.1", "--allow-unsigned"]);
     assert!(!renamed.status.success(), "renamed tag ref must fail closed");
     assert!(String::from_utf8_lossy(&renamed.stderr).contains("tag rename mismatch"));
     git_ok(&repo_dir, &home, &["tag", "-d", "v1.4.1"]);
 
-    // 4. Forged Bolt-Commit trailer pointing at wrong BLAKE3 digest -> MUST FAIL CLOSED!
+    // 4. Forged Bolt-Commit or Bolt-Tree trailer -> MUST FAIL CLOSED WITH EXIT CODE 2!
     let wrong = "0".repeat(64);
     git_ok(&repo_dir, &home, &["tag", "-a", "v-forged", "-m", &format!("forged\n\nBolt-Commit: blake3:{wrong}"), "HEAD"]);
-    let bad = bolt(&repo_dir, &home, &["tag", "--verify", "v-forged"]);
-    assert!(!bad.status.success(), "forged Bolt-Commit must fail closed");
+    let bad = bolt(&repo_dir, &home, &["verify", "tag", "v-forged", "--allow-unsigned"]);
+    assert_eq!(bad.status.code(), Some(2), "forged Bolt-Commit must exit 2: stderr={}", String::from_utf8_lossy(&bad.stderr));
     git_ok(&repo_dir, &home, &["tag", "-d", "v-forged"]);
+
+    git_ok(&repo_dir, &home, &["tag", "-a", "v-forged-tree", "-m", &format!("forged\n\nBolt-Tree: blake3:{wrong}"), "HEAD"]);
+    let bad_t = bolt(&repo_dir, &home, &["verify", "tag", "v-forged-tree", "--allow-unsigned", "--tree-only"]);
+    assert_eq!(bad_t.status.code(), Some(2), "forged Bolt-Tree must exit 2: stderr={}", String::from_utf8_lossy(&bad_t.stderr));
+    git_ok(&repo_dir, &home, &["tag", "-d", "v-forged-tree"]);
 
     // 5. Conflicting +blake3- suffix vs Bolt-Commit body -> MUST FAIL CLOSED!
     let mut repo = GitRepo::open(Some(&repo_dir)).unwrap();
@@ -112,15 +132,15 @@ fn plain_repo_anchor_tag_create_verify_rename_rejection_and_conflict_rejection()
     assert!(verify_anchor_tag(&mut repo, &conflict_name, false, false, false).is_err());
     git_ok(&repo_dir, &home, &["tag", "-d", &conflict_name]);
 
-    // 6. Unsigned annotated tag rejected by `--verify-sig`, and lightweight tag rejected by `--verify-sig`.
-    assert!(!bolt(&repo_dir, &home, &["tag", "--verify", "v1.4.0", "--verify-sig"]).status.success());
+    // 6. Lightweight tag rejected by default signed verification.
     let lw_name = format!("v-lw+blake3-{}", git_bolt::hex::to_hex(&verified.digest));
     git_ok(&repo_dir, &home, &["tag", &lw_name, "HEAD"]);
-    assert!(!bolt(&repo_dir, &home, &["tag", "--verify", &lw_name, "--verify-sig"]).status.success());
+    assert!(!bolt(&repo_dir, &home, &["verify", "tag", &lw_name]).status.success());
 
-    // 7. Reserved lines (`-----BEGIN `, `Bolt-Commit:`) in `-m` rejected BEFORE leaving any orphan tag ref!
-    assert!(!bolt(&repo_dir, &home, &["tag", "--anchor", "v-bad-msg", "-m", "hello\n-----BEGIN FAKE-----"]).status.success());
-    assert!(!bolt(&repo_dir, &home, &["tag", "--anchor", "v-bad-msg", "-m", "Bolt-Commit: blake3:00"]).status.success());
+    // 7. Reserved lines (`-----BEGIN `, `Bolt-Tree:`, `Bolt-Commit:`) in `-m` rejected BEFORE leaving any orphan tag ref!
+    assert!(!bolt(&repo_dir, &home, &["tag", "--unsigned", "v-bad-msg", "-m", "hello\n-----BEGIN FAKE-----"]).status.success());
+    assert!(!bolt(&repo_dir, &home, &["tag", "--unsigned", "v-bad-msg", "-m", "Bolt-Tree: blake3:00"]).status.success());
+    assert!(!bolt(&repo_dir, &home, &["tag", "--unsigned", "v-bad-msg", "-m", "Bolt-Commit: blake3:00"]).status.success());
     let check_orphan =
         Command::new(resolve_real_git().unwrap()).current_dir(&repo_dir).args(["rev-parse", "--verify", "--quiet", "refs/tags/v-bad-msg"]).output().unwrap();
     assert!(!check_orphan.status.success(), "failed tag creation must not leave orphan ref behind");

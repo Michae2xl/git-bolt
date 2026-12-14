@@ -49,25 +49,7 @@ fn subcommands_accept_help_flags_and_help_subcommand() {
     use std::process::Command;
 
     let bin = env!("CARGO_BIN_EXE_git-bolt");
-    for sub in [
-        "enable",
-        "disable",
-        "policy",
-        "coverage",
-        "id",
-        "tag",
-        "check",
-        "verify",
-        "fsck",
-        "scan",
-        "check-pins",
-        "pin-workflows",
-        "audit",
-        "fetch",
-        "watch",
-        "doctor",
-        "version",
-    ] {
+    for sub in ["enable", "disable", "verify", "tag", "lock", "scan", "fetch", "id", "status", "doctor", "check", "fsck", "policy", "coverage", "version"] {
         for args in [&[sub, "--help"][..], &[sub, "-h"][..], &["help", sub][..]] {
             let out = Command::new(bin).args(args).output().expect("run git-bolt");
             assert!(out.status.success(), "git-bolt {args:?} should exit 0, got {:?}: stderr={}", out.status.code(), String::from_utf8_lossy(&out.stderr));
@@ -77,5 +59,10 @@ fn subcommands_accept_help_flags_and_help_subcommand() {
     }
 
     let bad = Command::new(bin).args(["help", "nonexistent"]).output().expect("run git-bolt");
-    assert!(!bad.status.success(), "git-bolt help nonexistent must fail");
+    assert_eq!(bad.status.code(), Some(1), "git-bolt help nonexistent must exit 1");
+
+    // R2-01 regression: unknown subcommand must exit 1 (usage error), NEVER exit 2 (collision),
+    // even though USAGE text mentions `2 = COLLISION / DIGEST MISMATCH`!
+    let typo = Command::new(bin).args(["nonexistent-subcmd"]).output().expect("run git-bolt");
+    assert_eq!(typo.status.code(), Some(1), "unknown subcommand must exit 1, not 2");
 }

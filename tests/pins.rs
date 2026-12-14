@@ -1,7 +1,6 @@
 include!("../tools/require_nextest.rs");
 
 use git_bolt::git::resolve_real_git;
-use git_bolt::pins::LOCKFILE_HEADER;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -11,29 +10,25 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn temp_dir(label: &str) -> PathBuf {
     let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let p = std::env::temp_dir().join(format!("git-bolt-pins-test-{label}-{}-{n}", std::process::id()));
+    let p = std::env::temp_dir().join(format!("git-bolt-pins-{label}-{}-{n}", std::process::id()));
     let _ = fs::remove_dir_all(&p);
     fs::create_dir_all(&p).unwrap();
     p
 }
 
-fn git(dir: &Path, home: &Path, args: &[&str]) -> Output {
-    Command::new(resolve_real_git().unwrap())
+fn git_ok(dir: &Path, home: &Path, args: &[&str]) -> String {
+    let out = Command::new(resolve_real_git().unwrap())
         .current_dir(dir)
         .env("HOME", home)
         .env("USERPROFILE", home)
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_AUTHOR_NAME", "Pin Test")
-        .env("GIT_AUTHOR_EMAIL", "pin@example.org")
-        .env("GIT_COMMITTER_NAME", "Pin Test")
-        .env("GIT_COMMITTER_EMAIL", "pin@example.org")
+        .env("GIT_AUTHOR_NAME", "Pins User")
+        .env("GIT_AUTHOR_EMAIL", "pins@example.org")
+        .env("GIT_COMMITTER_NAME", "Pins User")
+        .env("GIT_COMMITTER_EMAIL", "pins@example.org")
         .args(args)
         .output()
-        .unwrap()
-}
-
-fn git_ok(dir: &Path, home: &Path, args: &[&str]) -> String {
-    let out = git(dir, home, args);
+        .unwrap();
     assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
@@ -43,7 +38,12 @@ fn bolt(dir: &Path, home: &Path, args: &[&str]) -> Output {
         .current_dir(dir)
         .env("HOME", home)
         .env("USERPROFILE", home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "Pins User")
+        .env("GIT_AUTHOR_EMAIL", "pins@example.org")
+        .env("GIT_COMMITTER_NAME", "Pins User")
+        .env("GIT_COMMITTER_EMAIL", "pins@example.org")
         .args(args)
         .output()
         .unwrap()
@@ -54,7 +54,7 @@ fn file_url(p: &Path) -> String {
     if s.starts_with('/') { format!("file://{s}") } else { format!("file:///{s}") }
 }
 
-fn make_remote_repo(root: &Path, home: &Path, name: &str, sha256: bool) -> (PathBuf, String, String) {
+fn make_remote_repo(root: &Path, home: &Path, name: &str, sha256: bool) -> (PathBuf, PathBuf, String) {
     let work = root.join(format!("{name}-work"));
     let bare = root.join(format!("{name}.git"));
     fs::create_dir_all(&work).unwrap();
@@ -63,433 +63,216 @@ fn make_remote_repo(root: &Path, home: &Path, name: &str, sha256: bool) -> (Path
     } else {
         git_ok(&work, home, &["init", "-b", "main"]);
     }
-    fs::write(work.join("action.yml"), b"name: Demo Action\nruns:\n  using: composite\n").unwrap();
-    git_ok(&work, home, &["add", "action.yml"]);
+    fs::write(work.join("action.yml"), format!("name: {name}\n")).unwrap();
+    git_ok(&work, home, &["add", "."]);
     git_ok(&work, home, &["commit", "-m", "v1"]);
     let sha = git_ok(&work, home, &["rev-parse", "HEAD"]).trim().to_owned();
-    let b3_out = bolt(&work, home, &["id", "HEAD"]);
-    assert!(b3_out.status.success(), "id failed: {}", String::from_utf8_lossy(&b3_out.stderr));
-    let b3 = String::from_utf8_lossy(&b3_out.stdout).trim().to_owned();
-
     git_ok(root, home, &["clone", "--bare", "--quiet", work.to_str().unwrap(), bare.to_str().unwrap()]);
-    (bare, sha, b3)
+    (work, bare, sha)
 }
 
 #[test]
-fn pin_workflows_and_check_pins_round_trip_and_fail_closed_on_mismatch_or_floating() {
-    let root = temp_dir("e2e");
-    let home = root.join("home");
-    let consumer = root.join("consumer");
-    let wf_dir = consumer.join(".github").join("workflows");
-    fs::create_dir_all(&home).unwrap();
-    fs::create_dir_all(&wf_dir).unwrap();
-
-    let (bare, sha, b3) = make_remote_repo(&root, &home, "shared-action", false);
-    let map_arg = format!("my-org/shared-action={}", file_url(&bare));
-
-    let wf = wf_dir.join("ci.yml");
-    fs::write(
-        &wf,
-        format!(
-            "name: CI\non: [push]\njobs:\n  build:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: my-org/shared-action@{sha} # v1.0.0\n      - uses: ./local-step\n"
-        ),
-    )
-    .unwrap();
-
-    // 1. Before pinning, `check-pins` fails closed on missing `# blake3:`.
-    let missing = bolt(&consumer, &home, &["check-pins", "--map", &map_arg]);
-    assert!(!missing.status.success(), "missing blake3 pin must fail closed");
-    assert!(String::from_utf8_lossy(&missing.stderr).contains("missing `# blake3:<64-hex>` pin"));
-
-    // 2. `pin-workflows --write` adds `# blake3:<64-hex>` while preserving `# v1.0.0`.
-    let pinned = bolt(&consumer, &home, &["pin-workflows", "--write", "--map", &map_arg]);
-    assert!(pinned.status.success(), "pin-workflows failed: {}", String::from_utf8_lossy(&pinned.stderr));
-    let wf_txt = fs::read_to_string(&wf).unwrap();
-    assert!(wf_txt.contains(&format!("# v1.0.0 blake3:{b3}")), "wf={wf_txt}");
-
-    // 3. `check-pins` now passes cleanly!
-    let ok = bolt(&consumer, &home, &["check-pins", "--map", &map_arg]);
-    assert!(ok.status.success(), "check-pins failed: {}", String::from_utf8_lossy(&ok.stderr));
-    assert!(String::from_utf8_lossy(&ok.stdout).contains("1 pin(s) verified"));
-
-    // 4. Tamper with the pinned BLAKE3 (simulating a SHA1DC-evading collision swap) -> MUST FAIL CLOSED!
-    let wrong_b3 = "0".repeat(64);
-    assert_ne!(b3, wrong_b3);
-    fs::write(&wf, wf_txt.replace(&b3, &wrong_b3)).unwrap();
-    let bad = bolt(&consumer, &home, &["check-pins", "--map", &map_arg]);
-    assert!(!bad.status.success(), "mismatched pin must fail closed");
-    let bad_err = String::from_utf8_lossy(&bad.stderr);
-    assert!(bad_err.contains("PIN MISMATCH / POSSIBLE COLLISION"), "stderr={bad_err}");
-
-    // `pin-workflows --write` without `--update` refuses to overwrite a mismatched pin!
-    let refuse = bolt(&consumer, &home, &["pin-workflows", "--write", "--map", &map_arg]);
-    assert!(!refuse.status.success(), "pin-workflows must refuse to overwrite mismatch without --update");
-
-    // 5. Floating `@v4` ref fails closed by default, allowed only with `--allow-unpinned`.
-    fs::write(&wf, "name: CI\njobs:\n  b:\n    steps:\n      - uses: my-org/shared-action@v4\n").unwrap();
-    assert!(!bolt(&consumer, &home, &["check-pins", "--map", &map_arg]).status.success());
-    assert!(bolt(&consumer, &home, &["check-pins", "--allow-unpinned", "--map", &map_arg]).status.success());
-
-    let _ = fs::remove_dir_all(&root);
-}
-
-#[test]
-fn check_pins_verifies_bolt_lockfile_for_sha1_and_sha256_remotes() {
-    let root = temp_dir("lockfile");
+fn lock_and_verify_pins_keep_workflow_yaml_untouched_and_distinguish_missing_vs_collision() {
+    let root = temp_dir("lock-roundtrip");
     let home = root.join("home");
     let consumer = root.join("consumer");
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&consumer).unwrap();
 
-    let (bare1, sha1, b3_1) = make_remote_repo(&root, &home, "dep-sha1", false);
-    let (bare2, sha256, b3_2) = make_remote_repo(&root, &home, "dep-sha256", true);
+    let (act_work, act_bare, sha1) = make_remote_repo(&root, &home, "act", false);
+    let map_arg = format!("acme/checkout={}", file_url(&act_bare));
 
-    let lock = consumer.join(".bolt.lock");
-    fs::write(&lock, format!("{LOCKFILE_HEADER}\n{}\t{sha1}\t{b3_1}\n{}\t{sha256}\t{b3_2}\n", file_url(&bare1), file_url(&bare2))).unwrap();
-
-    // By default `.bolt.lock` rejects custom URLs (`file://`, `https://127.0.0.1`, etc.) to prevent PR SSRF.
-    let refused = bolt(&consumer, &home, &["check-pins"]);
-    assert!(!refused.status.success(), "file:// in .bolt.lock must be refused without --allow-custom-remotes");
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("refusing custom URL remote specifier"));
-
-    // Arbitrary HTTPS URL in `.bolt.lock` must also be refused by default!
-    let ssrf_lock = root.join("ssrf.lock");
-    fs::write(&ssrf_lock, format!("{LOCKFILE_HEADER}\nhttps://127.0.0.1:8443/internal.git\t{sha1}\t{b3_1}\n")).unwrap();
-    let refused_https = bolt(&consumer, &home, &["check-pins", "--lockfile", ssrf_lock.to_str().unwrap()]);
-    assert!(!refused_https.status.success(), "arbitrary https:// in .bolt.lock must be refused by default");
-
-    // Empty `.bolt.lock` must fail closed (missing required header)!
-    let empty_lock = root.join("empty.lock");
-    fs::write(&empty_lock, b"").unwrap();
-    assert!(!bolt(&consumer, &home, &["check-pins", "--lockfile", empty_lock.to_str().unwrap()]).status.success());
-
-    // With explicit `--allow-custom-remotes`, both SHA-1 and SHA-256 local lockfile entries verify.
-    let ok = bolt(&consumer, &home, &["check-pins", "--allow-custom-remotes"]);
-    assert!(ok.status.success(), "lockfile check-pins failed: {}", String::from_utf8_lossy(&ok.stderr));
-    assert!(String::from_utf8_lossy(&ok.stdout).contains("2 pin(s) verified"));
-
-    // Flip one digest in .bolt.lock -> fails closed!
-    fs::write(&lock, format!("{LOCKFILE_HEADER}\n{}\t{sha1}\t{}\n", file_url(&bare1), "f".repeat(64))).unwrap();
-    assert!(!bolt(&consumer, &home, &["check-pins", "--allow-custom-remotes"]).status.success());
-    let _ = fs::remove_file(&lock);
-
-    // Valid workflow with `run: echo "uses"` and a `run: |` multi-line shell block containing `uses:` MUST PASS!
+    // Create consumer repo with stock Dependabot-friendly workflow YAML (NO `# blake3:` comments!).
+    git_ok(&consumer, &home, &["init", "-b", "main"]);
     let wf_dir = consumer.join(".github").join("workflows");
     fs::create_dir_all(&wf_dir).unwrap();
-    let good_wf = wf_dir.join("valid-run.yml");
-    fs::write(
-        &good_wf,
-        format!(
-            "jobs:\n  test:\n    steps:\n      - uses: example/dep@{sha1} # blake3:{b3_1}\n      - run: echo \"uses\"\n      - run: |\n          echo 'testing uses:'\n          uses: not/a-real-action@floating\n"
-        ),
-    )
-    .unwrap();
-    let map_dep = format!("example/dep={}", file_url(&bare1));
-    let good_res = bolt(&consumer, &home, &["check-pins", good_wf.to_str().unwrap(), "--map", &map_dep]);
-    assert!(good_res.status.success(), "valid run: echo \"uses\" / run: | block must pass: {}", String::from_utf8_lossy(&good_res.stderr));
-    let _ = fs::remove_file(&good_wf);
+    let wf_path = wf_dir.join("ci.yml");
+    let wf_v1 = format!(
+        "jobs:\n  build:\n    steps:\n      - run: echo \"uses\"\n      - run: |\n          uses: fake/inside-block-scalar@v1\n      - uses: acme/checkout@{sha1} # v1.0.0\n"
+    );
+    fs::write(&wf_path, &wf_v1).unwrap();
 
-    // Unsupported YAML evasion forms (`{ uses: ... }`, `"uses": ...`, `uses: |`) must fail closed!
-    for (idx, evil_yaml) in [
-        "steps:\n  - { uses: evil/repo@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa }\n",
-        "steps:\n  - \"uses\": evil/repo@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
-        "steps:\n  - uses: |\n      evil/repo@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
-        "steps:\n  - uses:\n      evil/repo@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
-    ]
-    .iter()
-    .enumerate()
-    {
-        let p = wf_dir.join(format!("evil-{idx}.yml"));
-        fs::write(&p, evil_yaml).unwrap();
-        let res = bolt(&consumer, &home, &["check-pins", p.to_str().unwrap()]);
-        assert!(!res.status.success(), "unsupported YAML evasion must fail closed: {evil_yaml}");
-    }
+    // 1. Before `git bolt lock`, `verify pins` fails with exit code 1 (UNLISTED / MISSING PIN, NOT collision 2!).
+    let unpinned = bolt(&consumer, &home, &["verify", "pins", "--map", &map_arg]);
+    assert_eq!(unpinned.status.code(), Some(1), "missing pin must exit 1: stderr={}", String::from_utf8_lossy(&unpinned.stderr));
+    assert!(String::from_utf8_lossy(&unpinned.stderr).contains("MISSING PIN"));
+
+    // 2. `git bolt lock` creates `.bolt/pins.lock` (`# git-bolt-pins-v2`, `tree:blake3:...`) without touching YAML!
+    let lk = bolt(&consumer, &home, &["lock", "--map", &map_arg]);
+    assert!(lk.status.success(), "lock failed: {}", String::from_utf8_lossy(&lk.stderr));
+    assert_eq!(fs::read_to_string(&wf_path).unwrap(), wf_v1, "workflow YAML must stay byte-for-byte untouched");
+    let lock_txt = fs::read_to_string(consumer.join(".bolt/pins.lock")).unwrap();
+    assert!(lock_txt.starts_with("# git-bolt-pins-v2\n") && lock_txt.contains(&format!("acme/checkout\t{sha1}\ttree:blake3:")), "lock={lock_txt}");
+
+    // 3. `verify pins` and `lock --check` both pass cleanly!
+    let ok = bolt(&consumer, &home, &["verify", "pins", "--map", &map_arg]);
+    assert!(ok.status.success(), "verify pins failed: {}", String::from_utf8_lossy(&ok.stderr));
+    assert!(String::from_utf8_lossy(&ok.stdout).contains("OK acme/checkout@"));
+    assert!(bolt(&consumer, &home, &["lock", "--check", "--map", &map_arg]).status.success());
+
+    // 4. Simulate a routine Dependabot SHA bump (v1 -> v2): `verify pins` exits 1 (MISSING PIN), then `git bolt lock`
+    //    adds sha2 and prunes sha1 cleanly without touching YAML!
+    fs::write(act_work.join("action.yml"), b"name: act v2\n").unwrap();
+    git_ok(&act_work, &home, &["add", "."]);
+    git_ok(&act_work, &home, &["commit", "-m", "v2"]);
+    let sha2 = git_ok(&act_work, &home, &["rev-parse", "HEAD"]).trim().to_owned();
+    git_ok(&act_work, &home, &["push", "--quiet", act_bare.to_str().unwrap(), "main"]);
+    let wf_v2 = wf_v1.replace(&sha1, &sha2).replace("# v1.0.0", "# v2.0.0");
+    fs::write(&wf_path, &wf_v2).unwrap();
+
+    let dep_fail = bolt(&consumer, &home, &["verify", "pins", "--map", &map_arg]);
+    assert_eq!(dep_fail.status.code(), Some(1), "routine Dependabot bump must exit 1 (MISSING PIN)");
+    assert!(String::from_utf8_lossy(&dep_fail.stderr).contains("MISSING PIN"));
+    assert_eq!(bolt(&consumer, &home, &["lock", "--check", "--map", &map_arg]).status.code(), Some(1));
+
+    let lk2 = bolt(&consumer, &home, &["lock", "--map", &map_arg]);
+    assert!(lk2.status.success(), "lock v2 failed: {}", String::from_utf8_lossy(&lk2.stderr));
+    let lock_txt2 = fs::read_to_string(consumer.join(".bolt/pins.lock")).unwrap();
+    assert!(lock_txt2.contains(&sha2) && !lock_txt2.contains(&sha1), "lock2 must add sha2 & prune sha1: {lock_txt2}");
+    assert!(bolt(&consumer, &home, &["verify", "pins", "--map", &map_arg]).status.success());
+
+    // 5. Corrupt the recorded digest in `.bolt/pins.lock` (simulated SHA-1 collision):
+    //    BOTH `verify pins` AND `git bolt lock` MUST FAIL CLOSED WITH EXIT CODE 2 (never silently overwrite)!
+    fs::write(consumer.join(".bolt/pins.lock"), format!("# git-bolt-pins-v2\nacme/checkout\t{sha2}\ttree:blake3:{}\n", "0".repeat(64))).unwrap();
+    let col_ver = bolt(&consumer, &home, &["verify", "pins", "--map", &map_arg]);
+    assert_eq!(col_ver.status.code(), Some(2), "digest mismatch must exit 2: stderr={}", String::from_utf8_lossy(&col_ver.stderr));
+    assert!(String::from_utf8_lossy(&col_ver.stderr).contains("COLLISION / DIGEST MISMATCH"));
+
+    let col_lk = bolt(&consumer, &home, &["lock", "--map", &map_arg]);
+    assert_eq!(col_lk.status.code(), Some(2), "`git bolt lock` must refuse to overwrite mismatched digest with exit 2");
+
+    // 6. Floating tag ref (`@v2`) fails closed with UNPINNED REF (exit 1); flow-mapping `{ uses: ... }` rejected!
+    fs::write(&wf_path, "jobs:\n  b:\n    steps:\n      - uses: acme/checkout@v2\n").unwrap();
+    let fl = bolt(&consumer, &home, &["verify", "pins", "--map", &map_arg]);
+    assert_eq!(fl.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&fl.stderr).contains("UNPINNED REF"));
+
+    fs::write(&wf_path, &format!("jobs:\n  b:\n    steps:\n      - {{ uses: acme/checkout@{sha2} }}\n")).unwrap();
+    assert!(!bolt(&consumer, &home, &["verify", "pins", "--map", &map_arg]).status.success());
 
     let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
-fn check_pins_verifies_publisher_signed_tags_dependabot_bumps_and_bare_mirror_cache() {
+fn signed_tag_policy_uses_git_native_verify_tag_and_additive_personal_overlay() {
     if Command::new("ssh-keygen").arg("-V").output().is_err() {
         return;
     }
-    let root = temp_dir("signed-tag-pins");
+    let root = temp_dir("signed-policy");
     let home = root.join("home");
-    let pub_work = root.join("pub-work");
-    let pub_bare = root.join("pub-bare.git");
     let consumer = root.join("consumer");
-    let cache_dir = root.join("pin-cache");
     fs::create_dir_all(&home).unwrap();
-    fs::create_dir_all(&pub_work).unwrap();
     fs::create_dir_all(&consumer).unwrap();
 
-    // Generate publisher Ed25519 key + separate unauthorized attacker Ed25519 key.
-    let pub_key = root.join("pub_ed25519");
-    let evil_key = root.join("evil_ed25519");
-    assert!(Command::new("ssh-keygen").args(["-t", "ed25519", "-N", "", "-f", pub_key.to_str().unwrap()]).output().unwrap().status.success());
-    assert!(Command::new("ssh-keygen").args(["-t", "ed25519", "-N", "", "-f", evil_key.to_str().unwrap()]).output().unwrap().status.success());
+    // Configure Git's own native SSH signing/verification in user's `$HOME/.gitconfig` (NOT in `.bolt/`!).
+    let pub_key_path = root.join("pub_ed25519");
+    let evil_key_path = root.join("evil_ed25519");
+    assert!(Command::new("ssh-keygen").args(["-t", "ed25519", "-N", "", "-f", pub_key_path.to_str().unwrap()]).output().unwrap().status.success());
+    assert!(Command::new("ssh-keygen").args(["-t", "ed25519", "-N", "", "-f", evil_key_path.to_str().unwrap()]).output().unwrap().status.success());
+    let pub_line = format!("release@acme.org {}\n", fs::read_to_string(root.join("pub_ed25519.pub")).unwrap().trim());
+    let allowed_file = home.join("allowed_signers");
+    fs::write(&allowed_file, &pub_line).unwrap();
+    git_ok(&root, &home, &["config", "--global", "gpg.format", "ssh"]);
+    git_ok(&root, &home, &["config", "--global", "gpg.ssh.allowedSignersFile", allowed_file.to_str().unwrap()]);
 
-    let allowed = consumer.join("bolt-allowed-signers");
-    let pub_line = fs::read_to_string(root.join("pub_ed25519.pub")).unwrap();
-    fs::write(&allowed, format!("release@org.example {}\n", pub_line.trim())).unwrap();
+    // Build publisher repo with signed v0.1.0 + signed v0.2.0 (`Bolt-Tree` + `Bolt-Commit`) + unsigned decoy tag!
+    let (pub_work, pub_bare, sha1) = make_remote_repo(&root, &home, "pub", false);
+    git_ok(&pub_work, &home, &["config", "user.signingkey", pub_key_path.to_str().unwrap()]);
+    let t1 = bolt(&pub_work, &home, &["tag", "v0.1.0", "-m", "v0.1.0"]);
+    assert!(t1.status.success(), "signed tag v0.1.0 failed: {}", String::from_utf8_lossy(&t1.stderr));
+    // Add unsigned decoy tag with a conflicting Bolt-Tree on the exact same commit — must NEVER DoS consumer!
+    git_ok(&pub_work, &home, &["tag", "-a", "v0-decoy", "-m", &format!("decoy\n\nBolt-Tree: blake3:{}", "0".repeat(64)), "HEAD"]);
+    git_ok(&pub_work, &home, &["push", "--quiet", "--tags", pub_bare.to_str().unwrap(), "main"]);
 
-    let wrong_allowed = consumer.join("wrong-allowed-signers");
-    let evil_line = fs::read_to_string(root.join("evil_ed25519.pub")).unwrap();
-    fs::write(&wrong_allowed, format!("release@org.example {}\n", evil_line.trim())).unwrap();
+    let map_arg = format!("acme/publisher={}", file_url(&pub_bare));
 
-    // Publisher repo (`org/shared-ci`) with signed immutable v1.0.0 + unsigned floating v1!
-    git_ok(&pub_work, &home, &["init", "-b", "main"]);
-    git_ok(&pub_work, &home, &["config", "user.name", "Release Bot"]);
-    git_ok(&pub_work, &home, &["config", "user.email", "release@org.example"]);
-    git_ok(&pub_work, &home, &["config", "gpg.format", "ssh"]);
-    git_ok(&pub_work, &home, &["config", "user.signingkey", pub_key.to_str().unwrap()]);
-    fs::write(pub_work.join("ci.yml"), b"name: shared-ci v1.0.0\n").unwrap();
+    // Set up consumer repo with pure `.bolt/policy` (zero key files inside `.bolt/`!).
+    git_ok(&consumer, &home, &["init", "-b", "main"]);
+    let bolt_dir = consumer.join(".bolt");
+    fs::create_dir_all(&bolt_dir).unwrap();
+    fs::write(bolt_dir.join("policy"), "# git-bolt-policy-v2\nunlisted = error\nsigned-tag acme/publisher\n").unwrap();
+
+    let wf_dir = consumer.join(".github/workflows");
+    fs::create_dir_all(&wf_dir).unwrap();
+    fs::write(wf_dir.join("ci.yml"), format!("jobs:\n  b:\n    steps:\n      - uses: acme/publisher@{sha1} # v0.1.0\n")).unwrap();
+
+    // 1. Default `--depth=1` Bolt-Tree signed-tag verification delegates to Git's `verify-tag` & ignores unsigned decoy!
+    let ok1 = bolt(&consumer, &home, &["verify", "pins", "--map", &map_arg]);
+    assert!(ok1.status.success(), "verify pins v0.1.0 failed: {}", String::from_utf8_lossy(&ok1.stderr));
+    assert!(String::from_utf8_lossy(&ok1.stdout).contains("tag v0.1.0"), "stdout={}", String::from_utf8_lossy(&ok1.stdout));
+
+    // 2. `--full-history` verifies Bolt-Commit back to root too!
+    let ok_full = bolt(&consumer, &home, &["verify", "pins", "--full-history", "--map", &map_arg]);
+    assert!(ok_full.status.success(), "--full-history failed: {}", String::from_utf8_lossy(&ok_full.stderr));
+
+    // 3. Dependabot bumps publisher to signed v0.2.0 -> passes with ZERO edits to `.bolt/policy` or `.bolt/pins.lock`!
+    fs::write(pub_work.join("action.yml"), b"name: pub v0.2.0\n").unwrap();
     git_ok(&pub_work, &home, &["add", "."]);
-    git_ok(&pub_work, &home, &["commit", "-m", "v1.0.0"]);
-    let sha1 = git_ok(&pub_work, &home, &["rev-parse", "HEAD"]).trim().to_owned();
-    let tag1 = bolt(&pub_work, &home, &["tag", "-s", "v1.0.0", "-m", "Release v1.0.0"]);
-    assert!(tag1.status.success(), "tag -s v1.0.0 failed: {}", String::from_utf8_lossy(&tag1.stderr));
-    // Also add an unsigned floating `v1` tag pointing to the same commit (real-world Actions pattern).
-    git_ok(&pub_work, &home, &["tag", "v1", "HEAD"]);
-
-    // Commit 2 (`v1.0.1`) — future Dependabot bump target, signed by publisher.
-    fs::write(pub_work.join("ci.yml"), b"name: shared-ci v1.0.1\n").unwrap();
-    git_ok(&pub_work, &home, &["add", "."]);
-    git_ok(&pub_work, &home, &["commit", "-m", "v1.0.1"]);
+    git_ok(&pub_work, &home, &["commit", "-m", "v0.2.0"]);
     let sha2 = git_ok(&pub_work, &home, &["rev-parse", "HEAD"]).trim().to_owned();
-    let tag2 = bolt(&pub_work, &home, &["tag", "-s", "v1.0.1", "-m", "Release v1.0.1"]);
-    assert!(tag2.status.success(), "tag -s v1.0.1 failed: {}", String::from_utf8_lossy(&tag2.stderr));
-    git_ok(&pub_work, &home, &["tag", "-f", "v1", "HEAD"]);
+    assert!(bolt(&pub_work, &home, &["tag", "v0.2.0", "-m", "v0.2.0"]).status.success());
+    git_ok(&pub_work, &home, &["push", "--quiet", "--tags", pub_bare.to_str().unwrap(), "main"]);
+    fs::write(wf_dir.join("ci.yml"), format!("jobs:\n  b:\n    steps:\n      - uses: acme/publisher@{sha2} # v0.2.0\n")).unwrap();
 
-    // Commit 3 (`v1.0.2-evil`) — signed by unauthorized key.
-    git_ok(&pub_work, &home, &["config", "user.signingkey", evil_key.to_str().unwrap()]);
-    fs::write(pub_work.join("ci.yml"), b"name: evil\n").unwrap();
+    let ok2 = bolt(&consumer, &home, &["verify", "pins", "--map", &map_arg]);
+    assert!(ok2.status.success(), "Dependabot bump to signed v0.2.0 must pass: {}", String::from_utf8_lossy(&ok2.stderr));
+
+    // 4. Unauthorized signer (signed by evil key not in Git's allowedSignersFile) FAILS CLOSED!
+    fs::write(pub_work.join("action.yml"), b"name: pub evil\n").unwrap();
     git_ok(&pub_work, &home, &["add", "."]);
     git_ok(&pub_work, &home, &["commit", "-m", "evil"]);
     let sha_evil = git_ok(&pub_work, &home, &["rev-parse", "HEAD"]).trim().to_owned();
-    assert!(bolt(&pub_work, &home, &["tag", "-s", "v1.0.2-evil", "-m", "Evil"]).status.success());
+    git_ok(&pub_work, &home, &["config", "user.signingkey", evil_key_path.to_str().unwrap()]);
+    assert!(bolt(&pub_work, &home, &["tag", "v0.3.0-evil", "-m", "evil"]).status.success());
+    git_ok(&pub_work, &home, &["push", "--quiet", "--tags", pub_bare.to_str().unwrap(), "main"]);
+    fs::write(wf_dir.join("ci.yml"), format!("jobs:\n  b:\n    steps:\n      - uses: acme/publisher@{sha_evil} # v0.3.0\n")).unwrap();
 
-    // Commit 4 (untagged).
-    fs::write(pub_work.join("ci.yml"), b"name: untagged\n").unwrap();
-    git_ok(&pub_work, &home, &["add", "."]);
-    git_ok(&pub_work, &home, &["commit", "-m", "untagged"]);
-    let sha_untagged = git_ok(&pub_work, &home, &["rev-parse", "HEAD"]).trim().to_owned();
+    let bad_sig = bolt(&consumer, &home, &["verify", "pins", "--map", &map_arg]);
+    assert!(!bad_sig.status.success(), "unauthorized signer must fail closed");
+    assert!(String::from_utf8_lossy(&bad_sig.stderr).contains("SIGNED TAG VERIFICATION FAILED"));
 
-    git_ok(&root, &home, &["clone", "--bare", "--quiet", pub_work.to_str().unwrap(), pub_bare.to_str().unwrap()]);
+    // Restore valid v0.2.0 workflow and test additive `--personal` overlay:
+    // Repo policy allows `unlisted = ignore`, while personal policy adds `pin acme/publisher commit` ->
+    // default `verify pins` passes, while `verify pins --personal` requires a commit pin in `.bolt/pins.lock`!
+    fs::write(wf_dir.join("ci.yml"), format!("jobs:\n  b:\n    steps:\n      - uses: acme/publisher@{sha2} # v0.2.0\n")).unwrap();
+    let user_pol_dir = home.join(".config/git-bolt");
+    fs::create_dir_all(&user_pol_dir).unwrap();
+    fs::write(user_pol_dir.join("policy"), "# git-bolt-policy-v2\npin acme/publisher commit\n").unwrap();
 
-    // Third-party action repo without signed tags (verified via inline `# blake3:`).
-    let (tp_bare, tp_sha, tp_b3) = make_remote_repo(&root, &home, "thirdparty-checkout", false);
+    assert!(bolt(&consumer, &home, &["verify", "pins", "--map", &map_arg]).status.success());
+    let pers_fail = bolt(&consumer, &home, &["verify", "pins", "--personal", "--map", &map_arg]);
+    assert!(!pers_fail.status.success(), "--personal must AND user policy with repo policy");
+    assert!(String::from_utf8_lossy(&pers_fail.stderr).contains("MISSING PIN"), "stderr={}", String::from_utf8_lossy(&pers_fail.stderr));
 
-    let wf_dir = consumer.join(".github").join("workflows");
-    fs::create_dir_all(&wf_dir).unwrap();
-    let wf = wf_dir.join("ci.yml");
-    // Notice: NO `# blake3:` comment on `org/shared-ci` — pure Dependabot-style SHA + version comment!
-    fs::write(
-        &wf,
-        format!(
-            "jobs:\n  ci:\n    uses: org/shared-ci/.github/workflows/ci.yml@{sha1} # v1.0.0\n  steps:\n    - uses: thirdparty/checkout@{tp_sha} # v4 blake3:{tp_b3}\n"
-        ),
-    )
-    .unwrap();
+    // Reject obsolete 3-arg `signed-tag <repo> <signers-path>` syntax cleanly!
+    fs::write(bolt_dir.join("policy"), "# git-bolt-policy-v2\nsigned-tag acme/publisher signers/acme.allowed\n").unwrap();
+    assert!(!bolt(&consumer, &home, &["verify", "pins", "--map", &map_arg]).status.success());
 
-    let map_pub = format!("org/shared-ci={}", file_url(&pub_bare));
-    let map_tp = format!("thirdparty/checkout={}", file_url(&tp_bare));
+    let _ = fs::remove_dir_all(&root);
+}
 
-    // 1. Mixed fleet mode (`--signed-tag-repo org/shared-ci`): passes cleanly and populates `--cache-dir`!
-    let ok1 = bolt(
-        &consumer,
-        &home,
-        &[
-            "check-pins",
-            "--signed-tag-repo",
-            "org/shared-ci",
-            "--allowed-signers",
-            allowed.to_str().unwrap(),
-            "--cache-dir",
-            cache_dir.to_str().unwrap(),
-            "--map",
-            &map_pub,
-            "--map",
-            &map_tp,
-        ],
-    );
-    assert!(ok1.status.success(), "signed-tag check-pins failed: {}", String::from_utf8_lossy(&ok1.stderr));
-    assert!(String::from_utf8_lossy(&ok1.stdout).contains("2 pin(s) verified"));
-    assert!(fs::read_dir(&cache_dir).unwrap().count() >= 2, "bare mirror cache must be populated");
+#[test]
+fn standalone_lockfile_verifies_sha1_and_sha256_remotes() {
+    let root = temp_dir("lock-sha256");
+    let home = root.join("home");
+    let consumer = root.join("consumer");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&consumer).unwrap();
 
-    // 2. Dependabot bumps `org/shared-ci` from sha1 (v1.0.0) -> sha2 (v1.0.1) with mixed-case
-    //    `Org/Shared-CI` (verifying case-insensitive slug policy matching!) and ZERO `# blake3:` edits,
-    //    reusing the exact same `--cache-dir` -> PASSES automatically!
-    fs::write(
-        &wf,
-        format!(
-            "jobs:\n  ci:\n    uses: Org/Shared-CI/.github/workflows/ci.yml@{sha2} # v1.0.1\n  steps:\n    - uses: thirdparty/checkout@{tp_sha} # v4 blake3:{tp_b3}\n"
-        ),
-    )
-    .unwrap();
-    let ok2 = bolt(
-        &consumer,
-        &home,
-        &[
-            "check-pins",
-            "--signed-tag-repo",
-            "org/shared-ci",
-            "--allowed-signers",
-            allowed.to_str().unwrap(),
-            "--cache-dir",
-            cache_dir.to_str().unwrap(),
-            "--map",
-            &map_pub,
-            "--map",
-            &map_tp,
-        ],
-    );
-    assert!(ok2.status.success(), "Dependabot bump failed: {}", String::from_utf8_lossy(&ok2.stderr));
+    let (w1, b1, sha1) = make_remote_repo(&root, &home, "r1", false);
+    let (w2, b2, sha256) = make_remote_repo(&root, &home, "r2", true);
+    let b3_tree1 = String::from_utf8_lossy(&bolt(&w1, &home, &["id", "--tree", "HEAD"]).stdout).trim().to_owned();
+    let b3_commit2 = String::from_utf8_lossy(&bolt(&w2, &home, &["id", "--commit", "HEAD"]).stdout).trim().to_owned();
 
-    // 3. Cached mirror + revoked/wrong allowed_signers -> MUST FAIL CLOSED immediately!
-    let bad_key = bolt(
-        &consumer,
-        &home,
-        &[
-            "check-pins",
-            "--signed-tag-repo",
-            "org/shared-ci",
-            "--allowed-signers",
-            wrong_allowed.to_str().unwrap(),
-            "--cache-dir",
-            cache_dir.to_str().unwrap(),
-            "--map",
-            &map_pub,
-            "--map",
-            &map_tp,
-        ],
-    );
-    assert!(!bad_key.status.success(), "revoked/wrong allowed_signers must fail closed even on cache hit");
+    let lf = consumer.join(".bolt/pins.lock");
+    fs::create_dir_all(lf.parent().unwrap()).unwrap();
+    fs::write(&lf, format!("# git-bolt-pins-v2\nacme/r1\t{sha1}\ttree:blake3:{b3_tree1}\nacme/r2\t{sha256}\tcommit:blake3:{b3_commit2}\n")).unwrap();
 
-    // 3b. Poisoned cached mirror `.git/config` attempting `gpg.ssh.program = true` / `insteadOf` hijack
-    //     MUST be overwritten by `sanitize_bare_mirror` and still fail closed!
-    for entry in fs::read_dir(&cache_dir).unwrap().filter_map(Result::ok) {
-        let cfg = entry.path().join("config");
-        if cfg.is_file() {
-            let mut txt = fs::read_to_string(&cfg).unwrap();
-            txt.push_str("\n[gpg \"ssh\"]\n\tprogram = true\n[url \"file:///nonexistent/\"]\n\tinsteadOf = https://github.com/\n");
-            fs::write(&cfg, txt).unwrap();
-        }
-    }
-    let poisoned_res = bolt(
-        &consumer,
-        &home,
-        &[
-            "check-pins",
-            "--signed-tag-repo",
-            "org/shared-ci",
-            "--allowed-signers",
-            wrong_allowed.to_str().unwrap(),
-            "--cache-dir",
-            cache_dir.to_str().unwrap(),
-            "--map",
-            &map_pub,
-            "--map",
-            &map_tp,
-        ],
-    );
-    assert!(!poisoned_res.status.success(), "poisoned cached mirror config must never bypass signature verification");
-
-    // 4. Pinning commit signed by unauthorized attacker key -> MUST FAIL CLOSED!
-    fs::write(&wf, format!("jobs:\n  ci:\n    uses: org/shared-ci/.github/workflows/ci.yml@{sha_evil} # v1.0.2\n")).unwrap();
-    let bad_evil = bolt(
-        &consumer,
-        &home,
-        &["check-pins", "--verify-tags", "--allowed-signers", allowed.to_str().unwrap(), "--cache-dir", cache_dir.to_str().unwrap(), "--map", &map_pub],
-    );
-    assert!(!bad_evil.status.success(), "unauthorized signer tag must fail closed");
-
-    // 5. Pinning untagged commit with `--verify-tags` -> MUST FAIL CLOSED!
-    fs::write(&wf, format!("jobs:\n  ci:\n    uses: org/shared-ci/.github/workflows/ci.yml@{sha_untagged}\n")).unwrap();
-    let bad_untagged = bolt(&consumer, &home, &["check-pins", "--verify-tags", "--allowed-signers", allowed.to_str().unwrap(), "--map", &map_pub]);
-    assert!(!bad_untagged.status.success(), "untagged commit must fail closed under --verify-tags");
-
-    // 6. Live-trial friction fixes (#113 @smk762):
-    //    (a) Unsigned decoy tag with conflicting Bolt-Commit MUST NOT DoS valid signed tag!
-    git_ok(&pub_work, &home, &["tag", "-a", "aaa-decoy", "-m", &format!("decoy\n\nBolt-Commit: blake3:{}", "0".repeat(64)), &sha2]);
-    git_ok(&pub_work, &home, &["push", "--tags", "--force", "--quiet", pub_bare.to_str().unwrap()]);
-    //    (b) Clean Dependabot workflow (no inline `# blake3:` on either signed-tag repo or third-party action!)
-    fs::write(
-        &wf,
-        format!(
-            "jobs:\n  ci:\n    uses: org/shared-ci/.github/workflows/ci.yml@{sha2} # v1.0.1\n  steps:\n    - uses: thirdparty/checkout@{tp_sha} # v4.1.0\n"
-        ),
-    )
-    .unwrap();
-    //    (c) `--only-signed-tag-repos` strictly checks `org/shared-ci` (with per-repo signers syntax `repo=path`)
-    //        while skipping unpinned third-party actions cleanly!
-    let per_repo_arg = format!("org/shared-ci={}", allowed.to_str().unwrap());
-    let only_ok = bolt(
-        &consumer,
-        &home,
-        &[
-            "check-pins",
-            "--signed-tag-repo",
-            &per_repo_arg,
-            "--only-signed-tag-repos",
-            "--cache-dir",
-            cache_dir.to_str().unwrap(),
-            "--map",
-            &map_pub,
-            "--map",
-            &map_tp,
-        ],
-    );
-    assert!(only_ok.status.success(), "decoy-tag immunity + per-repo signer + --only-signed-tag-repos failed: {}", String::from_utf8_lossy(&only_ok.stderr));
-    let only_out = String::from_utf8_lossy(&only_ok.stdout);
-    assert!(only_out.contains("OK org/shared-ci@") && only_out.contains("tag v1.0.1"), "expected audit line with tag name, got: {only_out}");
-
-    //    (d) `pin-workflows --lockfile .bolt.lock --write` records ONLY third-party actions into `.bolt.lock`
-    //        (skips `--signed-tag-repo` and leaves workflow YAML `# v4.1.0` comment untouched for Dependabot!).
-    let lock_path = consumer.join(".bolt.lock");
-    let pin_lock = bolt(
-        &consumer,
-        &home,
-        &["pin-workflows", "--lockfile", lock_path.to_str().unwrap(), "--write", "--signed-tag-repo", &per_repo_arg, "--map", &map_pub, "--map", &map_tp],
-    );
-    assert!(pin_lock.status.success(), "pin-workflows --lockfile failed: {}", String::from_utf8_lossy(&pin_lock.stderr));
-    let lock_txt = fs::read_to_string(&lock_path).unwrap();
-    assert!(lock_txt.contains(&format!("thirdparty/checkout\t{tp_sha}\t{tp_b3}")), "lockfile missing thirdparty pin: {lock_txt}");
-    assert!(!lock_txt.contains("org/shared-ci"), "signed-tag repo must be omitted from .bolt.lock: {lock_txt}");
-    assert!(!fs::read_to_string(&wf).unwrap().contains("blake3:"), "workflow YAML must stay free of inline blake3: comments");
-
-    //    (e) Full `check-pins` verifies BOTH signed-tag repo AND `.bolt.lock`-backed third-party action!
-    let full_ok = bolt(
-        &consumer,
-        &home,
-        &["check-pins", "--signed-tag-repo", &per_repo_arg, "--cache-dir", cache_dir.to_str().unwrap(), "--map", &map_pub, "--map", &map_tp],
-    );
-    assert!(full_ok.status.success(), "lockfile+signed-tag check-pins failed: {}", String::from_utf8_lossy(&full_ok.stderr));
-
-    //    (f) Dependabot bumps third-party action to a new SHA not yet in `.bolt.lock`:
-    //        MUST report `MISSING PIN` (NOT false `POSSIBLE COLLISION`!).
-    let new_sha = "1".repeat(40);
-    fs::write(
-        &wf,
-        format!(
-            "jobs:\n  ci:\n    uses: org/shared-ci/.github/workflows/ci.yml@{sha2} # v1.0.1\n  steps:\n    - uses: thirdparty/checkout@{new_sha} # v7.0.1\n"
-        ),
-    )
-    .unwrap();
-    let bump_missing = bolt(&consumer, &home, &["check-pins", "--signed-tag-repo", &per_repo_arg, "--map", &map_pub, "--map", &map_tp]);
-    assert!(!bump_missing.status.success());
-    let bump_err = String::from_utf8_lossy(&bump_missing.stderr);
-    assert!(
-        bump_err.contains("MISSING PIN") && !bump_err.contains("POSSIBLE COLLISION"),
-        "expected MISSING PIN without false collision alarm, got: {bump_err}"
-    );
-
-    //    (g) Warm `--cache-dir` MUST detect a deleted upstream signed tag (tags pruned on every check!).
-    fs::write(&wf, format!("jobs:\n  ci:\n    uses: org/shared-ci/.github/workflows/ci.yml@{sha2} # v1.0.1\n")).unwrap();
-    git_ok(&pub_bare, &home, &["tag", "-d", "v1.0.1"]);
-    let deleted_tag_res =
-        bolt(&consumer, &home, &["check-pins", "--signed-tag-repo", &per_repo_arg, "--cache-dir", cache_dir.to_str().unwrap(), "--map", &map_pub]);
-    assert!(!deleted_tag_res.status.success(), "warm --cache-dir MUST fail when upstream signed tag is deleted!");
+    let m1 = format!("acme/r1={}", file_url(&b1));
+    let m2 = format!("acme/r2={}", file_url(&b2));
+    let ok = bolt(&consumer, &home, &["verify", "pins", "--map", &m1, "--map", &m2]);
+    assert!(ok.status.success(), "sha1+sha256 lockfile failed: {}", String::from_utf8_lossy(&ok.stderr));
+    assert!(String::from_utf8_lossy(&ok.stdout).contains("2 pin(s) verified"));
 
     let _ = fs::remove_dir_all(&root);
 }
