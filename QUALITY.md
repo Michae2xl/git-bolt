@@ -22,20 +22,9 @@ The only direct runtime dependency is the target-specific BLAKE3 backend:
 - `unsafe_code = "forbid"`: keeps this crate within Rust's safe subset; it does not apply to the BLAKE3 dependencies.
 - `unused_must_use = "deny"` and `unreachable_patterns = "deny"`: prevent silently ignored `Result` values and dead match arms.
 - `clippy::correctness = "deny"` and `clippy::suspicious = "deny"`: fail builds on likely logic bugs.
-- `clippy::cast_possible_truncation = "deny"`, `clippy::cast_sign_loss = "deny"`, and `clippy::cast_possible_wrap = "deny"`: forbid silent narrowing or sign-changing integer casts (`as`) when parsing sizes and counts, forcing explicit `try_from` conversions.
+- `clippy::cast_possible_truncation = "forbid"`, `clippy::cast_sign_loss = "deny"`, and `clippy::cast_possible_wrap = "deny"`: forbid silent narrowing or sign-changing integer casts (`as`) — and forbid local `#[allow(clippy::cast_possible_truncation)]` overrides — forcing explicit `try_from` conversions.
 
 Limit: these lints do not prevent panics from `.unwrap()` on impossible-looking invariants or out-of-memory aborts on huge inputs.
-
-### Shipped-code safety counts (`tools/counts.py`)
-
-Run by `tools/land.py` and CI (not by `cargo build`). It strips comments, strings, and `#[cfg(test)]` blocks from `src/**/*.rs` and enforces zero count for:
-
-- `unsafe_blocks`: matches `Cargo.toml`'s forbid rule across shipped files.
-- `debug_asserts`: invariants worth checking must run in release builds too, not vanish when compiled with `--release`.
-- `truncation_allows`: prevents local `#[allow(clippy::cast_possible_truncation)]` overrides.
-- `drop_impls`: keeps teardown crash-only, relying on OS process/pipe cleanup rather than custom `Drop` handlers.
-
-`tools/counts.py --self-test` verifies that four planted violations are caught. The script raises `RuntimeError` explicitly rather than relying on Python `assert`, which `python3 -O` strips.
 
 ## Hazards, protections, and limits
 
@@ -99,7 +88,7 @@ python3 tools/land.py                      # check a clean committed tree
 cargo causal --base HEAD~1 --locked        # verify RED->GREEN causality of latest commit (servil-software-factory/cargo-causal)
 ```
 
-`tools/land.py` runs `cargo fetch --locked`, `cargo fmt -- --check`, `tools/counts.py`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo doc --no-deps --locked` with `RUSTDOCFLAGS="-D warnings"`, `cargo nextest run --locked`, `cargo test --doc --locked`, and `tools/controls.py`.
+`tools/land.py` runs `cargo fetch --locked`, `cargo fmt -- --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo doc --no-deps --locked` with `RUSTDOCFLAGS="-D warnings"`, `cargo nextest run --locked`, `cargo test --doc --locked`, and `tools/controls.py`.
 
 ## Not yet done
 

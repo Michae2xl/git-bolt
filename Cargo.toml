@@ -35,6 +35,6 @@ unreachable_patterns = "deny"
 [lints.clippy]
 correctness = { level = "deny", priority = -1 }
 suspicious = { level = "deny", priority = -1 }
-cast_possible_truncation = "deny"
+cast_possible_truncation = "forbid"
 cast_sign_loss = "deny"
 cast_possible_wrap = "deny"

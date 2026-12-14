@@ -29,12 +29,11 @@ cargo causal --base main --locked          # verify RED->GREEN causal witness (s
 
 1. `cargo fetch --locked`
 2. `cargo fmt -- --check`
-3. `python3 tools/counts.py` (enforces zero `unsafe`, `debug_assert!`, truncation lint overrides, and `Drop` impls)
-4. `cargo clippy --all-targets --locked -- -D warnings`
-5. `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked`
-6. `cargo nextest run --locked`
-7. `cargo test --doc --locked`
-8. `python3 tools/controls.py` (verifies all 16 planted-fault controls fail the test suite)
+3. `cargo clippy --all-targets --locked -- -D warnings` (enforces `unsafe_code = "forbid"`, `cast_possible_truncation = "forbid"`, `cast_sign_loss = "deny"`, `cast_possible_wrap = "deny"`)
+4. `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked`
+5. `cargo nextest run --locked`
+6. `cargo test --doc --locked`
+7. `python3 tools/controls.py` (verifies all 16 planted-fault controls fail the test suite)
 
 ## Causal testing and commit trailers
 

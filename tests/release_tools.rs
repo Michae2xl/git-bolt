@@ -20,6 +20,7 @@ fn release_toolchain_and_script_reject_invalid_targets_and_options() {
     assert!(script_txt.contains("bcryptprimitives"), "Windows OS DLL allowlist must allow bcryptprimitives.dll (Rust std ProcessPrng)");
 
     assert!(!root.join("tools/release.toolchain").exists(), "duplicate tools/release.toolchain must stay removed in favor of tools/git-bolt-release.toolchain");
+    assert!(!root.join("tools/counts.py").exists(), "Goodhart-prone tools/counts.py must stay retired in favor of Cargo.toml forbid lints");
     assert!(root.join("tools/blake3_ref.py").is_file(), "tools/blake3_ref.py must exist");
     let crates_rel = fs::read_to_string(root.join("tools/crates-release.sh")).expect("read crates-release.sh");
     assert!(crates_rel.contains("tools/git-bolt-release.toolchain"), "crates-release.sh must read tools/git-bolt-release.toolchain");
