@@ -1,7 +1,7 @@
 # Proposal: Zero-Mutation `git-bolt` ("Anchors & Notebook")
 
-> **Status: Proposed design for feedback (not yet implemented).**
-> We wrote this after listening closely to everyone who considered `git-bolt 1.x` and decided not to install it yet. Tell us what works for you and what is still missing — open an issue or comment on [`#113`](https://github.com/servil-software-factory/git-bolt/issues/113).
+> **Status: Implemented as the `git-bolt v2.0` default on `main`.**
+> We wrote this design after listening closely to everyone who considered `git-bolt 1.x` and decided not to install it yet. Feedback and edge-case reports remain welcome on [`#113`](https://github.com/servil-software-factory/git-bolt/issues/113) or new issues.
 
 ## The Headline Change
 
@@ -68,7 +68,7 @@ With `git bolt tag -s v1.4.0`:
   *(Optionally also in the tag name as `v1.4.0+blake3-<64-hex>` via `--digest-name`; plain SemVer/Go/Actions tag names like `v1.4.0` keep working everywhere.)*
 - Your GPG, SSH, or YubiKey signs the tag object (name + message + `Bolt-Commit`) in **one tap**.
 - **One signed tag protects every plain commit below it** — whether created on GitHub's web UI, Squash, Rebase-and-merge, Merge Queue, bots, cloud coding agents, or old Git.
-- Verifying with `git bolt check v1.4.0 --verify-sig` checks the cryptographic tag signature, confirms the tag ref name matches the signed `tag` line inside the tag object, and recomputes `b3_commit` over every file, folder, and ancestor commit back to root.
+- Verifying with `git bolt tag --verify v1.4.0 --verify-sig` checks the cryptographic tag signature, confirms the tag ref name matches the signed `tag` line inside the tag object, and recomputes `b3_commit` over every file, folder, and ancestor commit back to root.
 
 #### 2. Inline `# blake3:<64-hex>` & `.bolt.lock` Pin Verification (`git bolt check-pins`) — for GitHub Actions `uses:` pins, submodules & external repos
 Teams already paste 40-character SHA-1 pins into `.github/workflows/*.yml`, `.gitmodules`, and manifests. With `git bolt pin-workflows --write`, you record the canonical BLAKE3 hash right beside the SHA-1:

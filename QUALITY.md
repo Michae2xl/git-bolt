@@ -1,19 +1,16 @@
 # Quality
 
-> Status: **Official 1.1** (Servil Software Factory). Audited by repeated cross-family AI audit rounds (including a 7-run three-family audit and a fresh two-family 1.1.0 release-candidate delta audit) and Lean 4 DAG proofs of the canonical core; no human security audit yet. See [README.md](README.md).
+> Status: **v2.0 candidate ("Anchors & Notebook")** (Servil Software Factory). Audited by repeated cross-family AI audit rounds (including dedicated Round 1 Security & Correctness Audits and Round 2 Simplicity, Consistency & Elegance Audits on v2.0) and Lean 4 DAG proofs of the canonical core; an independent human security review has not yet been performed. See [README.md](README.md).
 
 Following the Servil Software Factory manual, every protection layer below is stated beside what remains outside it.
 
 ## Dependencies and codebase size
 
-`git-bolt` ships about 6,030 lines of Rust across eight focused modules: `hex.rs`, `canonical.rs`, `git.rs`, `cache.rs`, `sign.rs`, `chain.rs`, `hooks.rs`, and `main.rs`.
+`git-bolt` ships focused, `#![forbid(unsafe_code)]` Rust modules (`hex.rs`, `canonical.rs`, `git.rs`, `cache.rs`, `sign.rs`, `chain/`, `hooks.rs`, `notebook.rs`, `anchor.rs`, `pins.rs`, `watch.rs`, and `main.rs`) with a single direct runtime dependency:
 
-The only direct runtime dependency is the target-specific BLAKE3 backend:
+- All platforms (Linux, macOS, and Windows) use `blake3-servil-core = "=0.20.0"` with its `blake3-servil-version` dependency.
 
-- Non-Windows builds use `blake3-servil-core = "=0.14.0"` with its `blake3-servil-version` dependency.
-- Windows builds use official `blake3 = "=1.8.9"` with the `pure` feature to avoid compiling native BLAKE3 code. The Windows-only dependency graph has version-specific `cargo-vet` exemptions in `supply-chain/config.toml`.
-
-`git-bolt` links no SHA-1 library, no compression library, and no signature library.
+`git-bolt` links no SHA-1 library, no compression library, no YAML crate, and no signature library.
 
 ## Compiler and script checks
 
@@ -48,32 +45,33 @@ Limit: causal testing verifies that every fix has a real failing witness and sur
 
 ## Planted-fault controls (`tools/controls.py`)
 
-`tools/controls.py` copies the repository to a temporary directory, disables one check at a time, and requires `cargo nextest run --locked` to fail (exit code 100 with a failing test) for each of the 16 planted faults:
+`tools/controls.py` copies the repository to a temporary directory, disables one check at a time, and requires `cargo nextest run --locked` to fail (exit code 100 with a failing test) for each of the 19 planted faults:
 
-1. `skip_bolt_tree_compare` (`src/chain.rs`) — disables `bolt-tree` mismatch check.
-2. `skip_bolt_parent_compare` (`src/chain.rs`) — disables `bolt-parent` mismatch check.
+1. `skip_bolt_tree_compare` (`src/chain/verify.rs`) — disables `bolt-tree` mismatch check.
+2. `skip_bolt_parent_compare` (`src/chain/verify.rs`) — disables `bolt-parent` mismatch check.
 3. `ignore_missing_error_policy` (`src/hooks.rs`) — ignores `bolt.missing = error`.
 4. `ignore_malformed_ref_tx_line` (`src/hooks.rs`) — skips malformed `reference-transaction` stdin lines.
-5. `disable_no_shallow_enforcement` (`src/chain.rs`) — ignores `--no-shallow` in `git bolt check`.
+5. `disable_no_shallow_enforcement` (`src/chain/verify.rs`) — ignores `--no-shallow` in `git bolt check`.
 6. `allow_conflicting_expect_pin` (`src/hooks.rs`) — lets `--expect` silently override a conflicting `+blake3-` refname pin.
 7. `ignore_cache_checksum_check` (`src/cache.rs`) — bypasses the BLAKE3 integrity checksum on `.git/bolt-cache`.
 8. `skip_ssh_pubkey_match` (`src/sign.rs`) — disables SSH signer public-key equality check on re-sign.
 9. `skip_gpg_like_signer_match` (`src/sign.rs`) — disables OpenPGP/X.509 verified `VALIDSIG` fingerprint equality check on re-sign.
 10. `skip_orig_ssh_sig_verify` (`src/sign.rs`) — disables cryptographic verification of the original SSH signature before re-signing.
-11. `skip_tip_digest_compare` (`src/chain.rs`) — disables tip-pin expected BLAKE3 digest comparison.
-12. `skip_unmatched_gitlink_reject` (`src/chain.rs`) — disables `C4` unmatched `bolt-gitlink` header rejection.
+11. `skip_tip_digest_compare` (`src/chain/verify.rs`) — disables tip-pin expected BLAKE3 digest comparison.
+12. `skip_unmatched_gitlink_reject` (`src/chain/verify.rs`) — disables `C4` unmatched `bolt-gitlink` header rejection.
 13. `skip_dup_tree_entry_reject` (`src/canonical.rs`) — disables duplicate tree entry name rejection.
-14. `skip_tag_type_check` (`src/chain.rs`) — disables annotated tag declared-vs-actual target type validation.
-15. `skip_dup_bolt_tree_reject` (`src/chain.rs`) — disables duplicate `bolt-tree blake3` header rejection.
+14. `skip_tag_type_check` (`src/chain/verify.rs`) — disables annotated tag declared-vs-actual target type validation.
+15. `skip_dup_bolt_tree_reject` (`src/chain/verify.rs`) — disables duplicate `bolt-tree blake3` header rejection.
 16. `ignore_git_dir_in_ref_tx` (`src/hooks.rs`) — ignores Git's explicit `GIT_DIR` when invoked during `git clone` from a non-Git directory.
+17. `skip_notebook_collision_reject` (`src/notebook.rs`) — disables notebook collision rejection when a previously seen `(kind, git_oid)` reappears with a different BLAKE3 digest.
+18. `skip_anchor_tag_digest_check` (`src/anchor.rs`) — disables `Bolt-Commit: blake3:<64-hex>` digest verification on anchored tags.
+19. `skip_pin_mismatch_reject` (`src/pins.rs`) — disables `# blake3:<64-hex>` / `.bolt.lock` pin mismatch rejection in `git bolt check-pins`.
 
-Limit: these 16 controls confirm that the core verification and signing checks are exercised by integration tests; they do not cover every branch in the codebase.
+Limit: these 19 controls confirm that the core verification, signing, notebook, anchor-tag, and pin checks are exercised by integration tests; they do not cover every branch in the codebase.
 
 ## Tested platforms and CI
 
-- Local development: macOS on Apple Silicon (`Darwin arm64`), Git 2.56.1.
-- CI (`.github/workflows/ci.yml`): GitHub Actions `ubuntu-24.04` (full `tools/land.py`, including planted-fault `tools/controls.py`, Lean proofs, package check, and hash-pinned `cargo-causal` on PRs) and `macos-15` (`tools/land.py --skip-controls`: native build, nextest, and clean-`$HOME` real-user smoke suite), alongside the org-level `git-bolt` required workflow enforcing strict BLAKE3 commitments on PR commits.
-- Windows: untested.
+- CI (`.github/workflows/ci.yml`): GitHub Actions `ubuntu-24.04` (full `tools/land.py`, including 19 planted-fault `tools/controls.py`, Lean proofs, package check, and hash-pinned `cargo-causal` on PRs), `macos-15` (native build, `nextest`, and clean-`$HOME` real-user smoke suite), and `windows-latest` (`nextest` + locked install), alongside `cargo-deny`/`cargo-vet` and the org-level `git-bolt` required workflow enforcing strict BLAKE3 commitments on PR commits.
 
 ## Reproducing checks locally
 
