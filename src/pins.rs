@@ -70,11 +70,15 @@ pub struct PinOptions {
     pub github_base: String,
     pub remote_map: BTreeMap<String, String>,
     pub allow_unpinned: bool,
+    /// Allow non-HTTPS schemes (`file://`, `http://`, `ssh://`) inside `.bolt.lock`
+    /// (default `false` to prevent SSRF / local-file fetches from untrusted PR lockfiles;
+    /// operator-supplied `--map` entries always remain allowed).
+    pub allow_unsafe_remotes: bool,
 }
 
 impl Default for PinOptions {
     fn default() -> Self {
-        Self { github_base: DEFAULT_GITHUB_BASE.to_owned(), remote_map: BTreeMap::new(), allow_unpinned: false }
+        Self { github_base: DEFAULT_GITHUB_BASE.to_owned(), remote_map: BTreeMap::new(), allow_unpinned: false, allow_unsafe_remotes: false }
     }
 }
 
@@ -92,18 +96,24 @@ pub fn is_valid_repo_segment(seg: &str) -> bool {
     !seg.is_empty() && seg != "." && seg != ".." && !seg.starts_with('-') && seg.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
-fn validate_remote_spec(spec: &str) -> Result<(), String> {
+fn validate_remote_spec(spec: &str, allow_unsafe_remotes: bool) -> Result<(), String> {
     if spec.is_empty() || spec.starts_with('-') || spec.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
         return Err(format!("invalid remote repository specifier {:?}", sanitize_for_tty(spec)));
     }
-    if spec.starts_with("https://") || spec.starts_with("http://") || spec.starts_with("file://") || spec.starts_with("ssh://") {
+    if spec.starts_with("https://") {
         return Ok(());
+    }
+    if spec.starts_with("http://") || spec.starts_with("file://") || spec.starts_with("ssh://") {
+        if allow_unsafe_remotes {
+            return Ok(());
+        }
+        return Err(format!("refusing non-HTTPS remote specifier {:?} (pass --allow-local-remotes or --map to opt in)", sanitize_for_tty(spec)));
     }
     let parts: Vec<&str> = spec.split('/').collect();
     if parts.len() == 2 && is_valid_repo_segment(parts[0]) && is_valid_repo_segment(parts[1]) {
         return Ok(());
     }
-    Err(format!("unsupported remote repository specifier {:?} (expected `owner/repo` or URL)", sanitize_for_tty(spec)))
+    Err(format!("unsupported remote repository specifier {:?} (expected `owner/repo` or `https://...`)", sanitize_for_tty(spec)))
 }
 
 fn parse_oid_auto(raw: &str) -> Option<GitOid> {
@@ -144,18 +154,58 @@ fn split_yaml_value_and_comment(rhs: &str) -> (&str, Option<&str>) {
     (trimmed.trim(), None)
 }
 
+fn strip_yaml_comment_outside_quotes(line: &str) -> &str {
+    let mut quote: Option<u8> = None;
+    let bytes = line.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'\'' || b == b'"' {
+            quote = Some(b);
+        } else if b == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
+            return &line[..i];
+        }
+    }
+    line
+}
+
+fn detect_unsupported_uses_syntax(code_part: &str) -> Option<&'static str> {
+    if code_part.contains("\"uses\"") || code_part.contains("'uses'") {
+        return Some("quoted `uses` key is not supported; use plain `uses: owner/repo@<sha>`");
+    }
+    if code_part.contains('{') && code_part.contains("uses") && code_part.contains(':') {
+        return Some("flow-mapping `{ uses: ... }` is not supported; use standard block `uses: owner/repo@<sha>`");
+    }
+    None
+}
+
 /// Parse a single workflow YAML line for an external `uses: owner/repo[/path]@<ref>` pin.
+/// Fails closed on unsupported YAML constructs (block scalars `|`/`>`, empty multi-line
+/// `uses:`, quoted `"uses":`/`'uses':`, flow mappings `{ uses: ... }`, or YAML anchors/aliases).
 pub fn parse_workflow_uses_line(source: &Path, line_no: usize, line: &str) -> Result<Option<PinSpec>, String> {
     let trimmed = line.trim_start();
     if trimmed.is_empty() || trimmed.starts_with('#') {
         return Ok(None);
     }
+    let code_part = strip_yaml_comment_outside_quotes(trimmed);
     let after_dash = trimmed.strip_prefix('-').map_or(trimmed, str::trim_start);
-    let Some(rhs) = after_dash.strip_prefix("uses:") else {
+    let Some(rhs) = after_dash.strip_prefix("uses").and_then(|s| s.trim_start().strip_prefix(':')) else {
+        if let Some(reason) = detect_unsupported_uses_syntax(code_part) {
+            return Err(format!("{}:{line_no}: {reason}", source.display()));
+        }
         return Ok(None);
     };
     let (val, comment) = split_yaml_value_and_comment(rhs);
-    if val.is_empty() || val.starts_with("./") || val.starts_with(".\\") || val.starts_with("docker://") || val.contains("${{") {
+    if val.is_empty() || val.starts_with('|') || val.starts_with('>') || val.starts_with('&') || val.starts_with('*') {
+        return Err(format!(
+            "{}:{line_no}: multi-line, block-scalar, or anchored `uses:` syntax ({:?}) is not supported; write single-line `uses: owner/repo@<sha> # blake3:<64-hex>`",
+            source.display(),
+            sanitize_for_tty(val)
+        ));
+    }
+    if val.starts_with("./") || val.starts_with(".\\") || val.starts_with("docker://") || val.contains("${{") {
         return Ok(None);
     }
     let Some((target, git_ref)) = val.rsplit_once('@') else {
@@ -220,7 +270,7 @@ pub fn parse_lockfile(path: &Path) -> Result<Vec<PinSpec>, String> {
         if cols.next().is_some() {
             return Err(format!("{}:{lineno}: unexpected extra column", path.display()));
         }
-        validate_remote_spec(repo).map_err(|e| format!("{}:{lineno}: {e}", path.display()))?;
+        validate_remote_spec(repo, true).map_err(|e| format!("{}:{lineno}: {e}", path.display()))?;
         let oid = parse_oid_auto(oid_s)
             .ok_or_else(|| format!("{}:{lineno}: invalid git commit oid {:?} (expected 40-hex sha1 or 64-hex sha256)", path.display(), oid_s))?;
         let b3 = decode_lower_hex::<32>(b3_s).map_err(|e| format!("{}:{lineno}: invalid blake3 digest: {e}", path.display()))?;
@@ -255,7 +305,7 @@ fn resolve_remote_url(repo: &str, opts: &PinOptions) -> Result<String, String> {
     if let Some(mapped) = opts.remote_map.get(repo) {
         return Ok(mapped.clone());
     }
-    validate_remote_spec(repo)?;
+    validate_remote_spec(repo, opts.allow_unsafe_remotes)?;
     if repo.contains("://") {
         return Ok(repo.to_owned());
     }
@@ -479,15 +529,20 @@ pub fn pin_workflow_files(workflow_files: &[PathBuf], write: bool, allow_update:
         }
 
         if write && file_changed {
+            if let Ok(meta) = fs::symlink_metadata(wf) {
+                if meta.file_type().is_symlink() {
+                    return Err(format!("refusing to overwrite symlinked workflow file {}", wf.display()));
+                }
+            }
             let mut new_content = out_lines.join("\n");
             if had_trailing_nl {
                 new_content.push('\n');
             }
             let parent = wf.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
             let fname = wf.file_name().and_then(|n| n.to_str()).unwrap_or("workflow.yml");
-            let tmp = parent.join(format!(".{fname}.bolt.tmp.{}", std::process::id()));
-            let file =
-                OpenOptions::new().write(true).create(true).truncate(true).open(&tmp).map_err(|e| format!("open temp workflow {}: {e}", tmp.display()))?;
+            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = parent.join(format!(".{fname}.bolt.tmp.{}.{seq}", std::process::id()));
+            let file = OpenOptions::new().write(true).create_new(true).open(&tmp).map_err(|e| format!("open temp workflow {}: {e}", tmp.display()))?;
             let mut w = BufWriter::new(file);
             w.write_all(new_content.as_bytes()).map_err(|e| format!("write temp workflow {}: {e}", tmp.display()))?;
             let file = w.into_inner().map_err(|e| format!("flush temp workflow: {}", e.error()))?;

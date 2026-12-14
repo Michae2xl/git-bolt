@@ -1,19 +1,19 @@
 use git_bolt::anchor::{AnchorTagOptions, create_anchor_tag, verify_all_anchor_tags, verify_anchor_tag};
 use git_bolt::canonical::ContextKeys;
 use git_bolt::chain::{peel_to_commit_oid, verify_commit_chain_oid};
-use git_bolt::git::{GitRepo, resolve_real_git};
+use git_bolt::git::{GitRepo, resolve_real_git, scrubbed_git_cmd};
 use git_bolt::hex::{decode_lower_hex, to_hex};
 use git_bolt::hooks::{
     coverage_report_verbose, create_bolt_tag, disable_bolt, doctor_report, enable_bolt, enable_bolt_read_only, format_bolt_tag, format_verify_report_oid_human,
     format_verify_report_oid_json, fsck_repo_with_options, inspect_revision_oid, run_post_commit_hook, run_post_merge_hook, run_post_rewrite_hook,
     run_reference_transaction_hook, set_missing_policy,
 };
-use git_bolt::notebook::{Notebook, scan_repo};
+use git_bolt::notebook::{Notebook, scan_repo_to_path};
 use git_bolt::pins::{PinOptions, check_pins, collect_workflow_files, pin_workflow_files};
 use git_bolt::watch::{check_repo_once, resolve_alert_log_path, watch_repos};
 use std::env;
 use std::path::PathBuf;
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 use std::time::Duration;
 
 const USAGE: &str = "\
@@ -64,13 +64,13 @@ fn subcommand_help(cmd: &str) -> Option<&'static str> {
             "usage: git bolt scan [--notebook <path>] [--no-shallow] [--read-only]\n\nRead-only scan of every reachable commit, tree, and blob against your local append-only BLAKE3 notebook (never edits Git objects or config).\n",
         ),
         "check-pins" => Some(
-            "usage: git bolt check-pins [<path>...] [--lockfile <path>] [--allow-unpinned] [--github-base <url>] [--map <slug>=<url>]\n\nRead-only verification of `# blake3:<64-hex>` pins in `.github/workflows/*.yml` and `.bolt.lock` against fetched canonical BLAKE3 digests.\n",
+            "usage: git bolt check-pins [<path>...] [--lockfile <path>] [--allow-unpinned] [--allow-local-remotes] [--github-base <url>] [--map <slug>=<url>]\n\nRead-only verification of `# blake3:<64-hex>` pins in `.github/workflows/*.yml` and `.bolt.lock` against fetched canonical BLAKE3 digests.\n",
         ),
         "pin-workflows" => Some(
             "usage: git bolt pin-workflows [<path>...] [--write] [--update] [--github-base <url>] [--map <slug>=<url>]\n\nCompute canonical BLAKE3 digests for SHA-pinned `uses:` lines in GitHub Actions workflows and optionally write `# blake3:<64-hex>` comments in place.\n",
         ),
         "audit" => Some(
-            "usage: git bolt audit [--notebook <path>] [--no-shallow] [--read-only] [--verify-sig] [--skip-pins] [--allow-unpinned] [--github-base <url>] [--map <slug>=<url>]\n\nRun all zero-mutation v2.0 checks in one pass: local notebook scan + BLAKE3-anchored tags + workflow/`.bolt.lock` pins.\n",
+            "usage: git bolt audit [--notebook <path>] [--no-shallow] [--read-only] [--verify-sig] [--skip-pins] [--allow-unpinned] [--allow-local-remotes] [--github-base <url>] [--map <slug>=<url>]\n\nRun all zero-mutation v2.0 checks in one pass: local notebook scan + BLAKE3-anchored tags + workflow/`.bolt.lock` pins.\n",
         ),
         "fetch" => Some(
             "usage: git bolt fetch [--notebook <path>] [--read-only] [--verify-sig] [--] [<git-fetch-args>...]\n\nRun stock `git fetch` (works on any Git version, zero hooks) and immediately verify fetched refs against your notebook and anchored tags.\n",
@@ -363,12 +363,8 @@ fn cmd_scan(args: &[String]) -> Result<(), String> {
         Some(p) => p,
         None => Notebook::default_path()?,
     };
-    let mut nb = Notebook::load(&path)?;
     let mut repo = GitRepo::open(None)?;
-    let report = scan_repo(&mut repo, &mut nb, !no_shallow)?;
-    if !read_only && report.added > 0 {
-        nb.save(&path)?;
-    }
+    let report = scan_repo_to_path(&mut repo, &path, !no_shallow, read_only)?;
     let mode = if read_only { " (read-only)" } else { "" };
     println!(
         "git-bolt scan{mode}: {} ref(s), {} commit(s), {} tree(s), {} blob(s) checked (+{} new, {} matched; {} total in {})",
@@ -410,6 +406,7 @@ fn cmd_check_pins(args: &[String]) -> Result<(), String> {
                 lockfile = Some(PathBuf::from(p));
             }
             "--allow-unpinned" => opts.allow_unpinned = true,
+            "--allow-local-remotes" => opts.allow_unsafe_remotes = true,
             "--github-base" => {
                 let u = it.next().ok_or("--github-base requires a URL")?;
                 opts.github_base = u.clone();
@@ -510,6 +507,7 @@ fn cmd_audit(args: &[String]) -> Result<(), String> {
             "--verify-sig" => verify_sig = true,
             "--skip-pins" => skip_pins = true,
             "--allow-unpinned" => pin_opts.allow_unpinned = true,
+            "--allow-local-remotes" => pin_opts.allow_unsafe_remotes = true,
             "--github-base" => pin_opts.github_base = it.next().ok_or("--github-base requires a URL")?.clone(),
             "--map" => {
                 let (k, v) = parse_remote_map_arg(it.next().ok_or("--map requires `<slug>=<url>`")?)?;
@@ -522,10 +520,8 @@ fn cmd_audit(args: &[String]) -> Result<(), String> {
         Some(p) => p,
         None => Notebook::default_path()?,
     };
-    let mut nb = Notebook::load(&path)?;
     let mut repo = GitRepo::open(None)?;
-
-    let scan = scan_repo(&mut repo, &mut nb, !no_shallow)?;
+    let scan = scan_repo_to_path(&mut repo, &path, !no_shallow, read_only)?;
     let tags = verify_all_anchor_tags(&mut repo, true, verify_sig, false, !no_shallow)?;
 
     let pin_summary = if skip_pins {
@@ -547,14 +543,20 @@ fn cmd_audit(args: &[String]) -> Result<(), String> {
         }
     };
 
-    if !read_only && scan.added > 0 {
-        nb.save(&path)?;
-    }
     println!(
         "git-bolt audit: OK ({} commit(s), {} tree(s), {} blob(s) [+{} new, {} matched]; {} anchored tag(s); {pin_summary})",
         scan.commits_checked, scan.trees_checked, scan.blobs_checked, scan.added, scan.matched, tags
     );
     Ok(())
+}
+
+fn is_forbidden_fetch_arg(arg: &str) -> bool {
+    matches!(arg, "-C" | "-c" | "--git-dir" | "--work-tree" | "--config-env" | "--upload-pack" | "--exec-path")
+        || arg.starts_with("--git-dir=")
+        || arg.starts_with("--work-tree=")
+        || arg.starts_with("--config-env=")
+        || arg.starts_with("--upload-pack=")
+        || arg.starts_with("--exec-path=")
 }
 
 fn cmd_fetch(args: &[String]) -> Result<(), String> {
@@ -566,6 +568,9 @@ fn cmd_fetch(args: &[String]) -> Result<(), String> {
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         if passthrough {
+            if is_forbidden_fetch_arg(arg) {
+                return Err(format!("refusing repo-redirecting or unsafe fetch flag {arg:?}; cd into the target repository first"));
+            }
             git_args.push(arg.clone());
             continue;
         }
@@ -578,11 +583,16 @@ fn cmd_fetch(args: &[String]) -> Result<(), String> {
             "--read-only" => read_only = true,
             "--verify-sig" => verify_sig = true,
             "--" => passthrough = true,
+            other if is_forbidden_fetch_arg(other) => {
+                return Err(format!("refusing repo-redirecting or unsafe fetch flag {other:?}; cd into the target repository first"));
+            }
             _ => git_args.push(arg.clone()),
         }
     }
+    let cwd = env::current_dir().map_err(|e| format!("current_dir: {e}"))?;
+    let _repo = GitRepo::open(Some(&cwd))?;
     let real_git = resolve_real_git()?;
-    let status = Command::new(&real_git).arg("fetch").args(&git_args).status().map_err(|e| format!("run git fetch: {e}"))?;
+    let status = scrubbed_git_cmd(&real_git, None).current_dir(&cwd).arg("fetch").args(&git_args).status().map_err(|e| format!("run git fetch: {e}"))?;
     if !status.success() {
         return Err(format!("git fetch failed with exit status {:?}", status.code()));
     }
@@ -590,7 +600,6 @@ fn cmd_fetch(args: &[String]) -> Result<(), String> {
         Some(p) => p,
         None => Notebook::default_path()?,
     };
-    let cwd = env::current_dir().map_err(|e| format!("current_dir: {e}"))?;
     match check_repo_once(&cwd, &path, read_only, true, verify_sig) {
         Ok(summary) => {
             println!("git-bolt fetch: OK ({summary})");

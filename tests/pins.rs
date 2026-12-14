@@ -147,13 +147,37 @@ fn check_pins_verifies_bolt_lockfile_for_sha1_and_sha256_remotes() {
     let lock = consumer.join(".bolt.lock");
     fs::write(&lock, format!("{LOCKFILE_HEADER}\n{}\t{sha1}\t{b3_1}\n{}\t{sha256}\t{b3_2}\n", file_url(&bare1), file_url(&bare2))).unwrap();
 
-    let ok = bolt(&consumer, &home, &["check-pins"]);
+    // By default `.bolt.lock` rejects non-HTTPS (`file://`) URLs to prevent PR SSRF.
+    let refused = bolt(&consumer, &home, &["check-pins"]);
+    assert!(!refused.status.success(), "file:// in .bolt.lock must be refused without --allow-local-remotes");
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("refusing non-HTTPS remote specifier"));
+
+    // With explicit `--allow-local-remotes`, both SHA-1 and SHA-256 local lockfile entries verify.
+    let ok = bolt(&consumer, &home, &["check-pins", "--allow-local-remotes"]);
     assert!(ok.status.success(), "lockfile check-pins failed: {}", String::from_utf8_lossy(&ok.stderr));
     assert!(String::from_utf8_lossy(&ok.stdout).contains("2 pin(s) verified"));
 
     // Flip one digest in .bolt.lock -> fails closed!
     fs::write(&lock, format!("{LOCKFILE_HEADER}\n{}\t{sha1}\t{}\n", file_url(&bare1), "f".repeat(64))).unwrap();
-    assert!(!bolt(&consumer, &home, &["check-pins"]).status.success());
+    assert!(!bolt(&consumer, &home, &["check-pins", "--allow-local-remotes"]).status.success());
+
+    // Unsupported YAML evasion forms (`{ uses: ... }`, `"uses": ...`, `uses: |`) must fail closed!
+    let wf_dir = consumer.join(".github").join("workflows");
+    fs::create_dir_all(&wf_dir).unwrap();
+    for (idx, evil_yaml) in [
+        "steps:\n  - { uses: evil/repo@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa }\n",
+        "steps:\n  - \"uses\": evil/repo@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+        "steps:\n  - uses: |\n      evil/repo@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+        "steps:\n  - uses:\n      evil/repo@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let p = wf_dir.join(format!("evil-{idx}.yml"));
+        fs::write(&p, evil_yaml).unwrap();
+        let res = bolt(&consumer, &home, &["check-pins", p.to_str().unwrap()]);
+        assert!(!res.status.success(), "unsupported YAML evasion must fail closed: {evil_yaml}");
+    }
 
     let _ = fs::remove_dir_all(&root);
 }

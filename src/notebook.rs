@@ -7,16 +7,71 @@
 //! appears with a different canonical 256-bit BLAKE3 digest.
 
 use crate::canonical::{B3Digest, ContextKeys};
-use crate::chain::{VerifySession, peel_to_commit_oid, verify_commit_chain_in_session_oid};
-use crate::git::{GitOid, GitRepo, ObjKind, ObjectFormat};
+use crate::chain::{DigestCache, VerifySession, compute_tree_digest_oid, hash_blob_streaming_oid, verify_commit_chain_in_session_oid};
+use crate::git::{GitOid, GitRepo, MAX_METADATA_OBJECT_BYTES, ObjKind, ObjectFormat, parse_tag_target_oid};
 use crate::hex::{decode_lower_hex, to_hex};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 const HEADER: &str = "# git-bolt-notebook-v1";
+const MAX_TAG_PEEL_DEPTH: usize = 64;
+static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct NotebookLock(PathBuf);
+
+impl NotebookLock {
+    fn acquire(notebook_path: &Path) -> Result<Self, String> {
+        let parent = notebook_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent).map_err(|e| format!("create notebook dir {}: {e}", parent.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+        let fname = notebook_path.file_name().and_then(|n| n.to_str()).unwrap_or("notebook.tsv");
+        let lock_path = parent.join(format!(".{fname}.lock"));
+        for _ in 0..100 {
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&lock_path) {
+                Ok(mut f) => {
+                    let _ = writeln!(f, "{}", std::process::id());
+                    return Ok(Self(lock_path));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => return Err(format!("acquire notebook lock {}: {e}", lock_path.display())),
+            }
+        }
+        Err(format!("timed out waiting for notebook lock {} (remove stale lock if no git-bolt process is running)", lock_path.display()))
+    }
+}
+
+impl Drop for NotebookLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn refuse_symlink(path: &Path) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing to read or overwrite symlinked notebook path {}", path.display()));
+        }
+    }
+    Ok(())
+}
 
 /// Outcome of recording a single `(ObjKind, GitOid) -> B3Digest` observation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,6 +160,7 @@ impl Notebook {
     /// Load a notebook from disk. A non-existent file yields an empty notebook;
     /// any malformed line or conflicting duplicate entry fails closed.
     pub fn load(path: &Path) -> Result<Self, String> {
+        refuse_symlink(path)?;
         let raw = match fs::read_to_string(path) {
             Ok(s) => s,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
@@ -165,8 +221,9 @@ impl Notebook {
         }
     }
 
-    /// Atomically persist the notebook to `path` (`0600` on Unix).
+    /// Atomically persist the notebook to `path` (`0600` on Unix), refusing symlinks.
     pub fn save(&self, path: &Path) -> Result<(), String> {
+        refuse_symlink(path)?;
         let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent).map_err(|e| format!("create notebook dir {}: {e}", parent.display()))?;
         #[cfg(unix)]
@@ -176,9 +233,10 @@ impl Notebook {
         }
 
         let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("notebook.tsv");
-        let tmp_path = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
+        let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
         let mut opts = OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -199,14 +257,94 @@ impl Notebook {
         })?;
         Ok(())
     }
+
+    /// Verify every entry in `observed` atomically against `self`; on any collision
+    /// return `Err` without mutating `self`. Returns `(added, matched)` on success.
+    pub fn merge_observations(&mut self, observed: &[(ObjKind, GitOid, B3Digest)]) -> Result<(usize, usize), String> {
+        let mut collisions = Vec::new();
+        let mut staged = Vec::new();
+        let mut matched = 0usize;
+        for &(kind, oid, dig) in observed {
+            if kind == ObjKind::Tag {
+                continue;
+            }
+            if let Some(recorded) = self.get(kind, &oid) {
+                if recorded == dig {
+                    matched += 1;
+                } else {
+                    collisions.push(Collision { kind, oid, recorded, observed: dig });
+                }
+            } else {
+                staged.push((kind, oid, dig));
+            }
+        }
+        if !collisions.is_empty() {
+            collisions.sort_by_key(|c| (c.kind, c.oid));
+            let detail = collisions.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
+            return Err(detail);
+        }
+        let added = staged.len();
+        for (kind, oid, dig) in staged {
+            let _ = self.check_and_record(kind, oid, dig);
+        }
+        Ok((added, matched))
+    }
+
+    /// Under an exclusive sidecar lock, reload the latest on-disk notebook at `path`,
+    /// re-verify every observation in `observed` (catching concurrent-writer collisions!),
+    /// and persist any newly seen entries atomically if `!read_only`.
+    pub fn merge_and_save_locked(path: &Path, observed: &[(ObjKind, GitOid, B3Digest)], read_only: bool) -> Result<(usize, usize, usize), String> {
+        let _lock = if read_only { None } else { Some(NotebookLock::acquire(path)?) };
+        let mut nb = Self::load(path)?;
+        let (added, matched) = nb.merge_observations(observed)?;
+        if !read_only && added > 0 {
+            nb.save(path)?;
+        }
+        Ok((added, matched, nb.len()))
+    }
 }
 
-/// Scan every reachable commit, tree, and blob in `repo` (100% read-only toward Git)
-/// and verify every computed canonical BLAKE3 digest against `notebook`.
-///
-/// On any collision, returns `Err` listing all colliding objects and leaves
-/// `notebook` untouched (no conflicting or partial entries are added).
-pub fn scan_repo(repo: &mut GitRepo, notebook: &mut Notebook, allow_shallow: bool) -> Result<ScanReport, String> {
+fn read_fetch_head_oids(repo: &GitRepo) -> Result<Vec<GitOid>, String> {
+    let fh = repo.git_dir.join("FETCH_HEAD");
+    let meta = match fs::symlink_metadata(&fh) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("stat FETCH_HEAD: {e}")),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Ok(Vec::new());
+    }
+    if meta.len() > MAX_METADATA_OBJECT_BYTES as u64 {
+        return Err(format!("FETCH_HEAD exceeds {MAX_METADATA_OBJECT_BYTES}-byte safety limit"));
+    }
+    let raw = fs::read_to_string(&fh).map_err(|e| format!("read FETCH_HEAD: {e}"))?;
+    let want_len = repo.object_format.hex_len();
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let tok = line.split(|c: char| c == '\t' || c == ' ').next().unwrap_or("");
+        if tok.len() == want_len {
+            if let Ok(oid) = GitOid::from_hex(tok, repo.object_format) {
+                out.push(oid);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn peel_tag_chain(repo: &mut GitRepo, start: &GitOid) -> Result<(ObjKind, GitOid), String> {
+    let mut cur = *start;
+    for _ in 0..MAX_TAG_PEEL_DEPTH {
+        let (kind, raw) = repo.read_object_oid(&cur)?;
+        if kind != ObjKind::Tag {
+            return Ok((kind, cur));
+        }
+        let (next_oid, _declared_kind) = parse_tag_target_oid(&raw, repo.object_format)?;
+        cur = next_oid;
+    }
+    Err(format!("tag chain exceeded depth {MAX_TAG_PEEL_DEPTH}"))
+}
+
+fn collect_repo_digests(repo: &mut GitRepo, allow_shallow: bool) -> Result<(usize, Vec<(ObjKind, GitOid, B3Digest)>), String> {
     if !allow_shallow && repo.git_dir.join("shallow").exists() {
         return Err("repository is a shallow clone (pass without --no-shallow or unshallow first)".into());
     }
@@ -222,65 +360,91 @@ pub fn scan_repo(repo: &mut GitRepo, notebook: &mut Notebook, allow_shallow: boo
         }
         _ => return Err(format!("git symbolic-ref HEAD failed: {}", String::from_utf8_lossy(&sym.stderr).trim())),
     }
+    for oid in read_fetch_head_oids(repo)? {
+        refs.push(("FETCH_HEAD".to_owned(), oid));
+    }
 
     let ctx = ContextKeys::new();
     let mut session = VerifySession::new(allow_shallow);
+    let mut standalone_cache = DigestCache::memory_only();
     let mut refs_checked = 0usize;
+
     for (refname, oid) in &refs {
-        let Some(commit_oid) = (match peel_to_commit_oid(repo, oid) {
-            Ok(c) => Some(c),
-            Err(_) => {
-                // Non-commit ref (e.g. a tag pointing directly to a blob/tree): skip cleanly.
-                None
+        let (target_kind, target_oid) = peel_tag_chain(repo, oid).map_err(|e| format!("scan ref {refname}: {e}"))?;
+        match target_kind {
+            ObjKind::Commit => {
+                let report = verify_commit_chain_in_session_oid(repo, &ctx, &target_oid, None, true, &mut session)
+                    .map_err(|e| format!("scan ref {refname}: {}", e.message))?;
+                if let Some(msg) = report.status.failure_message() {
+                    return Err(format!("ref {refname}: {msg}"));
+                }
             }
-        }) else {
-            continue;
-        };
-        let report =
-            verify_commit_chain_in_session_oid(repo, &ctx, &commit_oid, None, true, &mut session).map_err(|e| format!("scan ref {refname}: {}", e.message))?;
-        if let Some(msg) = report.status.failure_message() {
-            return Err(format!("ref {refname}: {msg}"));
+            ObjKind::Tree => {
+                let empty_gitlinks = BTreeMap::new();
+                let _ = compute_tree_digest_oid(repo, &ctx, &target_oid, &empty_gitlinks, &mut standalone_cache)
+                    .map_err(|e| format!("scan tree ref {refname}: {}", e.message))?;
+            }
+            ObjKind::Blob => {
+                let _ =
+                    hash_blob_streaming_oid(repo, &ctx, &target_oid, &mut standalone_cache).map_err(|e| format!("scan blob ref {refname}: {}", e.message))?;
+            }
+            ObjKind::Tag => continue,
         }
         refs_checked += 1;
     }
 
-    // First verify every observed object against the existing notebook BEFORE mutating it,
-    // so any collision fails atomically without adding partial entries.
-    let mut collisions = Vec::new();
-    let mut staged_new = Vec::new();
-    let (mut commits_checked, mut trees_checked, mut blobs_checked, mut matched) = (0usize, 0usize, 0usize, 0usize);
-
-    let cache = session.into_cache();
-    for (kind, oid, observed) in cache.iter_computed_digests() {
-        match kind {
-            ObjKind::Commit => commits_checked += 1,
-            ObjKind::Tree => trees_checked += 1,
-            ObjKind::Blob => blobs_checked += 1,
-            ObjKind::Tag => continue,
+    let mut dedup: BTreeMap<(ObjKind, GitOid), B3Digest> = BTreeMap::new();
+    for (kind, oid, dig) in session.into_cache().iter_computed_digests().chain(standalone_cache.iter_computed_digests()) {
+        if kind == ObjKind::Tag {
+            continue;
         }
-        if let Some(recorded) = notebook.get(kind, &oid) {
-            if recorded == observed {
-                matched += 1;
-            } else {
-                collisions.push(Collision { kind, oid, recorded, observed });
+        if let Some(&prev) = dedup.get(&(kind, oid)) {
+            if prev != dig {
+                return Err(Collision { kind, oid, recorded: prev, observed: dig }.to_string());
             }
         } else {
-            staged_new.push((kind, oid, observed));
+            dedup.insert((kind, oid), dig);
         }
     }
+    let observed = dedup.into_iter().map(|((k, o), d)| (k, o, d)).collect();
+    Ok((refs_checked, observed))
+}
 
-    if !collisions.is_empty() {
-        collisions.sort_by_key(|c| (c.kind, c.oid));
-        let detail = collisions.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
-        return Err(detail);
+fn count_kinds(observed: &[(ObjKind, GitOid, B3Digest)]) -> (usize, usize, usize) {
+    let (mut commits, mut trees, mut blobs) = (0usize, 0usize, 0usize);
+    for &(kind, _, _) in observed {
+        match kind {
+            ObjKind::Commit => commits += 1,
+            ObjKind::Tree => trees += 1,
+            ObjKind::Blob => blobs += 1,
+            ObjKind::Tag => {}
+        }
     }
+    (commits, trees, blobs)
+}
 
-    let added = staged_new.len();
-    for (kind, oid, dig) in staged_new {
-        let _ = notebook.check_and_record(kind, oid, dig);
-    }
-
+/// Scan every reachable commit, tree, and blob in `repo` (including `FETCH_HEAD` and
+/// non-commit blob/tree refs; 100% read-only toward Git) and verify every computed
+/// canonical BLAKE3 digest against `notebook`.
+///
+/// On any collision, returns `Err` listing all colliding objects and leaves
+/// `notebook` untouched (no conflicting or partial entries are added).
+pub fn scan_repo(repo: &mut GitRepo, notebook: &mut Notebook, allow_shallow: bool) -> Result<ScanReport, String> {
+    let (refs_checked, observed) = collect_repo_digests(repo, allow_shallow)?;
+    let (commits_checked, trees_checked, blobs_checked) = count_kinds(&observed);
+    let (added, matched) = notebook.merge_observations(&observed)?;
     Ok(ScanReport { refs_checked, commits_checked, trees_checked, blobs_checked, added, matched, total_entries: notebook.len() })
+}
+
+/// Concurrency-safe scan + locked merge-and-persist against `notebook_path`.
+/// Reloads the latest on-disk notebook under an exclusive lock before saving so
+/// concurrent `git bolt watch` / `fetch` / `scan` processes can never lose updates
+/// or miss a collision race.
+pub fn scan_repo_to_path(repo: &mut GitRepo, notebook_path: &Path, allow_shallow: bool, read_only: bool) -> Result<ScanReport, String> {
+    let (refs_checked, observed) = collect_repo_digests(repo, allow_shallow)?;
+    let (commits_checked, trees_checked, blobs_checked) = count_kinds(&observed);
+    let (added, matched, total_entries) = Notebook::merge_and_save_locked(notebook_path, &observed, read_only)?;
+    Ok(ScanReport { refs_checked, commits_checked, trees_checked, blobs_checked, added, matched, total_entries })
 }
 
 #[cfg(test)]
@@ -306,5 +470,18 @@ mod tests {
 
         let bad_len = format!("{HEADER}\nblob\tabcd\t{b1}\n");
         assert!(Notebook::parse(&bad_len).is_err());
+    }
+
+    #[test]
+    fn merge_and_save_locked_catches_conflicting_concurrent_observations() {
+        let dir = env::temp_dir().join(format!("git-bolt-nb-lock-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let nb = dir.join("notebook.tsv");
+        let oid = GitOid::Sha1([0x42; 20]);
+        Notebook::merge_and_save_locked(&nb, &[(ObjKind::Commit, oid, [0xaa; 32])], false).unwrap();
+        let err = Notebook::merge_and_save_locked(&nb, &[(ObjKind::Commit, oid, [0xbb; 32])], false).unwrap_err();
+        assert!(err.contains("COLLISION DETECTED"), "err={err}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

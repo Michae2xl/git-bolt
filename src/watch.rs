@@ -9,7 +9,7 @@
 
 use crate::anchor::verify_all_anchor_tags;
 use crate::git::GitRepo;
-use crate::notebook::{Notebook, scan_repo};
+use crate::notebook::{Notebook, scan_repo_to_path};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, OpenOptions};
@@ -60,15 +60,29 @@ fn walk_refs_stamps(base: &Path, dir: &Path, depth: usize, out: &mut BTreeMap<St
     }
 }
 
-/// Compute a fast read-only metadata fingerprint of a repository's Git ref state.
-pub fn ref_state_fingerprint(git_dir: &Path) -> BTreeMap<String, (u64, u128)> {
+/// Compute a fast read-only metadata fingerprint of a repository's Git ref state,
+/// covering both `git_dir` (worktree-local `HEAD`/`FETCH_HEAD`) and `common_dir`
+/// (shared `packed-refs` and `refs/**` in linked worktrees).
+pub fn ref_state_fingerprint(git_dir: &Path, common_dir: &Path) -> BTreeMap<String, (u64, u128)> {
     let mut out = BTreeMap::new();
     for top in ["HEAD", "FETCH_HEAD", "packed-refs"] {
         if let Some(st) = file_stamp(&git_dir.join(top)) {
-            out.insert(top.to_owned(), st);
+            out.insert(format!("git:{top}"), st);
         }
     }
     walk_refs_stamps(git_dir, &git_dir.join("refs"), 0, &mut out);
+    if common_dir != git_dir {
+        for top in ["packed-refs", "FETCH_HEAD"] {
+            if let Some(st) = file_stamp(&common_dir.join(top)) {
+                out.insert(format!("common:{top}"), st);
+            }
+        }
+        let mut common_refs = BTreeMap::new();
+        walk_refs_stamps(common_dir, &common_dir.join("refs"), 0, &mut common_refs);
+        for (k, v) in common_refs {
+            out.insert(format!("common:{k}"), v);
+        }
+    }
     out
 }
 
@@ -96,15 +110,11 @@ pub fn append_alert_log(alert_log: &Path, repo_path: &Path, message: &str) -> Re
     Ok(())
 }
 
-/// Run one read-only notebook + anchored-tag verification pass on `repo_path`.
+/// Run one concurrency-safe, read-only notebook + anchored-tag verification pass on `repo_path`.
 pub fn check_repo_once(repo_path: &Path, nb_path: &Path, read_only: bool, allow_shallow: bool, verify_sig: bool) -> Result<String, String> {
-    let mut nb = Notebook::load(nb_path)?;
     let mut repo = GitRepo::open(Some(repo_path))?;
-    let scan = scan_repo(&mut repo, &mut nb, allow_shallow)?;
+    let scan = scan_repo_to_path(&mut repo, nb_path, allow_shallow, read_only)?;
     let tags = verify_all_anchor_tags(&mut repo, true, verify_sig, false, allow_shallow)?;
-    if !read_only && scan.added > 0 {
-        nb.save(nb_path)?;
-    }
     Ok(format!(
         "{}: {} commit(s), {} tree(s), {} blob(s) (+{} new, {} matched), {} anchored tag(s) verified",
         repo_path.display(),
@@ -130,10 +140,10 @@ pub fn watch_repos(
     if repos.is_empty() {
         return Err("no repository paths provided to watch".into());
     }
-    let mut resolved: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(repos.len());
+    let mut resolved: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::with_capacity(repos.len());
     for r in repos {
         let opened = GitRepo::open(Some(r))?;
-        resolved.push((r.clone(), opened.git_dir));
+        resolved.push((r.clone(), opened.git_dir, opened.common_dir));
     }
 
     let run_pass = |repo_path: &Path| -> Result<(), String> {
@@ -152,7 +162,7 @@ pub fn watch_repos(
 
     if once {
         let mut failures = Vec::new();
-        for (repo_path, _) in &resolved {
+        for (repo_path, _, _) in &resolved {
             if let Err(e) = run_pass(repo_path) {
                 failures.push(e);
             }
@@ -161,15 +171,15 @@ pub fn watch_repos(
     }
 
     let mut last_fp: Vec<BTreeMap<String, (u64, u128)>> = Vec::with_capacity(resolved.len());
-    for (repo_path, git_dir) in &resolved {
+    for (repo_path, git_dir, common_dir) in &resolved {
         let _ = run_pass(repo_path);
-        last_fp.push(ref_state_fingerprint(git_dir));
+        last_fp.push(ref_state_fingerprint(git_dir, common_dir));
     }
     println!("git-bolt watch: monitoring {} repo(s) every {}s (read-only toward Git; alerts -> {})", resolved.len(), interval.as_secs(), alert_log.display());
     loop {
         std::thread::sleep(interval);
-        for (idx, (repo_path, git_dir)) in resolved.iter().enumerate() {
-            let fp = ref_state_fingerprint(git_dir);
+        for (idx, (repo_path, git_dir, common_dir)) in resolved.iter().enumerate() {
+            let fp = ref_state_fingerprint(git_dir, common_dir);
             if fp != last_fp[idx] {
                 last_fp[idx] = fp;
                 let _ = run_pass(repo_path);
@@ -187,4 +197,25 @@ pub fn resolve_alert_log_path(explicit: Option<PathBuf>) -> Result<PathBuf, Stri
         return Ok(PathBuf::from(p));
     }
     default_alert_log_path()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ref_state_fingerprint_detects_shared_common_dir_updates() {
+        let root = env::temp_dir().join(format!("git-bolt-watch-wt-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let git_dir = root.join("wt-git");
+        let common_dir = root.join("common-git");
+        fs::create_dir_all(git_dir.join("refs")).unwrap();
+        fs::create_dir_all(common_dir.join("refs/heads")).unwrap();
+        fs::write(git_dir.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+        let fp1 = ref_state_fingerprint(&git_dir, &common_dir);
+        fs::write(common_dir.join("refs/heads/shared"), format!("{}\n", "a".repeat(40))).unwrap();
+        let fp2 = ref_state_fingerprint(&git_dir, &common_dir);
+        assert_ne!(fp1, fp2, "linked worktree watch must detect shared common_dir ref updates");
+        let _ = fs::remove_dir_all(&root);
+    }
 }

@@ -168,3 +168,60 @@ fn v2_default_enable_is_read_only_and_never_rewrites_commits() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn security_hardening_fetch_head_non_commit_refs_and_fetch_flag_rejection() {
+    let root = temp_dir("sec-harden");
+    let home = root.join("home");
+    let up = root.join("up");
+    let local = root.join("local");
+    let nb = root.join("notebook.tsv");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&up).unwrap();
+
+    // 1. Upstream repo with a commit AND a direct non-commit blob tag `refs/tags/raw-blob`.
+    git_ok(&up, &home, &["init", "-b", "main"]);
+    fs::write(up.join("f.txt"), b"v1\n").unwrap();
+    git_ok(&up, &home, &["add", "."]);
+    git_ok(&up, &home, &["commit", "-m", "c1"]);
+    let blob_oid = {
+        let mut child = Command::new(resolve_real_git().unwrap())
+            .current_dir(&up)
+            .args(["hash-object", "-w", "--stdin"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        use std::io::Write;
+        child.stdin.as_mut().unwrap().write_all(b"direct-blob-ref-payload\n").unwrap();
+        let out = child.wait_with_output().unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    git_ok(&up, &home, &["update-ref", "refs/tags/raw-blob", &blob_oid]);
+
+    // Clone locally, scan, and verify the non-commit blob ref WAS recorded in the notebook!
+    git_ok(&root, &home, &["clone", "--quiet", &file_url(&up), local.to_str().unwrap()]);
+    let sc = bolt(&local, &home, &["scan", "--notebook", nb.to_str().unwrap()]);
+    assert!(sc.status.success(), "scan failed: {}", String::from_utf8_lossy(&sc.stderr));
+    let nb_txt = fs::read_to_string(&nb).unwrap();
+    assert!(nb_txt.contains(&format!("blob\t{blob_oid}\t")), "non-commit blob ref must be recorded in notebook: {nb_txt}");
+
+    // 2. Push a new commit on an unref'd branch in `up`, fetch ONLY into FETCH_HEAD by raw refspec,
+    //    and prove `git bolt fetch` scans FETCH_HEAD and records the fetched commit!
+    git_ok(&up, &home, &["checkout", "-b", "secret-pr"]);
+    fs::write(up.join("pr.txt"), b"from fetch_head\n").unwrap();
+    git_ok(&up, &home, &["add", "pr.txt"]);
+    git_ok(&up, &home, &["commit", "-m", "pr commit"]);
+    let pr_sha = git_ok(&up, &home, &["rev-parse", "HEAD"]).trim().to_owned();
+
+    let fh_fetch = bolt(&local, &home, &["fetch", "--notebook", nb.to_str().unwrap(), "origin", "secret-pr"]);
+    assert!(fh_fetch.status.success(), "FETCH_HEAD fetch failed: {}", String::from_utf8_lossy(&fh_fetch.stderr));
+    let nb_after = fs::read_to_string(&nb).unwrap();
+    assert!(nb_after.contains(&format!("commit\t{pr_sha}\t")), "FETCH_HEAD commit must be recorded: {nb_after}");
+
+    // 3. `git bolt fetch -C ../other` and `--upload-pack=...` must fail closed!
+    assert!(!bolt(&local, &home, &["fetch", "-C", up.to_str().unwrap(), "origin"]).status.success());
+    assert!(!bolt(&local, &home, &["fetch", "--upload-pack=evil", "origin"]).status.success());
+
+    let _ = fs::remove_dir_all(&root);
+}
