@@ -2,11 +2,11 @@
 
 use crate::canonical::{B3Digest, CANONICAL_PROFILE_ID, ContextKeys, sanitize_for_tty};
 use crate::chain::{
-    AncestryCoverageOid, ChainErrorKind, CommitmentStatus, DigestCache, ParsedCommitOid, StampOutcome, VerifyReport, VerifyReportOid, VerifySession,
-    inspect_commit_chain_oid, parse_commit_oid, peel_to_commit_oid, stamp_commit_in_cache, stamp_parsed_commit_in_cache,
+    AncestryCoverageOid, ChainErrorKind, CommitClassOid, CommitmentStatus, DigestCache, ParsedCommitOid, StampOutcome, VerifyReport, VerifyReportOid,
+    VerifySession, inspect_commit_chain_oid, parse_commit_oid, peel_to_commit_oid, stamp_commit_in_cache, stamp_parsed_commit_in_cache,
     verify_checked_out_submodules_oid_with_options, verify_commit_chain_in_session_oid,
 };
-use crate::git::{GitOid, GitRepo, MAX_METADATA_OBJECT_BYTES, ObjKind, ObjectFormat, Oid, resolve_real_git, scrubbed_git_cmd};
+use crate::git::{GitOid, GitRepo, MAX_METADATA_OBJECT_BYTES, ObjKind, ObjectFormat, Oid, is_executable_file, resolve_real_git, scrubbed_git_cmd};
 use crate::hex::{agree, extract_blake3_pin_from_refname, to_hex};
 use std::env;
 use std::fs;
@@ -917,9 +917,193 @@ pub fn verify_all_bolt_tags(repo: &mut GitRepo, only_digest_bound: bool) -> Resu
     Ok(verified)
 }
 
+/// Read-only environment and hook diagnostics for `git bolt doctor`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DoctorReport {
+    pub lines: Vec<String>,
+    pub ok: bool,
+}
+
+fn unquote_posix_single_quoted(s: &str) -> Option<(String, &str)> {
+    let rest = s.strip_prefix('\'')?;
+    let mut out = String::new();
+    let mut cur = rest;
+    while let Some(idx) = cur.find('\'') {
+        out.push_str(&cur[..idx]);
+        cur = &cur[idx + 1..];
+        if let Some(after) = cur.strip_prefix("\\''") {
+            out.push('\'');
+            cur = after;
+        } else {
+            return Some((out, cur));
+        }
+    }
+    None
+}
+
+/// Extract the configured `git-bolt` executable path from a `hook.bolt-*.command` value.
+pub(crate) fn extract_hook_exe_path(cmd: &str) -> Option<String> {
+    let tail = cmd.rsplit_once("; exec ").map_or(cmd.trim(), |(_, rhs)| rhs.trim());
+    let tail = tail.strip_prefix("exec ").map_or(tail, str::trim_start);
+    if tail.starts_with('\'') {
+        let (path, _) = unquote_posix_single_quoted(tail)?;
+        return Some(path);
+    }
+    let tok = tail.split_whitespace().next()?;
+    (!tok.is_empty()).then(|| tok.to_owned())
+}
+
+fn git_version_line(git_bin: &Path) -> Option<String> {
+    let out = scrubbed_git_cmd(git_bin, None).arg("--version").output().ok()?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+/// Run read-only onboarding and configuration diagnostics (`git bolt doctor`).
+pub fn doctor_report() -> DoctorReport {
+    let mut lines = Vec::new();
+    let mut ok = true;
+
+    let real_git = match resolve_real_git() {
+        Ok(p) => p,
+        Err(e) => {
+            lines.push(format!("FAIL git: {e}"));
+            return DoctorReport { lines, ok: false };
+        }
+    };
+    let ver = git_version_line(&real_git).unwrap_or_else(|| "unknown version".into());
+    if supports_native_config_hooks(&real_git) {
+        lines.push(format!("PASS git: {} ({ver}; native config hooks supported)", real_git.display()));
+    } else {
+        ok = false;
+        lines.push(format!("FAIL git: {} ({ver}; requires Git 2.56+ native config hooks)", real_git.display()));
+    }
+
+    #[cfg(unix)]
+    {
+        let sys_git = Path::new("/usr/bin/git");
+        if is_executable_file(sys_git) {
+            let sys_canon = fs::canonicalize(sys_git).unwrap_or_else(|_| sys_git.to_path_buf());
+            if sys_canon != real_git && !supports_native_config_hooks(sys_git) {
+                let sys_ver = git_version_line(sys_git).unwrap_or_else(|| "unknown version".into());
+                lines.push(format!(
+                    "WARN ide-git: /usr/bin/git ({sys_ver}) lacks Git 2.56+ hooks; IDEs hardcoding /usr/bin/git will bypass git-bolt (set git.path to {})",
+                    real_git.display()
+                ));
+            }
+        }
+    }
+
+    let mut configured = 0usize;
+    let mut missing_events = Vec::new();
+    for event in HOOK_EVENTS {
+        let key = format!("hook.bolt-{event}.command");
+        let out = scrubbed_git_cmd(&real_git, None).args(["config", "--get-all", "--show-scope", &key]).output();
+        match out {
+            Ok(o) if o.status.success() => {
+                configured += 1;
+                for raw in String::from_utf8_lossy(&o.stdout).lines() {
+                    let (scope, cmd_str) = raw.split_once('\t').unwrap_or(("?", raw));
+                    match extract_hook_exe_path(cmd_str) {
+                        Some(exe) if is_executable_file(Path::new(&exe)) => {
+                            lines.push(format!("PASS hook.{event} ({scope}): {exe}"));
+                        }
+                        Some(exe) => {
+                            ok = false;
+                            lines.push(format!(
+                                "FAIL hook.{event} ({scope}): binary missing or not executable: {exe} (reinstall git-bolt or run `git config --{scope} --remove-section hook.bolt-{event}`)"
+                            ));
+                        }
+                        None => {
+                            ok = false;
+                            lines.push(format!("FAIL hook.{event} ({scope}): could not parse executable path from command"));
+                        }
+                    }
+                }
+            }
+            _ => missing_events.push(event),
+        }
+    }
+    if configured == 0 {
+        lines.push("INFO hooks: no `hook.bolt-*` entries configured (run `git bolt enable` or `git bolt enable --local`)".into());
+    } else if !missing_events.is_empty() {
+        lines.push(format!("WARN hooks: incomplete hook config (missing: {}); run `git bolt enable` to repair", missing_events.join(", ")));
+    }
+
+    // Effective policy keys (works both inside and outside a repo).
+    let missing_out = scrubbed_git_cmd(&real_git, None).args(["config", "--get", "--", "bolt.missing"]).output();
+    match missing_out {
+        Ok(o) if o.status.success() => {
+            let v = String::from_utf8_lossy(&o.stdout).trim().to_owned();
+            match MissingPolicy::parse(&v) {
+                Ok(p) => lines.push(format!("PASS policy: bolt.missing = {}", p.as_str())),
+                Err(e) => {
+                    ok = false;
+                    lines.push(format!("FAIL policy: {e}"));
+                }
+            }
+        }
+        _ => lines.push("PASS policy: bolt.missing = ignore (default)".into()),
+    }
+
+    let resign_out = scrubbed_git_cmd(&real_git, None).args(["config", "--type=bool", "--get", "--", "bolt.resign"]).output();
+    match resign_out {
+        Ok(o) if o.status.success() => {
+            lines.push(format!("PASS policy: bolt.resign = {}", String::from_utf8_lossy(&o.stdout).trim()));
+        }
+        Ok(o) if o.status.code() == Some(1) => {
+            lines.push("PASS policy: bolt.resign = true (default)".into());
+        }
+        Ok(o) => {
+            ok = false;
+            lines.push(format!("FAIL policy: invalid bolt.resign ({})", String::from_utf8_lossy(&o.stderr).trim()));
+        }
+        Err(e) => lines.push(format!("WARN policy: could not read bolt.resign ({e})")),
+    }
+
+    // Repository-specific checks (only when run inside a Git repository).
+    if let Ok(mut repo) = GitRepo::open(None) {
+        let fmt = repo.object_format.as_str();
+        let shallow = repo.git_dir.join("shallow").exists();
+        lines.push(format!("PASS repo: objectFormat={fmt}, shallow={shallow}"));
+        if shallow {
+            lines.push("WARN repo: shallow clone cannot verify plain ancestry past `.git/shallow`".into());
+        }
+        if let Ok(po) = repo.run_output(["config", "--get-regexp", r"^remote\..*\.partialclonefilter$"]) {
+            if po.status.success() && !po.stdout.is_empty() {
+                lines.push("WARN repo: partial clone (`partialclonefilter`) is incompatible with git-bolt".into());
+            }
+        }
+        if let Ok(oid) = repo.rev_parse_oid("HEAD") {
+            if let Ok(commit_oid) = peel_to_commit_oid(&mut repo, &oid) {
+                if let Ok((ObjKind::Commit, raw)) = repo.read_object_oid(&commit_oid) {
+                    if let Ok(parsed) = parse_commit_oid(raw, repo.object_format) {
+                        if matches!(parsed.class, CommitClassOid::Carrying { .. }) {
+                            lines.push(format!("PASS head: {} carries BLAKE3 headers", &commit_oid.to_hex()[..7]));
+                        } else {
+                            lines.push(format!("INFO head: {} is plain (no BLAKE3 headers yet)", &commit_oid.to_hex()[..7]));
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        lines.push("INFO repo: not inside a Git repository (skipped repo checks)".into());
+    }
+
+    DoctorReport { lines, ok }
+}
+
 #[cfg(test)]
 mod audit_harden_tests {
     use super::*;
+
+    #[test]
+    fn extract_hook_exe_path_parses_quoted_and_legacy_commands() {
+        let cmd = hook_command("/opt/my 'dir'/git-bolt", "post-commit", true);
+        assert_eq!(extract_hook_exe_path(&cmd).as_deref(), Some("/opt/my 'dir'/git-bolt"));
+        assert_eq!(extract_hook_exe_path("'/usr/local/bin/git-bolt' __hook-post-commit").as_deref(), Some("/usr/local/bin/git-bolt"));
+        assert_eq!(extract_hook_exe_path("exec /usr/local/bin/git-bolt __hook-post-commit").as_deref(), Some("/usr/local/bin/git-bolt"));
+    }
 
     #[test]
     fn normalize_hook_exe_path_strips_windows_verbatim_prefix() {

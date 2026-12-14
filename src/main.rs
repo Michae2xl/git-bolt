@@ -3,9 +3,9 @@ use git_bolt::chain::{peel_to_commit_oid, verify_commit_chain_oid};
 use git_bolt::git::GitRepo;
 use git_bolt::hex::{decode_lower_hex, to_hex};
 use git_bolt::hooks::{
-    coverage_report_verbose, create_bolt_tag, disable_bolt, enable_bolt, format_bolt_tag, format_verify_report_oid_human, format_verify_report_oid_json,
-    fsck_repo_with_options, inspect_revision_oid, run_post_commit_hook, run_post_merge_hook, run_post_rewrite_hook, run_reference_transaction_hook,
-    set_missing_policy, verify_all_bolt_tags, verify_bolt_tag,
+    coverage_report_verbose, create_bolt_tag, disable_bolt, doctor_report, enable_bolt, format_bolt_tag, format_verify_report_oid_human,
+    format_verify_report_oid_json, fsck_repo_with_options, inspect_revision_oid, run_post_commit_hook, run_post_merge_hook, run_post_rewrite_hook,
+    run_reference_transaction_hook, set_missing_policy, verify_all_bolt_tags, verify_bolt_tag,
 };
 use std::env;
 use std::process::ExitCode;
@@ -23,6 +23,7 @@ Commands:
   git bolt tag --verify <tag> | --verify-all [--only-digest-bound]     cryptographically verify digest-bound tag(s)
   git bolt check|verify [<rev>] [--expect <64-hex>] [--no-shallow] [--strict] [--verify-submodules] [--json]  verify a revision's BLAKE3 chain
   git bolt fsck [--no-shallow]                   verify all refs in the repository
+  git bolt doctor                                check Git version, hook setup, policy, and repo compatibility
   git bolt version
 ";
 
@@ -44,6 +45,9 @@ fn subcommand_help(cmd: &str) -> Option<&'static str> {
             "usage: git bolt check [<rev>] [--expect <64-hex>] [--no-shallow] [--strict] [--verify-submodules] [--json]\n\nVerify a revision's BLAKE3 tree and parent chain (default: HEAD).\n",
         ),
         "fsck" => Some("usage: git bolt fsck [--no-shallow]\n\nVerify BLAKE3 chains across all refs in the repository (memory-only, ignores disk cache).\n"),
+        "doctor" => {
+            Some("usage: git bolt doctor\n\nRead-only check of Git 2.56+ availability, hook binary paths, bolt policy, and current repo compatibility.\n")
+        }
         "version" => Some("usage: git bolt version\n\nPrint the git-bolt version.\n"),
         _ => None,
     }
@@ -81,6 +85,7 @@ fn main() -> ExitCode {
         "tag" => cmd_tag(&args[1..]),
         "check" | "verify" => cmd_check(&args[1..]),
         "fsck" => cmd_fsck(&args[1..]),
+        "doctor" => cmd_doctor(&args[1..]),
         "-V" | "--version" | "version" => {
             if args.get(1).is_some_and(|a| matches!(a.as_str(), "-h" | "--help")) {
                 print!("{}", subcommand_help("version").unwrap());
@@ -281,6 +286,23 @@ fn cmd_fsck(args: &[String]) -> Result<(), String> {
     let mut repo = GitRepo::open(None)?;
     println!("{}", fsck_repo_with_options(&mut repo, !no_shallow)?);
     Ok(())
+}
+
+fn cmd_doctor(args: &[String]) -> Result<(), String> {
+    if let Some(a) = args.first() {
+        return match a.as_str() {
+            "-h" | "--help" => {
+                print!("{}", subcommand_help("doctor").unwrap());
+                Ok(())
+            }
+            other => Err(format!("unknown option for doctor: {other}")),
+        };
+    }
+    let report = doctor_report();
+    for line in &report.lines {
+        println!("{line}");
+    }
+    if report.ok { Ok(()) } else { Err("doctor found one or more problems above".into()) }
 }
 
 fn cmd_tag(args: &[String]) -> Result<(), String> {

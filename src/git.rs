@@ -223,7 +223,7 @@ pub fn resolve_real_git_with(env_override: &str, avoid_exe: Option<&Path>) -> Re
         .ok_or_else(|| format!("could not locate `git` executable on PATH (set {env_override} to override)"))
 }
 
-fn is_executable_file(path: &Path) -> bool {
+pub(crate) fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };

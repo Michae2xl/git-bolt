@@ -189,6 +189,7 @@ git bolt disable [--global | --local]   # remove git-bolt hooks (default: --glob
 git bolt tag <prefix> [<rev>] [-m <msg> | --lightweight] [--format]  # create/format <prefix>+blake3-<64-hex> tag
 git bolt tag --verify <tag> | --verify-all [--only-digest-bound]     # verify digest-bound tag(s)
 git bolt fsck                           # verify BLAKE3 chains across all refs in the repo
+git bolt doctor                         # check Git version, hook paths, policy, and repo compatibility
 git bolt version
 ```
 
