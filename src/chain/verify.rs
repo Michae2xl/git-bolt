@@ -73,13 +73,21 @@ pub enum AncestryCoverage {
 /// Submodule gitlink (`mode 160000`) coverage for the target commit's tree (`SPEC.md §3.2`, `#13`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SubmoduleCoverage {
-    /// Gitlink entries encoded with legacy `0x01 || sha1[20]` (partial coverage — no BLAKE3 binding).
+    /// Legacy gitlink entries without a BLAKE3 binding (`0x01 || sha1[20]` on SHA-1 repos,
+    /// `0x03 || sha256[32]` on SHA-256 repos; field name preserved for 1.x Rust API compatibility).
     pub legacy_sha1_gitlinks: usize,
     /// Gitlink entries encoded with `0x02 || sub_b3` via superproject `bolt-gitlink` header
     /// without independently verifying the submodule's own raw objects.
     pub asserted_blake3_gitlinks: usize,
     /// Submodules whose own raw objects were independently verified locally against `sub_b3`.
     pub verified_submodules: usize,
+}
+
+impl SubmoduleCoverage {
+    /// Format-neutral count of legacy gitlink entries without a BLAKE3 binding.
+    pub fn legacy_gitlinks(&self) -> usize {
+        self.legacy_sha1_gitlinks
+    }
 }
 
 /// Format-aware ancestry verification boundary (`Sha1` or `Sha256`).

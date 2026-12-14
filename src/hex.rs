@@ -74,7 +74,23 @@ pub fn extract_blake3_pin_from_refname(refname: &str) -> Result<Option<[u8; 32]>
             }
         }
     }
-    if found.is_some() && (refname.contains('^') || refname.contains('~') || refname.contains("..")) {
+    // Reject malformed pin-shaped `blake3-<8+ hex>` tokens that do not sit at a `/`, `.`, or `+`
+    // delimiter boundary (e.g. `v2.0.0-blake3-<64hex>`) so typos fail closed instead of unpinned.
+    let lower_ref = refname.to_ascii_lowercase();
+    let mut search_from = 0usize;
+    while let Some(rel) = lower_ref[search_from..].find(BLAKE3_PREFIX) {
+        let pos = search_from + rel;
+        search_from = pos + BLAKE3_PREFIX.len();
+        let at_boundary = pos == 0 || matches!(refname.as_bytes()[pos - 1], b'/' | b'.' | b'+');
+        if !at_boundary {
+            let after = &refname[search_from..];
+            let first_seg = after.split(['~', '^', '@', ':', '-', '/', '.', '+']).next().unwrap_or("");
+            if first_seg.len() >= 8 && first_seg.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!("malformed blake3 digest pin not at a '+', '/', or '.' boundary in refname {refname:?}"));
+            }
+        }
+    }
+    if found.is_some() && (refname.contains('^') || refname.contains('~') || refname.contains("..") || refname.contains(':') || refname.contains("@{")) {
         return Err(format!("ambiguous revision walk operator on digest-bound ref {refname:?}"));
     }
     Ok(found)

@@ -331,6 +331,7 @@ impl ObjectIndex {
         if env::var_os("GIT_OBJECT_DIRECTORY").is_some_and(|v| !v.is_empty())
             || env::var_os("GIT_ALTERNATE_OBJECT_DIRECTORIES").is_some_and(|v| !v.is_empty())
             || env::var_os("GIT_GRAFT_FILE").is_some_and(|v| !v.is_empty())
+            || env::var_os("GIT_SHALLOW_FILE").is_some_and(|v| !v.is_empty())
         {
             return None;
         }
@@ -707,24 +708,26 @@ impl DiskCache {
             p.idx_fp.encode(&mut out);
         }
 
+        // Reserve 32 bytes for trailing BLAKE3 checksum + 4 section u32 headers (16 bytes).
+        let max_body_bytes = MAX_CACHE_FILE_BYTES.saturating_sub(32);
         let mut budget = MAX_CACHE_ENTRIES;
-        write_section(&mut out, &self.verified_commits, &mut budget, |out, e| {
+        write_section(&mut out, &self.verified_commits, &mut budget, max_body_bytes.saturating_sub(12), |out, e| {
             encode_deps(out, &e.deps)?;
             out.extend_from_slice(&e.dig);
             put_u32_count(out, e.legacy_gl)
         })?;
-        write_section(&mut out, &self.trees_pack, &mut budget, |out, e| {
+        write_section(&mut out, &self.trees_pack, &mut budget, max_body_bytes.saturating_sub(8), |out, e| {
             encode_deps(out, &e.deps)?;
             out.extend_from_slice(&e.dig);
             put_u32_count(out, e.height)?;
             put_u32_count(out, e.legacy_gl)
         })?;
-        write_section(&mut out, &self.blobs_loose, &mut budget, |out, (fp, dig)| {
+        write_section(&mut out, &self.blobs_loose, &mut budget, max_body_bytes.saturating_sub(4), |out, (fp, dig)| {
             fp.encode(out);
             out.extend_from_slice(dig);
             Some(())
         })?;
-        write_section(&mut out, &self.blobs_pack, &mut budget, |out, (pack_idx, dig)| {
+        write_section(&mut out, &self.blobs_pack, &mut budget, max_body_bytes, |out, (pack_idx, dig)| {
             out.extend_from_slice(&pack_idx.to_le_bytes());
             out.extend_from_slice(dig);
             Some(())
@@ -737,9 +740,23 @@ impl DiskCache {
 
     /// Atomically persist the validated cache to `<common_dir>/bolt-cache`.
     /// Must be called ONLY after the enclosing hook operation succeeded.
+    /// Revalidates that the pack snapshot has not changed during the hook before writing
+    /// so concurrent fetches adding colliding packs can never bind a digest to the wrong pack.
     /// I/O errors are ignored so read-only stores never fail a hook.
     pub fn persist(&mut self) {
         if !self.dirty {
+            return;
+        }
+        let Some(common_dir) = self.cache_path.parent() else {
+            return;
+        };
+        let Some(fresh) = ObjectIndex::scan(common_dir, self.index.format) else {
+            return;
+        };
+        let packs_unchanged = fresh.store_is_disjoint
+            && fresh.packs.len() == self.index.packs.len()
+            && fresh.packs.iter().zip(&self.index.packs).all(|(a, b)| a.pack_hash == b.pack_hash && a.pack_fp == b.pack_fp && a.idx_fp == b.idx_fp);
+        if !packs_unchanged {
             return;
         }
         let Some(out) = self.encode_body() else {
@@ -785,14 +802,31 @@ fn read_section<V>(
     Some(map)
 }
 
-fn write_section<V>(out: &mut Vec<u8>, map: &HashMap<GitOid, V>, budget: &mut usize, mut encode_val: impl FnMut(&mut Vec<u8>, &V) -> Option<()>) -> Option<()> {
+fn write_section<V>(
+    out: &mut Vec<u8>,
+    map: &HashMap<GitOid, V>,
+    budget: &mut usize,
+    max_end_bytes: usize,
+    mut encode_val: impl FnMut(&mut Vec<u8>, &V) -> Option<()>,
+) -> Option<()> {
+    let count_pos = out.len();
+    out.extend_from_slice(&0u32.to_le_bytes());
     let limit = map.len().min(*budget);
-    *budget -= limit;
-    put_u32_count(out, limit)?;
+    let mut written = 0usize;
+    let mut scratch = Vec::new();
     for (oid, val) in map.iter().take(limit) {
-        out.extend_from_slice(oid.as_bytes());
-        encode_val(out, val)?;
+        scratch.clear();
+        scratch.extend_from_slice(oid.as_bytes());
+        encode_val(&mut scratch, val)?;
+        if out.len().saturating_add(scratch.len()) > max_end_bytes {
+            break;
+        }
+        out.extend_from_slice(&scratch);
+        written += 1;
     }
+    *budget -= written;
+    let count_bytes = u32::try_from(written).ok()?.to_le_bytes();
+    out[count_pos..count_pos + 4].copy_from_slice(&count_bytes);
     Some(())
 }
 

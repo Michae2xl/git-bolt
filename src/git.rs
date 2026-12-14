@@ -219,15 +219,29 @@ pub fn resolve_real_git() -> Result<PathBuf, String> {
 /// recursion for `git` wrapper shims such as `jj-bolt-git`).
 pub fn resolve_real_git_with(env_override: &str, avoid_exe: Option<&Path>) -> Result<PathBuf, String> {
     let avoid_canon = avoid_exe.map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
-    let explicit = env::var(env_override).ok().filter(|s| !s.is_empty()).map(PathBuf::from).into_iter();
+    if let Some(explicit_raw) = env::var_os(env_override).filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(explicit_raw);
+        if !is_executable_file(&p) {
+            return Err(format!("{env_override}={} is not an executable file", p.display()));
+        }
+        let canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        if avoid_canon.as_deref() == Some(canon.as_path()) {
+            return Err(format!("{env_override}={} points to the wrapper executable itself", p.display()));
+        }
+        return Ok(p);
+    }
     let git_name = format!("git{}", env::consts::EXE_SUFFIX);
     // When invoked as `git bolt ...`, Git prepends `GIT_EXEC_PATH` (`.../libexec/git-core`)
     // to `PATH`. Prefer user-facing `bin/git` entries ahead of internal `git-core` copies so
     // `git bolt doctor` recommends `~/.local/bin/git` rather than `~/.local/libexec/git-core/git`.
+    // Ignore relative PATH entries so an unverified `./git` in cwd can never be executed.
     let mut normal_path = Vec::new();
     let mut git_core_path = Vec::new();
     if let Some(p) = env::var_os("PATH") {
         for d in env::split_paths(&p) {
+            if !d.is_absolute() {
+                continue;
+            }
             let cand = d.join(&git_name);
             if d.file_name() == Some(OsStr::new("git-core")) {
                 git_core_path.push(cand);
@@ -237,13 +251,15 @@ pub fn resolve_real_git_with(env_override: &str, avoid_exe: Option<&Path>) -> Re
         }
     }
     let fallbacks = ["/opt/homebrew/bin/git", "/usr/local/bin/git", "/usr/bin/git"].into_iter().map(PathBuf::from);
-    explicit
-        .chain(normal_path)
+    normal_path
+        .into_iter()
         .chain(git_core_path)
         .chain(fallbacks)
         .filter(|p| is_executable_file(p))
-        .map(|p| fs::canonicalize(&p).unwrap_or(p))
-        .find(|p| avoid_canon.as_deref() != Some(p.as_path()))
+        .find(|p| {
+            let canon = fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+            avoid_canon.as_deref() != Some(canon.as_path())
+        })
         .ok_or_else(|| format!("could not locate `git` executable on PATH (set {env_override} to override)"))
 }
 
@@ -340,6 +356,8 @@ pub fn scrubbed_git_cmd(real_git: &Path, git_dir: Option<&Path>) -> Command {
         "GIT_ALTERNATE_OBJECT_DIRECTORIES",
         "GIT_INDEX_FILE",
         "GIT_GRAFT_FILE",
+        "GIT_SHALLOW_FILE",
+        "GIT_CONFIG",
         "GIT_EXEC_PATH",
     ] {
         cmd.env_remove(var);
@@ -550,9 +568,11 @@ impl GitRepo {
     }
 
     pub fn config_get_checked(&self, key: &str) -> Result<Option<String>, String> {
-        let out = self.run_output(["config", "--get", "--", key])?;
+        let out = self.run_output(["config", "--null", "--get", "--", key])?;
         if out.status.success() {
-            return Ok(Some(Self::decode_git_line(out.stdout, &format!("git config value for {key}"))?));
+            let raw = out.stdout.strip_suffix(b"\0").ok_or_else(|| format!("unterminated git config value for {key}"))?;
+            let val = std::str::from_utf8(raw).map_err(|_| format!("non-UTF-8 git config value for {key}"))?;
+            return Ok(Some(val.to_owned()));
         }
         if out.status.code() == Some(1) {
             return Ok(None);
@@ -581,12 +601,15 @@ impl GitRepo {
         if rev.is_empty() || rev.starts_with('-') {
             return Ok(None);
         }
-        let out = self.run_output(["rev-parse", "--verify", "--symbolic-full-name", rev])?;
+        let out = self.run_output(["rev-parse", "--verify", "--symbolic-full-name", "--end-of-options", rev])?;
         if !out.status.success() {
             return Ok(None);
         }
         let trimmed = Self::decode_git_line(out.stdout, "refname")?;
         if trimmed.is_empty() {
+            if String::from_utf8_lossy(&out.stderr).contains("is ambiguous") {
+                return Err(format!("revision {:?} is ambiguous (matches multiple refs)", sanitize_for_tty(rev)));
+            }
             return Ok(None);
         }
         if trimmed.contains('\n') {
@@ -596,7 +619,18 @@ impl GitRepo {
     }
 
     pub fn for_each_ref_oid(&self, pattern: Option<&str>) -> Result<Vec<(String, GitOid)>, String> {
-        let mut args: Vec<OsString> = vec!["for-each-ref".into(), "--format=%(objectname) %(refname)".into()];
+        self.for_each_ref_oid_filtered(pattern, false)
+    }
+
+    /// List direct (non-symbolic) refs only, excluding symbolic refs such as
+    /// `refs/remotes/origin/HEAD` so ref-rollback transactions never fail with
+    /// duplicate updates via symref dereferencing.
+    pub fn for_each_direct_ref_oid(&self, pattern: Option<&str>) -> Result<Vec<(String, GitOid)>, String> {
+        self.for_each_ref_oid_filtered(pattern, true)
+    }
+
+    fn for_each_ref_oid_filtered(&self, pattern: Option<&str>, skip_symrefs: bool) -> Result<Vec<(String, GitOid)>, String> {
+        let mut args: Vec<OsString> = vec!["for-each-ref".into(), "--format=%(objectname)\t%(symref)\t%(refname)".into()];
         if let Some(p) = pattern {
             args.push("--".into());
             args.push(p.into());
@@ -610,11 +644,15 @@ impl GitRepo {
             if raw_line.is_empty() {
                 continue;
             }
-            let Some(sp) = raw_line.iter().position(|&b| b == b' ') else {
-                return Err("malformed git for-each-ref output line".into());
-            };
-            let hex = std::str::from_utf8(&raw_line[..sp]).map_err(|_| "non-UTF-8 oid in for-each-ref".to_string())?;
-            let refname = std::str::from_utf8(&raw_line[sp + 1..]).map_err(|_| "non-UTF-8 refname in for-each-ref".to_string())?;
+            let mut cols = raw_line.splitn(3, |&b| b == b'\t');
+            let hex_b = cols.next().ok_or("malformed git for-each-ref output line")?;
+            let sym_b = cols.next().ok_or("malformed git for-each-ref output line")?;
+            let ref_b = cols.next().ok_or("malformed git for-each-ref output line")?;
+            if skip_symrefs && !sym_b.is_empty() {
+                continue;
+            }
+            let hex = std::str::from_utf8(hex_b).map_err(|_| "non-UTF-8 oid in for-each-ref".to_string())?;
+            let refname = std::str::from_utf8(ref_b).map_err(|_| "non-UTF-8 refname in for-each-ref".to_string())?;
             let oid = GitOid::from_hex(hex, self.object_format)?;
             refs.push((refname.to_owned(), oid));
         }
@@ -861,26 +899,33 @@ pub fn parse_commit_tree_and_parents(raw: &[u8]) -> Result<(Oid, Vec<Oid>), Stri
     Ok((t.as_sha1()?, ps.into_iter().map(GitOid::as_sha1).collect::<Result<Vec<_>, _>>()?))
 }
 
-/// Parse the `object <hex>` and `type <kind>` headers of a raw Git annotated tag for `fmt`.
+/// Parse the canonical positional `object <hex>`, `type <kind>`, and `tag <name>` headers
+/// of a raw Git annotated tag for `fmt`.
 pub fn parse_tag_target_oid(raw: &[u8], fmt: ObjectFormat) -> Result<(GitOid, ObjKind), String> {
     let (header_bytes, _) = split_header_body(raw);
-    let mut target: Option<GitOid> = None;
-    let mut kind: Option<ObjKind> = None;
-    for line in header_bytes.split(|&b| b == b'\n') {
-        if let Some(rest) = line.strip_prefix(b"object ") {
-            if target.is_some() {
-                return Err("tag has duplicate object headers".into());
-            }
-            let s = std::str::from_utf8(rest).map_err(|_| "non-UTF-8 tag object oid".to_string())?;
-            target = Some(GitOid::from_hex(s, fmt)?);
-        } else if let Some(rest) = line.strip_prefix(b"type ") {
-            if kind.is_some() {
-                return Err("tag has duplicate type headers".into());
-            }
-            kind = Some(ObjKind::from_bytes(rest)?);
+    let mut lines = header_bytes.split(|&b| b == b'\n');
+    let line1 = lines.next().ok_or("tag missing object header")?;
+    let obj_rest = line1.strip_prefix(b"object ").ok_or("tag must begin with `object ` header")?;
+    let obj_s = std::str::from_utf8(obj_rest).map_err(|_| "non-UTF-8 tag object oid".to_string())?;
+    let target = GitOid::from_hex(obj_s, fmt)?;
+
+    let line2 = lines.next().ok_or("tag missing type header")?;
+    let type_rest = line2.strip_prefix(b"type ").ok_or("tag second header must be `type `")?;
+    let kind = ObjKind::from_bytes(type_rest)?;
+
+    let line3 = lines.next().ok_or("tag missing `tag ` header")?;
+    if !line3.starts_with(b"tag ") {
+        return Err("tag third header must be `tag `".into());
+    }
+    for line in lines {
+        if line.starts_with(b"object ") {
+            return Err("tag has duplicate object headers".into());
+        }
+        if line.starts_with(b"type ") {
+            return Err("tag has duplicate type headers".into());
         }
     }
-    Ok((target.ok_or("tag missing object header")?, kind.ok_or("tag missing type header")?))
+    Ok((target, kind))
 }
 
 /// Parse the `object <40-hex>` and `type <kind>` headers of a SHA-1 annotated tag (1.x compatibility API).

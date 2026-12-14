@@ -609,3 +609,168 @@ fn dogfood_fixes_bare_verify_lock_unpinned_git_exec_path_and_pin_stderr() {
     let ferr = String::from_utf8_lossy(&fetch_fail.stderr);
     assert!(!ferr.contains('?'), "multi-line git fetch stderr must not garble newlines into '?': {ferr}");
 }
+
+#[test]
+fn r2_p1_yaml_flow_colon_no_infinite_loop_and_bypass_rejections() {
+    let dir = temp_dir("r2-p1-yaml");
+    let sha = "a".repeat(40);
+
+    // P1-01 (Critical): colons inside flow values (URLs, Docker images, JSON `"a":"b"`)
+    // MUST terminate immediately (no infinite loop!) and still parse normal `uses:` lines.
+    // Guard with a 2-second channel timeout so causal BASE tests fail fast instead of hanging!
+    let safe_flow = dir.join("safe-flow.yml");
+    fs::write(
+        &safe_flow,
+        format!(
+            "env: {{ URL: https://example.com, TAG: ubuntu:22.04 }}\n\
+             outputs: {{\"a\":\"b\"}}\n\
+             steps:\n\
+               - name: Build [linux\n\
+                 uses: actions/checkout@{sha}\n"
+        ),
+    )
+    .unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let safe_clone = safe_flow.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(parse_workflow_file(&safe_clone));
+    });
+    let pins = rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("P1-01: parse_workflow_file hung (>2s) on colon inside flow collection")
+        .expect("safe flow values + unbalanced `[` in plain block scalar must parse cleanly");
+    assert_eq!(pins.len(), 1);
+    assert_eq!(pins[0].repo, "actions/checkout");
+
+    // P1-02 & P1-03 (High): all exotic YAML structural `uses:` forms must fail closed!
+    let evil_cases = [
+        ("explicit-qmark-multiline.yml", "steps:\n  - ?\n      uses\n    : evil/a@v1\n"),
+        ("flow-multiline-uses.yml", "steps:\n  - {\n      uses\n      : evil/a@v1\n    }\n"),
+        ("escaped-multiline-quote.yml", "steps:\n  - \"us\\\n    es\": evil/a@v1\n"),
+        ("alias-key.yml", "x-k: &k uses\nsteps:\n  - *k : evil/a@v1\n"),
+        ("anchored-flow-seq.yml", "steps: &s [{ uses: evil/a@v1 }]\n"),
+        ("tagged-flow-seq.yml", "steps: !!seq [{ uses: evil/a@v1 }]\n"),
+        ("anchored-flow-item.yml", "steps:\n  - &s { uses: evil/a@v1 }\n"),
+        ("doc-start-flow.yml", "--- { steps: [{ uses: evil/a@v1 }] }\n"),
+        ("flow-anchored-uses.yml", "steps:\n  - { &a uses: evil/a@v1 }\n"),
+        ("flow-tagged-uses.yml", "steps:\n  - { !!str uses: evil/a@v1 }\n"),
+        ("double-prop-block-uses.yml", "steps:\n  - &a !!str uses: evil/a@v1\n"),
+    ];
+    for (name, body) in evil_cases {
+        let p = dir.join(name);
+        fs::write(&p, body).unwrap();
+        assert!(parse_workflow_file(&p).is_err(), "{name} must fail closed instead of silently returning 0 pins");
+    }
+}
+
+#[test]
+fn r2_p2_fetch_rollback_symref_anchor_order_empty_lock_tag_flags_and_issue_141() {
+    let dir = temp_dir("r2-p2-all");
+    let home = dir.join("home");
+    fs::create_dir_all(&home).unwrap();
+
+    // 1. Cloned repo with `refs/remotes/origin/HEAD -> refs/remotes/origin/main` (F1 + Neon-P2-1 + Neon-P2-2):
+    //    when remote advances default branch with a mismatched anchor tag, `git bolt fetch` MUST
+    //    (a) fail closed, (b) roll back `origin/main` AND clean `FETCH_HEAD` cleanly, and
+    //    (c) NOT poison the local notebook with the rejected commit!
+    let upstream = dir.join("upstream");
+    fs::create_dir_all(&upstream).unwrap();
+    git_ok(&upstream, &home, &["init", "--quiet", "-b", "main"]);
+    fs::write(upstream.join("a.txt"), "v1\n").unwrap();
+    git_ok(&upstream, &home, &["add", "."]);
+    git_ok(&upstream, &home, &["commit", "--quiet", "-m", "v1"]);
+
+    let clone_dir = dir.join("clone");
+    git_ok(&dir, &home, &["clone", "--quiet", upstream.to_str().unwrap(), clone_dir.to_str().unwrap()]);
+    let orig_origin_main = git_ok(&clone_dir, &home, &["rev-parse", "refs/remotes/origin/main"]);
+    // Confirm symref `refs/remotes/origin/HEAD` exists on the standard clone!
+    assert!(git_ok(&clone_dir, &home, &["symbolic-ref", "refs/remotes/origin/HEAD"]).contains("origin/main"));
+
+    let nb_dir = dir.join("nb");
+    assert!(bolt(&clone_dir, &home, &["scan", "--notebook", nb_dir.to_str().unwrap()]).status.success());
+
+    // Advance upstream with a new commit + forged anchor tag carrying a wrong Bolt-Commit digest!
+    fs::write(upstream.join("a.txt"), "v2-forged-tag\n").unwrap();
+    git_ok(&upstream, &home, &["add", "."]);
+    git_ok(&upstream, &home, &["commit", "--quiet", "-m", "v2"]);
+    let bad_c2 = git_ok(&upstream, &home, &["rev-parse", "HEAD"]).trim().to_owned();
+    let fake_b3 = "f".repeat(64);
+    git_ok(&upstream, &home, &["tag", "-a", "v2.0.0", "-m", &format!("bad\n\nBolt-Commit: blake3:{fake_b3}\n")]);
+
+    let fetch_bad = bolt(&clone_dir, &home, &["fetch", "--notebook", nb_dir.to_str().unwrap(), "origin", "--tags"]);
+    assert_eq!(fetch_bad.status.code(), Some(2), "forged anchor tag must exit 2: {}", String::from_utf8_lossy(&fetch_bad.stderr));
+    let ferr = String::from_utf8_lossy(&fetch_bad.stderr);
+    assert!(!ferr.contains("WARNING: failed to restore pre-fetch refs"), "symref rollback must succeed cleanly: {ferr}");
+    assert_eq!(git_ok(&clone_dir, &home, &["rev-parse", "refs/remotes/origin/main"]), orig_origin_main, "origin/main must roll back");
+    assert!(!clone_dir.join(".git/FETCH_HEAD").exists(), "FETCH_HEAD must be removed on rollback");
+    let shard = nb_dir.join(format!("{}.tsv", &bad_c2[..2]));
+    let nb = git_bolt::notebook::Notebook::load(&shard).unwrap();
+    let bad_oid = GitOid::from_hex_auto(&bad_c2).unwrap();
+    assert!(nb.get(git_bolt::git::ObjKind::Commit, &bad_oid).is_none(), "rejected commit must NOT poison notebook");
+
+    // 2. Present-but-empty `.bolt/pins.lock` must NOT be treated as "pins not configured" (F5)!
+    fs::create_dir_all(clone_dir.join(".github/workflows")).unwrap();
+    fs::write(clone_dir.join(".github/workflows/ci.yml"), format!("steps:\n  - uses: actions/checkout@{}\n", "b".repeat(40))).unwrap();
+    fs::create_dir_all(clone_dir.join(".bolt")).unwrap();
+    fs::write(clone_dir.join(".bolt/pins.lock"), "# git-bolt-pins-v2\n").unwrap();
+    let empty_lock_ver = bolt(&clone_dir, &home, &["verify", "--notebook", nb_dir.to_str().unwrap()]);
+    assert_eq!(empty_lock_ver.status.code(), Some(1), "empty pins.lock must fail closed on bare verify");
+
+    // 3. Non-collision error on a branch containing "collision" in its name must exit 1, NOT 2 (F3)!
+    git_ok(&clone_dir, &home, &["checkout", "--quiet", "-b", "fix-collision-test"]);
+    let bad_opt = bolt(&clone_dir, &home, &["scan", "--collision-flag"]);
+    assert_eq!(bad_opt.status.code(), Some(1), "unknown flag containing 'collision' must exit 1, not 2");
+
+    // 4. `git bolt tag --unsigned` succeeds even when `tag.gpgSign=true`, preserves `#` Markdown headings,
+    //    and conflicting `-s --unsigned` / `-s --format` / `-s --lightweight` fail closed (P1-C02/C03, P2-C05)!
+    git_ok(&clone_dir, &home, &["config", "tag.gpgSign", "true"]);
+    let utag = bolt(&clone_dir, &home, &["tag", "v1.0.0-md", "--unsigned", "-m", "# Release 1.0\n\nBody text"]);
+    assert!(utag.status.success(), "--unsigned must override tag.gpgSign=true: {}", String::from_utf8_lossy(&utag.stderr));
+    let raw_tag = git_ok(&clone_dir, &home, &["cat-file", "-p", "refs/tags/v1.0.0-md"]);
+    assert!(raw_tag.contains("# Release 1.0"), "tag message must preserve Markdown headings verbatim:\n{raw_tag}");
+    assert!(!bolt(&clone_dir, &home, &["tag", "v1.0.1", "-s", "--unsigned"]).status.success());
+    assert!(!bolt(&clone_dir, &home, &["tag", "v1.0.1", "-s", "--lightweight"]).status.success());
+    assert!(!bolt(&clone_dir, &home, &["tag", "v1.0.1", "-s", "--format"]).status.success());
+
+    // 5. Non-boundary blake3 pin (`v2.0.0-blake3-<64hex>`) and `:` / `@{` walk ops fail closed (P3-01)!
+    let h64 = "c".repeat(64);
+    assert!(git_bolt::hex::extract_blake3_pin_from_refname(&format!("refs/tags/v2.0.0-blake3-{h64}")).is_err());
+    assert!(git_bolt::hex::extract_blake3_pin_from_refname(&format!("HEAD:dir/x+blake3-{h64}")).is_err());
+
+    // 6. Notebook::save rejects ObjKind::Tag (P2-C03)!
+    let mut bad_nb = git_bolt::notebook::Notebook::default();
+    bad_nb.check_and_record(git_bolt::git::ObjKind::Tag, bad_oid, [0x11; 32]).unwrap();
+    assert!(bad_nb.save(&dir.join("bad-tag.tsv")).is_err());
+
+    // 7. Issue #141 (@Yonkoo11): unwritable Notebook prints recovery hint AND `doctor` flags FAIL notebook!
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let ro_dir = dir.join("ro-nb");
+        fs::create_dir_all(&ro_dir).unwrap();
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let ro_scan = Command::new(env!("CARGO_BIN_EXE_git-bolt"))
+            .current_dir(&clone_dir)
+            .env("HOME", &home)
+            .env("GIT_BOLT_NOTEBOOK", &ro_dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["scan"])
+            .output()
+            .unwrap();
+        assert!(!ro_scan.status.success());
+        let ro_err = String::from_utf8_lossy(&ro_scan.stderr);
+        assert!(ro_err.contains("GIT_BOLT_NOTEBOOK") && ro_err.contains("git bolt disable"), "missing #141 recovery hint: {ro_err}");
+
+        let doc = Command::new(env!("CARGO_BIN_EXE_git-bolt"))
+            .current_dir(&clone_dir)
+            .env("HOME", &home)
+            .env("GIT_BOLT_NOTEBOOK", &ro_dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["doctor"])
+            .output()
+            .unwrap();
+        let doc_out = String::from_utf8_lossy(&doc.stdout);
+        assert!(!doc.status.success() && doc_out.contains("FAIL notebook:"), "doctor must flag unwritable notebook:\n{doc_out}");
+        let _ = fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755));
+    }
+}

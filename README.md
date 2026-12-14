@@ -53,7 +53,7 @@ The local record is the **Notebook**. It's append-only and divided into 256 shar
 ~/.local/share/git-bolt/notebook/<00..ff>.tsv
 ```
 
-The Notebook records BLAKE3 digests for commits, trees, and blobs (and rejects reusing the same Git object ID across different object kinds). Tags are never Notebook keys; tags are verified through the anchors they carry.
+The Notebook records BLAKE3 digests for commits, trees, and blobs (and rejects reusing the same Git object ID across different object kinds). Tags are never Notebook keys; tags are verified through the anchors they carry. For read-only `$HOME` or sandboxed environments, set `GIT_BOLT_NOTEBOOK=<writable-dir>`, set `GIT_BOLT_NO_NOTEBOOK=1`, or set `bolt.notebook = false`.
 
 `git bolt enable` installs one read-only `reference-transaction` hook. It leaves `core.hooksPath` alone and never rewrites a commit. As Git updates references, the hook checks three things:
 

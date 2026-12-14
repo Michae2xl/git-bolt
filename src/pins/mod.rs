@@ -186,7 +186,7 @@ where
 
 fn init_bare_temp(real_git: &Path, dir: &Path, fmt: ObjectFormat) -> Result<(), String> {
     let args: &[&str] = match fmt {
-        ObjectFormat::Sha1 => &["init", "--bare", "--quiet"],
+        ObjectFormat::Sha1 => &["init", "--bare", "--object-format=sha1", "--quiet"],
         ObjectFormat::Sha256 => &["init", "--bare", "--object-format=sha256", "--quiet"],
     };
     let out = run_temp_git(real_git, dir, args, "git init --bare")?;
@@ -655,10 +655,16 @@ pub fn lock_pins(
     check_only: bool,
     opts: &PinOptions,
 ) -> Result<(usize, usize, usize), PinError> {
-    if let Some(parent) = lockfile_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+    // Place the advisory lock inside `.git/` (when inside a repo) rather than in the tracked
+    // `.bolt/` worktree directory so `git bolt lock` never leaves an untracked `.pins.lock.lock`.
+    let lock_target = if let Some(parent) = lockfile_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         refuse_symlink(parent).map_err(PinError::policy)?;
+        GitRepo::open(Some(parent)).or_else(|_| GitRepo::open(None)).ok().map(|r| r.git_dir.join("bolt-pins-lock"))
+    } else {
+        GitRepo::open(None).ok().map(|r| r.git_dir.join("bolt-pins-lock"))
     }
-    let _lock = if check_only { None } else { Some(FileLock::acquire(lockfile_path).map_err(PinError::policy)?) };
+    .unwrap_or_else(|| lockfile_path.to_path_buf());
+    let _lock = if check_only { None } else { Some(FileLock::acquire(&lock_target).map_err(PinError::policy)?) };
     let existing = if fs::symlink_metadata(lockfile_path).is_ok() { parse_lockfile(lockfile_path).map_err(PinError::policy)? } else { BTreeMap::new() };
 
     let mut desired: BTreeMap<(String, GitOid), LockEntry> = BTreeMap::new();

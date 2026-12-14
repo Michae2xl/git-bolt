@@ -330,7 +330,7 @@ fn openpgp_mock_program_resigns_enforces_key_match_and_handles_failure() {
     let fail_marker = root.join("fail-next");
     let mock_gpg = root.join("mock-gpg.sh");
     let script = format!(
-        "#!/bin/sh\nset -eu\ncase \"$*\" in\n  *--verify*)\n    cat >/dev/null\n    sig=\"\"\n    prev=\"\"\n    for a in \"$@\"; do\n      if [ \"$prev\" = \"--verify\" ]; then sig=\"$a\"; break; fi\n      prev=\"$a\"\n    done\n    if cmp -s \"$sig\" '{}'; then\n      echo '[GNUPG:] VALIDSIG AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA 2026-12-02 1796224421 0 4 0 22 8 00 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' >&2\n      exit 0\n    elif cmp -s \"$sig\" '{}'; then\n      echo '[GNUPG:] VALIDSIG BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB 2026-12-02 1796224421 0 4 0 22 8 00 BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB' >&2\n      exit 0\n    else\n      echo '[GNUPG:] BADSIG 0000000000000000' >&2\n      exit 1\n    fi\n    ;;\nesac\ncat >/dev/null\nif [ -f '{}' ]; then\n  echo 'mock gpg error' >&2\n  exit 2\nfi\necho '[GNUPG:] SIG_CREATED D 22 8 00 1796224421 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' >&2\ncase \"$*\" in\n  *KEYB*) cat '{}' ;;\n  *) cat '{}' ;;\nesac\n",
+        "#!/bin/sh\nset -eu\ncase \"$*\" in\n  *--verify*)\n    cat >/dev/null\n    sig=\"\"\n    prev=\"\"\n    sfd=2\n    for a in \"$@\"; do\n      if [ \"$a\" = \"--status-fd=1\" ]; then sfd=1; fi\n      if [ \"$prev\" = \"--verify\" ]; then sig=\"$a\"; break; fi\n      prev=\"$a\"\n    done\n    if cmp -s \"$sig\" '{}'; then\n      echo '[GNUPG:] VALIDSIG AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA 2026-12-02 1796224421 0 4 0 22 8 00 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' >&$sfd\n      exit 0\n    elif cmp -s \"$sig\" '{}'; then\n      echo '[GNUPG:] VALIDSIG BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB 2026-12-02 1796224421 0 4 0 22 8 00 BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB' >&$sfd\n      exit 0\n    else\n      echo '[GNUPG:] BADSIG 0000000000000000' >&$sfd\n      exit 1\n    fi\n    ;;\nesac\ncat >/dev/null\nif [ -f '{}' ]; then\n  echo 'mock gpg error' >&2\n  exit 2\nfi\necho '[GNUPG:] SIG_CREATED D 22 8 00 1796224421 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' >&2\ncase \"$*\" in\n  *KEYB*) cat '{}' ;;\n  *) cat '{}' ;;\nesac\n",
         armor_a_path.display(),
         armor_b_path.display(),
         fail_marker.display(),
@@ -423,7 +423,7 @@ fn x509_mock_program_resigns_and_enforces_signer_id_match() {
 
     let mock_gpgsm = root.join("mock-gpgsm.sh");
     let script = format!(
-        "#!/bin/sh\nset -eu\ncase \"$*\" in\n  *--verify*)\n    cat >/dev/null\n    sig=\"\"\n    prev=\"\"\n    for a in \"$@\"; do\n      if [ \"$prev\" = \"--verify\" ]; then sig=\"$a\"; break; fi\n      prev=\"$a\"\n    done\n    if cmp -s \"$sig\" '{}'; then\n      echo '[GNUPG:] VALIDSIG 1111111111111111111111111111111111111111' >&2\n      exit 0\n    elif cmp -s \"$sig\" '{}'; then\n      echo '[GNUPG:] VALIDSIG 2222222222222222222222222222222222222222' >&2\n      exit 0\n    else\n      echo '[GNUPG:] BADSIG' >&2\n      exit 1\n    fi\n    ;;\nesac\ncat >/dev/null\necho '[GNUPG:] SIG_CREATED D 1 8 00 1796224421 BBBB' >&2\ncase \"$*\" in\n  *CERTB*) cat '{}' ;;\n  *) cat '{}' ;;\nesac\n",
+        "#!/bin/sh\nset -eu\ncase \"$*\" in\n  *--verify*)\n    cat >/dev/null\n    sig=\"\"\n    prev=\"\"\n    sfd=2\n    for a in \"$@\"; do\n      if [ \"$a\" = \"--status-fd=1\" ]; then sfd=1; fi\n      if [ \"$prev\" = \"--verify\" ]; then sig=\"$a\"; break; fi\n      prev=\"$a\"\n    done\n    if cmp -s \"$sig\" '{}'; then\n      echo '[GNUPG:] VALIDSIG 1111111111111111111111111111111111111111' >&$sfd\n      exit 0\n    elif cmp -s \"$sig\" '{}'; then\n      echo '[GNUPG:] VALIDSIG 2222222222222222222222222222222222222222' >&$sfd\n      exit 0\n    else\n      echo '[GNUPG:] BADSIG' >&$sfd\n      exit 1\n    fi\n    ;;\nesac\ncat >/dev/null\necho '[GNUPG:] SIG_CREATED D 1 8 00 1796224421 BBBB' >&2\ncase \"$*\" in\n  *CERTB*) cat '{}' ;;\n  *) cat '{}' ;;\nesac\n",
         cms_a.display(),
         cms_b.display(),
         cms_b.display(),
@@ -737,9 +737,13 @@ fn multi_signature_openpgp_armor_is_rejected_and_subpacket_len_224_accepted() {
     let script = format!(
         "#!/bin/sh\n\
          cat >/dev/null\n\
+         sfd=2\n\
+         for a in \"$@\"; do\n\
+           if [ \"$a\" = \"--status-fd=1\" ]; then sfd=1; fi\n\
+         done\n\
          for a in \"$@\"; do\n\
            if [ \"$a\" = \"--verify\" ]; then\n\
-             echo \"[GNUPG:] VALIDSIG {fpr_hex} 2026-12-02 1796200000 0 4 0 1 8 00 {fpr_hex}\" >&2\n\
+             echo \"[GNUPG:] VALIDSIG {fpr_hex} 2026-12-02 1796200000 0 4 0 1 8 00 {fpr_hex}\" >&$sfd\n\
              exit 0\n\
            fi\n\
          done\n\

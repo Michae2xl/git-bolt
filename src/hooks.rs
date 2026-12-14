@@ -274,6 +274,8 @@ pub fn run_post_commit_hook() -> Result<(), String> {
     if hook_disabled() {
         return Ok(());
     }
+    // Intentionally scrub `GIT_DIR` via `GitRepo::open(None)` so a poisoned `GIT_DIR` env var
+    // cannot steer `post-commit`/`post-merge`/`post-rewrite` to the wrong repository.
     let mut repo = GitRepo::open(None)?;
     let head_oid = repo.rev_parse_oid("HEAD")?;
     stamp_head(&mut repo, head_oid, None)
@@ -319,19 +321,17 @@ pub fn run_post_rewrite_hook() -> Result<(), String> {
     let mut repo = GitRepo::open(None)?;
     let head_oid = repo.rev_parse_oid("HEAD")?;
     let head_hex = head_oid.to_hex();
-    let mut saw_any = false;
     let mut head_was_rewritten = false;
     for line in text.lines() {
         if line.is_empty() {
             continue;
         }
-        saw_any = true;
         if line.split(' ').nth(1) == Some(head_hex.as_str()) {
             head_was_rewritten = true;
             break;
         }
     }
-    if saw_any && !head_was_rewritten {
+    if !head_was_rewritten {
         return Ok(());
     }
     stamp_head(&mut repo, head_oid, None)
@@ -380,7 +380,7 @@ pub fn load_missing_policy(repo: &GitRepo) -> Result<MissingPolicy, String> {
 }
 
 /// True for non-bare local branch and operational refs (`HEAD`, `refs/heads/*`,
-/// `refs/stash`, `refs/notes/*`, `refs/bisect/*`, `refs/replace/*`, `refs/jj/*`, `*_HEAD`, `AUTO_MERGE`)
+/// `refs/stash`, `refs/notes/*`, `refs/bisect/*`, `refs/rewritten/*`, `refs/jj/*`, `*_HEAD`, `AUTO_MERGE`)
 /// that Git or Jujutsu updates locally without incoming remote commits; these are still verified for
 /// BLAKE3 tampering and `+blake3-` ref pins, but are exempt from `bolt.missing` rejection.
 fn is_local_operational_ref(is_bare: bool, refname: &str) -> bool {
@@ -405,8 +405,16 @@ pub(crate) fn verify_ref_commit_in_session(
     compute_plain_digest: bool,
     session: &mut VerifySession,
 ) -> Result<VerifyReportOid, String> {
-    let report =
-        verify_commit_chain_in_session_oid(repo, ctx, commit_oid, pin, compute_plain_digest, session).map_err(|e| format!("ref {safe_ref}: {}", e.message))?;
+    let report = verify_commit_chain_in_session_oid(repo, ctx, commit_oid, pin, compute_plain_digest, session).map_err(|e| {
+        if e.kind == ChainErrorKind::Mismatch {
+            format!("ref {safe_ref}: COLLISION / DIGEST MISMATCH: {}", e.message)
+        } else {
+            format!("ref {safe_ref}: {}", e.message)
+        }
+    })?;
+    if let CommitmentStatus::DigestMismatch { message } = &report.status {
+        return Err(format!("ref {safe_ref}: COLLISION / DIGEST MISMATCH: {message}"));
+    }
     if let Some(msg) = report.status.failure_message() {
         return Err(format!("ref {safe_ref}: {msg}"));
     }
@@ -449,7 +457,9 @@ fn verify_single_ref_inner(
     // trailers, verify the signed `tag <name>` header matches the ref name and enforce
     // both anchored BLAKE3 commitments alongside any `+blake3-` refname pin.
     if let Some(bare_tag) = refname.strip_prefix("refs/tags/") {
-        if let Ok((ObjKind::Tag, raw_tag)) = repo.read_object_oid(new_oid) {
+        let (kind, _) = repo.object_info_oid(new_oid).map_err(|e| format!("ref {safe_ref}: {}", e.message))?;
+        if kind == ObjKind::Tag {
+            let (_, raw_tag) = repo.read_object_oid(new_oid).map_err(|e| format!("ref {safe_ref}: {}", e.message))?;
             let parsed = crate::anchor::parse_anchor_tag_object(&raw_tag)?;
             let has_anchor = parsed.tree_digest.is_some() || parsed.commit_digest.is_some();
             if has_anchor && parsed.inner_name != bare_tag {
@@ -534,9 +544,10 @@ fn verify_ref_batch_oid(repo: &mut GitRepo, updates: &[RefUpdateOid]) -> Result<
         };
         let res = verify_single_ref_inner(repo, &ctx, &u.refname, &new_oid, missing_policy, record_notebook, &mut session)?;
         if res.is_none() && record_notebook {
-            if let Ok((kind, _)) = repo.object_info_oid(&new_oid) {
-                hash_standalone_object(repo, &ctx, kind, &new_oid, &mut standalone_cache).map_err(|e| format!("ref {}: {e}", sanitize_for_tty(&u.refname)))?;
-            }
+            let (target_kind, target_oid) =
+                crate::notebook::peel_tag_chain(repo, &new_oid).map_err(|e| format!("ref {}: {e}", sanitize_for_tty(&u.refname)))?;
+            hash_standalone_object(repo, &ctx, target_kind, &target_oid, &mut standalone_cache)
+                .map_err(|e| format!("ref {}: {e}", sanitize_for_tty(&u.refname)))?;
         }
     }
 
@@ -650,7 +661,7 @@ pub fn parse_ref_transaction_lines(stdin_bytes: &[u8]) -> Result<Vec<RefUpdate>,
         .collect()
 }
 
-fn open_repo_for_ref_tx() -> Result<GitRepo, String> {
+fn open_repo_for_hook() -> Result<GitRepo, String> {
     match env::var_os("GIT_DIR").filter(|v| !v.is_empty()) {
         Some(gd) => GitRepo::open_with_git_dir(std::path::Path::new(&gd)),
         None => GitRepo::open(None),
@@ -686,13 +697,13 @@ pub fn run_reference_transaction_hook(phase: &str) -> Result<(), String> {
     });
     if !needs_repo {
         if detected_fmt.is_some()
-            && let Ok(repo) = open_repo_for_ref_tx()
+            && let Ok(repo) = open_repo_for_hook()
         {
             check_tx_format(detected_fmt, &repo)?;
         }
         return Ok(());
     }
-    let mut repo = open_repo_for_ref_tx()?;
+    let mut repo = open_repo_for_hook()?;
     check_tx_format(detected_fmt, &repo)?;
     verify_ref_batch_oid(&mut repo, &updates)
 }
@@ -716,6 +727,12 @@ pub fn inspect_revision_oid(
     })?;
 
     let mut report = inspect_commit_chain_oid(repo, &ctx, &commit_oid, want_dig.as_ref(), !no_shallow, true)?;
+    if let Some(expected) = want_dig
+        && report.status.failure_message().is_none()
+        && report.digest != Some(expected)
+    {
+        return Err(format!("pinned BLAKE3 digest {} could not be verified (shallow boundary?)", to_hex(&expected)));
+    }
     if verify_submodules && report.status == CommitmentStatus::Verified {
         verify_checked_out_submodules_oid_with_options(repo, &ctx, &mut report, !no_shallow)?;
     }
@@ -919,6 +936,12 @@ pub fn coverage_report_verbose(repo: &mut GitRepo, verbose: bool) -> Result<Stri
         };
         total_refs += 1;
         let rep = verify_commit_chain_in_session_oid(repo, &ctx, &commit_oid, None, false, &mut session)?;
+        if let CommitmentStatus::DigestMismatch { message } = &rep.status {
+            return Err(format!("ref {}: COLLISION / DIGEST MISMATCH: {message}", sanitize_for_tty(refname)));
+        }
+        if let Some(msg) = rep.status.failure_message() {
+            return Err(format!("ref {}: {msg}", sanitize_for_tty(refname)));
+        }
         if rep.tip_carries_lines {
             carrying_refs += 1;
         } else {
@@ -1023,16 +1046,19 @@ pub fn create_bolt_tag(repo: &mut GitRepo, prefix: &str, rev: &str, message: Opt
 
     let commit_hex = commit_oid.to_hex();
     let out = if lightweight {
-        repo.run_output(["tag", "--", &tag, &commit_hex])?
+        repo.run_output(["-c", "tag.gpgSign=false", "tag", "--", &tag, &commit_hex])?
     } else {
         let default_msg = format!("{prefix} (blake3:{})", to_hex(&dig));
         let msg = message.unwrap_or(&default_msg);
-        repo.run_output(["tag", "-a", "-m", msg, "--", &tag, &commit_hex])?
+        repo.run_output(["-c", "tag.gpgSign=false", "tag", "-a", "-m", msg, "--", &tag, &commit_hex])?
     };
     if !out.status.success() {
         return Err(format!("git tag failed for {:?}: {}", sanitize_for_tty(&tag), String::from_utf8_lossy(&out.stderr).trim()));
     }
-    let _ = verify_bolt_tag(repo, &tag)?;
+    if let Err(err) = verify_bolt_tag(repo, &tag) {
+        let _ = repo.run_output(["tag", "-d", "--", &tag]);
+        return Err(err);
+    }
     Ok(tag)
 }
 
@@ -1078,6 +1104,13 @@ fn unquote_posix_single_quoted(s: &str) -> Option<(String, &str)> {
 
 /// Extract the configured `git-bolt` executable path from a `hook.bolt-*.command` value.
 pub(crate) fn extract_hook_exe_path(cmd: &str) -> Option<String> {
+    if let Some(rest) = cmd.trim().strip_prefix("[ -x ") {
+        if let Some((path, tail)) = unquote_posix_single_quoted(rest) {
+            if tail.starts_with(" ] ||") {
+                return Some(path);
+            }
+        }
+    }
     let tail = cmd.rsplit_once("; exec ").map_or(cmd.trim(), |(_, rhs)| rhs.trim());
     let tail = tail.strip_prefix("exec ").map_or(tail, str::trim_start);
     if tail.starts_with('\'') {
@@ -1195,6 +1228,25 @@ pub fn doctor_report() -> DoctorReport {
             }
         },
         Err(e) => lines.push(format!("WARN policy: could not read bolt.resign ({e})")),
+    }
+
+    // Notebook writability check (issue #141): catch read-only $HOME / sandboxed data dirs upfront.
+    if env::var_os("GIT_BOLT_NO_NOTEBOOK").is_some_and(|v| v == "1") {
+        lines.push("INFO notebook: disabled via GIT_BOLT_NO_NOTEBOOK=1".into());
+    } else {
+        match Notebook::default_path() {
+            Ok(nb_path) => match crate::notebook::check_notebook_writable(&nb_path) {
+                Ok(()) => lines.push(format!("PASS notebook: {} (writable)", nb_path.display())),
+                Err(e) => {
+                    ok = false;
+                    lines.push(format!("FAIL notebook: {e}"));
+                }
+            },
+            Err(e) => {
+                ok = false;
+                lines.push(format!("FAIL notebook: {e}"));
+            }
+        }
     }
 
     // Repository-specific checks (only when run inside a Git repository).

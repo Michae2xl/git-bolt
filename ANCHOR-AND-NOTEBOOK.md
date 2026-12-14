@@ -70,7 +70,9 @@ Rows are sharded by the first byte of `<git-oid>`, so lookups touch only the sha
 
 Rows are only ever added. If an object ID arrives with a different BLAKE3 digest—or reuses a recorded object ID under a different kind (`blob`, `tree`, or `commit`)—`git-bolt` writes nothing and exits `2`. The hook aborts the reference update; `git bolt fetch` restores the refs it moved.
 
-Writers acquire kernel-released advisory locks on touched shards in ascending byte order, reload and verify every touched shard, and only write once every check passes. A collision leaves the Notebook unchanged.
+Writers acquire a single kernel-released directory advisory lock on the Notebook, reload and verify every touched shard, and only write once every check passes. A collision leaves the Notebook unchanged.
+
+In read-only `$HOME` or sandboxed environments where the default data directory is not writable, redirect the Notebook with `GIT_BOLT_NOTEBOOK=<writable-dir>`, disable it for one command with `GIT_BOLT_NO_NOTEBOOK=1`, disable it in Git config with `git config --global bolt.notebook false`, or run `git bolt disable`. `git bolt doctor` checks Notebook writability upfront.
 
 ## How the two cover for each other
 

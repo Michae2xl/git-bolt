@@ -201,7 +201,8 @@ impl DigestCache {
         self.commits.values().filter(|m| m.verified.as_ref().is_some_and(|info| info.status == super::verify::CommitmentStatus::Verified)).count()
     }
 
-    /// Iterate every `(ObjKind, GitOid, B3Digest)` computed in memory during this operation.
+    /// Iterate digests currently retained in this cache (memoized blobs, plain trees, and commit digests;
+    /// excludes operation-local tree digests computed with a nonempty `bolt-gitlink` overlay).
     pub fn iter_computed_digests(&self) -> impl Iterator<Item = (crate::git::ObjKind, GitOid, B3Digest)> + '_ {
         use crate::git::ObjKind;
         let blobs = self.blobs.iter().map(|(&oid, &(d, _))| (ObjKind::Blob, oid, d));

@@ -11,7 +11,7 @@ This spec is written so machine-checked proofs (Lean 4) can link code to it. It 
 3. **Hook & refname policy (§3.3–§4):** operational behavior (`reference-transaction`, `bolt.missing`, digest-pinned ref names).
 4. **Anchor, Notebook, and pin formats (§6):** the zero-commit-mutation formats that carry and record BLAKE3 digests outside commits.
 
-Implementation details (memoization, header insertion placement, input caps, session caches) are deliberately *not* part of this spec; they live in [DESIGN.md](DESIGN.md) and do not affect conformance. Two terms are kept distinct throughout: a **digest pin** is an expected `b3_commit` carried in a ref name (§4) or `--expect`; a **gitlink assertion** is a `bolt-gitlink` header's claimed submodule digest (§2.2).
+Canonical encodings, verification outcomes, coverage reporting, and explicitly stated operational caps are normative. Descriptions of traversal order, memoization, and session-cache organization are informative reference implementation details (also summarized in [DESIGN.md](DESIGN.md)) unless expressly marked otherwise. Two terms are kept distinct throughout: a **digest pin** is an expected `b3_commit` carried in a ref name (§4) or `--expect`; a **gitlink assertion** is a `bolt-gitlink` header's claimed submodule digest (§2.2).
 
 ## 0. Conventions
 

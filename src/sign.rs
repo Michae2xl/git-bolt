@@ -490,11 +490,13 @@ fn extract_committer_ident(raw: &[u8]) -> Result<String, String> {
 fn verify_gpg_like_sig(program: &str, tmp_dir: &Path, label: &str, payload: &[u8], armor: &str) -> Result<String, String> {
     let sig_path = write_sig_file(tmp_dir, label, armor)?;
     let mut cmd = scrubbed_signer_cmd(program);
-    cmd.args(["--status-fd=2", "--verify"]).arg(&sig_path).arg("-");
+    // Isolate machine-readable `[GNUPG:]` status records on stdout (`--status-fd=1`), separate
+    // from free-form `gpg:` diagnostics on stderr (matching Git's own `gpg-interface.c`).
+    cmd.args(["--status-fd=1", "--verify"]).arg(&sig_path).arg("-");
     let out = ok_or_stderr(run_with_stdin(cmd, program, payload)?, &format!("{program} --verify ({label})"))?;
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    let status_out = String::from_utf8_lossy(&out.stdout);
     let mut valid_fpr: Option<String> = None;
-    for line in stderr.lines() {
+    for line in status_out.lines() {
         if let Some(status) = line.strip_prefix("[GNUPG:] ") {
             if let Some(rest) = status.strip_prefix("VALIDSIG ") {
                 let fpr = rest.split_whitespace().next().ok_or_else(|| format!("{program} --verify ({label}) emitted malformed VALIDSIG"))?;

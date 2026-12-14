@@ -251,7 +251,9 @@ pub(super) fn resolve_local_gitlinks_cached(
         {
             match verify_commit_chain_oid(&mut sub_repo, ctx, &gitlink_oid, None, true, true) {
                 Ok(rep) => {
-                    if let Some(sub_b3) = rep.digest {
+                    if !rep.shallow_boundary_hit
+                        && let Some(sub_b3) = rep.digest
+                    {
                         out.insert(gitlink_oid, sub_b3);
                     }
                 }
@@ -279,6 +281,7 @@ pub fn compute_tree_digest_oid(
 /// for a single commit object. Works on `--depth=1` shallow clones with zero parent walk
 /// and incorporates any `bolt-gitlink` assertions carried by the commit.
 pub fn compute_commit_tree_digest_oid(repo: &mut GitRepo, ctx: &ContextKeys, commit_oid: &GitOid) -> Result<B3Digest, ChainError> {
+    ensure_oid_matches_repo(repo, commit_oid)?;
     let (kind, raw) = repo.read_object_oid(commit_oid).map_err(ChainError::store)?;
     if kind != ObjKind::Commit {
         return Err(ChainError::not_a_commit(format!("object {} is {}, not commit", commit_oid.to_hex(), kind.as_str())));
@@ -621,6 +624,7 @@ pub(super) fn compute_commit_digest_with_deps(
 
 /// Peel up to 64 annotated tag layers to a commit, checking declared target types and rejecting cycles.
 pub fn peel_to_commit_oid(repo: &mut GitRepo, start: &GitOid) -> Result<GitOid, ChainError> {
+    ensure_oid_matches_repo(repo, start)?;
     let mut cur = *start;
     let mut seen = HashSet::new();
     let mut expected_kind: Option<ObjKind> = None;

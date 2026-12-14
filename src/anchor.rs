@@ -175,8 +175,15 @@ pub fn create_anchor_tag(repo: &mut GitRepo, name: &str, rev: &str, opts: &Ancho
 
     let commit_hex = commit_oid.to_hex();
     let flag = if opts.sign { "-s" } else { "-a" };
-    // Pass tag message over stdin (`-F -`) so large release changelogs never exceed OS argv limits.
-    let out = repo.run_output_with_input(["tag", flag, "-F", "-", "--", &tag_name, &commit_hex], full_msg.as_bytes())?;
+    // Pass `--cleanup=verbatim` so Markdown `#` headings in release messages are preserved,
+    // `--no-sign` when `!opts.sign` so `tag.gpgSign=true` cannot override `--unsigned`,
+    // and stdin (`-F -`) so large release changelogs never exceed OS argv limits.
+    let mut args = vec!["tag", flag];
+    if !opts.sign {
+        args.push("--no-sign");
+    }
+    args.extend(["--cleanup=verbatim", "-F", "-", "--", &tag_name, &commit_hex]);
+    let out = repo.run_output_with_input(args, full_msg.as_bytes())?;
     if !out.status.success() {
         let detail = sanitize_multiline_stderr(&String::from_utf8_lossy(&out.stderr));
         let hint = if opts.sign { "\nHint: configure SSH/GPG signing in Git, or pass `--unsigned` for an unsigned BLAKE3 anchor tag." } else { "" };
@@ -453,20 +460,47 @@ pub(crate) fn verify_signed_anchor_tag_for_commit_typed(repo: &mut GitRepo, comm
         })
         .map_err(|e| (true, e))?;
         let signed_dig = match expected {
-            AnchorDigestMode::Tree(_) => match parsed.tree_digest {
-                Some(d) => d,
-                None => {
-                    candidate_errors.push(format!("{bare}: signed tag has no `Bolt-Tree:` trailer (pass `--full-history` or re-tag with v2)"));
-                    continue;
+            AnchorDigestMode::Tree(_) => {
+                // SPEC §6.1 rule 4: in shallow Tree mode, a `+blake3-` name pin MUST be
+                // accompanied by a matching signed `Bolt-Commit:` body trailer.
+                if let Some(nc) = name_commit {
+                    if parsed.commit_digest != Some(nc) {
+                        candidate_errors.push(format!("{bare}: tag has `+blake3-` name digest without matching signed `Bolt-Commit:` body trailer"));
+                        continue;
+                    }
                 }
-            },
-            AnchorDigestMode::Commit(_) => match combined_commit {
-                Some(d) => d,
-                None => {
-                    candidate_errors.push(format!("{bare}: signed tag has no `Bolt-Commit:` trailer or `+blake3-` pin"));
-                    continue;
+                match parsed.tree_digest {
+                    Some(d) => d,
+                    None => {
+                        candidate_errors.push(format!("{bare}: signed tag has no `Bolt-Tree:` trailer (pass `--full-history` or re-tag with v2)"));
+                        continue;
+                    }
                 }
-            },
+            }
+            AnchorDigestMode::Commit(_) => {
+                // SPEC §6.1 rule 5: when `Bolt-Tree:` is also present in Commit mode, verify it too.
+                if let Some(exp_tree) = parsed.tree_digest {
+                    let actual_tree = compute_commit_tree_digest_oid(repo, &ContextKeys::new(), commit_oid).map_err(|e| (false, e.message))?;
+                    if actual_tree != exp_tree {
+                        return Err((
+                            true,
+                            format!(
+                                "COLLISION / DIGEST MISMATCH on authorized signed tag {:?} Bolt-Tree: signed {}, computed {}",
+                                sanitize_for_tty(bare),
+                                to_hex(&exp_tree),
+                                to_hex(&actual_tree)
+                            ),
+                        ));
+                    }
+                }
+                match combined_commit {
+                    Some(d) => d,
+                    None => {
+                        candidate_errors.push(format!("{bare}: signed tag has no `Bolt-Commit:` trailer or `+blake3-` pin"));
+                        continue;
+                    }
+                }
+            }
         };
         if signed_dig != expected.bytes() {
             return Err((

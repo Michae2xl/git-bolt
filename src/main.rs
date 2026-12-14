@@ -46,8 +46,19 @@ struct CliErr {
 impl CliErr {
     fn from_msg(msg: impl Into<String>) -> Self {
         let msg = msg.into();
-        let lower = msg.to_ascii_lowercase();
-        let code = if lower.contains("collision") || lower.contains("digest mismatch") || lower.contains("blake3 mismatch") { 2 } else { 1 };
+        // Match explicit uppercase cryptographic-collision markers emitted by library verifiers
+        // (never arbitrary lowercase refnames or directory paths containing the word "collision").
+        let code = if msg.contains("COLLISION DETECTED")
+            || msg.contains("COLLISION / DIGEST MISMATCH")
+            || msg.contains("DIGEST MISMATCH")
+            || msg.contains("BLAKE3 digest mismatch")
+            || msg.contains("BLAKE3 MISMATCH")
+            || msg.contains("blake3 mismatch")
+        {
+            2
+        } else {
+            1
+        };
         Self { code, msg }
     }
 
@@ -544,8 +555,10 @@ fn cmd_verify_all(args: &[String]) -> CliResult {
     let path = resolve_notebook_path(nb_path)?;
     let mut repo = GitRepo::open(None)?;
     let root = repo.work_tree().unwrap_or_else(|| PathBuf::from("."));
-    let scan = scan_repo_to_path(&mut repo, &path, !no_shallow, read_only)?;
+    // Verify anchor tags BEFORE recording new observations in the notebook so objects
+    // rejected by a signed anchor tag never poison the local notebook.
     let tags = verify_all_anchor_tags(&mut repo, true, verify_sig, false, !no_shallow)?;
+    let scan = scan_repo_to_path(&mut repo, &path, !no_shallow, read_only)?;
 
     let pin_summary = if skip_pins {
         "pins skipped".to_owned()
@@ -553,7 +566,8 @@ fn cmd_verify_all(args: &[String]) -> CliResult {
         let wf_files = discover_workflows(&root, &[])?;
         let layers = pin_args.load_policy(&root)?;
         let locks = pin_args.load_lockfile(&root)?;
-        if layers.is_empty() && locks.is_empty() && !pin_args.explicitly_configured() {
+        let has_repo_pin_files = default_path_present(&root.join(DEFAULT_POLICY_REL))? || default_path_present(&root.join(DEFAULT_LOCKFILE_REL))?;
+        if !has_repo_pin_files && layers.is_empty() && locks.is_empty() && !pin_args.explicitly_configured() && !pin_args.personal {
             if wf_files.is_empty() { "0 pin files".to_owned() } else { "pins not configured (no .bolt/policy or .bolt/pins.lock)".to_owned() }
         } else {
             let pr = pin_args.verify_and_print(&wf_files, &layers, &locks)?;
@@ -804,32 +818,83 @@ fn is_forbidden_fetch_arg(arg: &str) -> bool {
     FORBIDDEN_LONG.iter().any(|&full| full.starts_with(flag))
 }
 
-fn restore_refs_snapshot(repo: &GitRepo, before: &BTreeMap<String, GitOid>) -> Result<(), String> {
-    let after: BTreeMap<String, GitOid> = repo.for_each_ref_oid(None)?.into_iter().collect();
-    let mut script = String::new();
+fn is_local_work_ref(name: &str) -> bool {
+    name.starts_with("refs/heads/") || name == "refs/stash" || name.starts_with("refs/bisect/")
+}
+
+fn snapshot_fetch_head(repo: &GitRepo) -> Result<Option<Vec<u8>>, String> {
+    let fh = repo.git_dir.join("FETCH_HEAD");
+    match fs::symlink_metadata(&fh) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("stat FETCH_HEAD: {e}")),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!("refusing symlinked FETCH_HEAD {}", fh.display()));
+            }
+            fs::read(&fh).map(Some).map_err(|e| format!("read FETCH_HEAD: {e}"))
+        }
+    }
+}
+
+fn restore_fetch_head(repo: &GitRepo, before: &Option<Vec<u8>>) -> Result<(), String> {
+    let fh = repo.git_dir.join("FETCH_HEAD");
+    if let Ok(meta) = fs::symlink_metadata(&fh) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing symlinked FETCH_HEAD {}", fh.display()));
+        }
+    }
+    match before {
+        Some(bytes) => fs::write(&fh, bytes).map_err(|e| format!("restore FETCH_HEAD: {e}")),
+        None => match fs::remove_file(&fh) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("remove FETCH_HEAD: {e}")),
+        },
+    }
+}
+
+fn restore_refs_snapshot(repo: &GitRepo, before: &BTreeMap<String, GitOid>, before_fetch_head: &Option<Vec<u8>>) -> Result<(), String> {
+    let after: BTreeMap<String, GitOid> = repo.for_each_direct_ref_oid(None)?.into_iter().collect();
+    let mut script: Vec<u8> = Vec::new();
     let all_names: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
     for name in all_names {
+        if is_local_work_ref(name) {
+            continue;
+        }
         match (before.get(name), after.get(name)) {
             (Some(old_oid), Some(cur_oid)) if old_oid != cur_oid => {
-                script.push_str(&format!("update {name} {}\n", old_oid.to_hex()));
+                script.extend_from_slice(format!("update {name}\0{}\0{}\0", old_oid.to_hex(), cur_oid.to_hex()).as_bytes());
             }
             (Some(old_oid), None) => {
-                script.push_str(&format!("create {name} {}\n", old_oid.to_hex()));
+                script.extend_from_slice(format!("create {name}\0{}\0", old_oid.to_hex()).as_bytes());
             }
-            (None, Some(_)) => {
-                script.push_str(&format!("delete {name}\n"));
+            (None, Some(cur_oid)) => {
+                script.extend_from_slice(format!("delete {name}\0{}\0", cur_oid.to_hex()).as_bytes());
             }
             _ => {}
         }
     }
-    if script.is_empty() {
-        return Ok(());
+    if !script.is_empty() {
+        let mut child = repo
+            .cmd()
+            .env("GIT_BOLT_SKIP_HOOK", "1")
+            .args(["update-ref", "--stdin", "-z", "--no-deref"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("spawn git update-ref: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            let _ = stdin.write_all(&script);
+        }
+        let out = child.wait_with_output().map_err(|e| format!("wait git update-ref: {e}"))?;
+        if !out.status.success() {
+            let _ = restore_fetch_head(repo, before_fetch_head);
+            return Err(format!("restore pre-fetch refs failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        }
     }
-    let out = repo.run_output_with_input(["update-ref", "--stdin"], script.as_bytes())?;
-    if !out.status.success() {
-        return Err(format!("restore pre-fetch refs failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
-    }
-    Ok(())
+    restore_fetch_head(repo, before_fetch_head)
 }
 
 fn cmd_fetch(args: &[String]) -> CliResult {
@@ -864,7 +929,11 @@ fn cmd_fetch(args: &[String]) -> CliResult {
     }
     let cwd = env::current_dir().map_err(|e| format!("current_dir: {e}"))?;
     let mut repo = GitRepo::open(Some(&cwd))?;
-    let before_refs: BTreeMap<String, GitOid> = repo.for_each_ref_oid(None)?.into_iter().collect();
+    // Resolve notebook path and snapshot direct refs + FETCH_HEAD BEFORE fetching so no
+    // post-fetch error can bypass verification or rollback.
+    let path = resolve_notebook_path(nb_path)?;
+    let before_refs: BTreeMap<String, GitOid> = repo.for_each_direct_ref_oid(None)?.into_iter().collect();
+    let before_fetch_head = snapshot_fetch_head(&repo)?;
     let real_git = resolve_real_git()?;
     let status = scrubbed_git_cmd(&real_git, None)
         .current_dir(&cwd)
@@ -874,16 +943,16 @@ fn cmd_fetch(args: &[String]) -> CliResult {
         .map_err(|e| format!("run git fetch: {e}"))?;
 
     // Always verify fetched objects/refs even when `git fetch` exited non-zero (partial update),
-    // and roll back refs on verification failure so colliding objects never stay referenced.
-    let path = resolve_notebook_path(nb_path)?;
-    let verify_res: Result<(git_bolt::notebook::ScanReport, usize), String> = scan_repo_to_path(&mut repo, &path, true, read_only).and_then(|scan| {
-        let tags = verify_all_anchor_tags(&mut repo, true, verify_sig, false, true)?;
-        Ok((scan, tags))
-    });
+    // verifying anchor tags BEFORE writing into the notebook so rejected objects never poison it.
+    let verify_res: Result<(git_bolt::notebook::ScanReport, usize), String> =
+        verify_all_anchor_tags(&mut repo, true, verify_sig, false, true).and_then(|tags| {
+            let scan = scan_repo_to_path(&mut repo, &path, true, read_only)?;
+            Ok((scan, tags))
+        });
 
     match verify_res {
         Err(err) => {
-            let rollback_note = match restore_refs_snapshot(&repo, &before_refs) {
+            let rollback_note = match restore_refs_snapshot(&repo, &before_refs, &before_fetch_head) {
                 Ok(()) => "Pre-fetch refs were restored; run `git gc --prune=now --no-cruft` to purge dangling fetched objects.".to_owned(),
                 Err(rb) => format!("WARNING: failed to restore pre-fetch refs ({rb}); inspect refs before running `git gc`."),
             };
@@ -937,6 +1006,7 @@ fn cmd_tag(args: &[String]) -> CliResult {
         Ok(())
     };
     let mut unsigned = false;
+    let mut sign_explicit = false;
     let mut digest_name = false;
     let mut lightweight = false;
     let mut only_digest_bound = false;
@@ -951,7 +1021,10 @@ fn cmd_tag(args: &[String]) -> CliResult {
                 print!("{}", subcommand_help("tag").unwrap());
                 return Ok(());
             }
-            "-s" | "--sign" | "--anchor" => unsigned = false,
+            "-s" | "--sign" | "--anchor" => {
+                sign_explicit = true;
+                unsigned = false;
+            }
             "--unsigned" => unsigned = true,
             "--digest-name" => digest_name = true,
             "--format" => set_mode(&mut mode, TagMode::Format)?,
@@ -972,7 +1045,10 @@ fn cmd_tag(args: &[String]) -> CliResult {
         }
     }
 
-    let has_create_flags = lightweight || unsigned || digest_name || message.is_some();
+    if sign_explicit && unsigned {
+        return Err("cannot combine -s/--sign/--anchor with --unsigned".into());
+    }
+    let has_create_flags = lightweight || unsigned || sign_explicit || digest_name || message.is_some();
     if only_digest_bound && !matches!(mode, TagMode::VerifyAll) {
         return Err("--only-digest-bound is only valid with --verify-all".into());
     }
@@ -1021,8 +1097,8 @@ fn cmd_tag(args: &[String]) -> CliResult {
             println!("{tag}");
         }
         TagMode::Create => {
-            if lightweight && (message.is_some() || unsigned || digest_name) {
-                return Err("cannot combine --lightweight with -m/--message, --unsigned, or --digest-name".into());
+            if lightweight && (message.is_some() || unsigned || sign_explicit || digest_name) {
+                return Err("cannot combine --lightweight with -m/--message, -s/--sign, --unsigned, or --digest-name".into());
             }
             if positionals.is_empty() || positionals.len() > 2 {
                 return Err("usage: git bolt tag <name> [<rev>] [-m <msg>] [--unsigned] [--digest-name]".into());
