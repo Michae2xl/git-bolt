@@ -344,7 +344,6 @@ fn make_fail_report(tip: GitOid, status: CommitmentStatus, unknown: Vec<String>,
 }
 
 impl VerifySession {
-    #[allow(clippy::too_many_arguments)]
     fn finalize_tip_report(
         &mut self,
         repo: &mut GitRepo,

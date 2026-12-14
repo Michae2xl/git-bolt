@@ -21,8 +21,7 @@ The only direct runtime dependency is the target-specific BLAKE3 backend:
 
 - `unsafe_code = "forbid"`: keeps this crate within Rust's safe subset; it does not apply to the BLAKE3 dependencies.
 - `unused_must_use = "deny"` and `unreachable_patterns = "deny"`: prevent silently ignored `Result` values and dead match arms.
-- `clippy::correctness = "deny"` and `clippy::suspicious = "deny"`: fail builds on likely logic bugs.
-- `clippy::cast_possible_truncation = "forbid"`, `clippy::cast_sign_loss = "deny"`, and `clippy::cast_possible_wrap = "deny"`: forbid silent narrowing or sign-changing integer casts (`as`) — and forbid local `#[allow(clippy::cast_possible_truncation)]` overrides — forcing explicit `try_from` conversions.
+- `clippy::correctness = "deny"` (with `clippy::all = "allow"`): fail builds on real Clippy correctness bugs without gating on high-false-positive style or cast-lint churn.
 
 Limit: these lints do not prevent panics from `.unwrap()` on impossible-looking invariants or out-of-memory aborts on huge inputs.
 

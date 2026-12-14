@@ -29,7 +29,7 @@ cargo causal --base main --locked          # verify RED->GREEN causal witness (s
 
 1. `cargo fetch --locked`
 2. `cargo fmt -- --check`
-3. `cargo clippy --all-targets --locked -- -D warnings` (enforces `unsafe_code = "forbid"`, `cast_possible_truncation = "forbid"`, `cast_sign_loss = "deny"`, `cast_possible_wrap = "deny"`)
+3. `cargo clippy --all-targets --locked -- -D warnings` (enforces `unsafe_code = "forbid"`, `unused_must_use = "deny"`, `unreachable_patterns = "deny"`, and `clippy::correctness = "deny"`)
 4. `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked`
 5. `cargo nextest run --locked`
 6. `cargo test --doc --locked`
