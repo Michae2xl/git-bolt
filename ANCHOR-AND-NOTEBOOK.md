@@ -121,7 +121,7 @@ The difference is positioning and defaults:
 | Hardware-key double touch & touching signing keys | Required `bolt.resign` | **1 tap on `git bolt tag -s`; never touches keys on commits** |
 | Foreign headers in client repos you don't own | Blocked (`--global` stamps all repos) | **Notebook is 100% local & read-only; zero remote traces** |
 | GitHub "Rebase and merge" breaking chains (`#36`) | Broke multi-commit PR chains | **Unaffected — commits stay plain; tags anchor the merged result** |
-| GitHub UI merges, bots, cloud agents, Merge Queues, no `contents: write` | Needed `/bolt-merge` (`contents: write`) | **100% covered by `contents: read` CI + signed checkpoint tags** |
+| GitHub UI merges, bots, cloud agents, Merge Queues, no `contents: write` | Needed `/bolt-merge` (`contents: write`) | **Covered from the next signed checkpoint tag down (`contents: read` CI); commits after the latest tag anchor on the next tag or scan** |
 | GitHub Actions `uses: org/repo/...@<sha1>` pins | Uncovered | **Covered by `git bolt check-pins` + `# blake3:<64-hex>`** |
 | Uninstall or bug breaking Git across repos (`#108`) | Write hooks ran on every ref update | **No write hooks by default; uninstall leaves Git untouched** |
 | Installing Rust (`rustc` / `cargo`) | Fixed in `#112` (prebuilt binaries) | **Standalone prebuilt binaries + pure-CI read-only check** |
@@ -141,7 +141,7 @@ Assume an attacker can already generate two distinct Git objects $A \neq B$ with
 
 ### What remains outside it (honest boundaries)
 - **Simultaneous Day-0 split-view with zero shared BLAKE3 hash:** because there is intentionally no remote transparency server or witness quorum, if an attacker crafts colliding $(A, B)$ upfront, serves benign $A$ to Alice and malicious $B$ to Bob at the same time, and **no** BLAKE3 anchor (signed tag, `# blake3:` pin, `.bolt.lock`, or shared `git bolt id`) ever passes from Alice's side to Bob's side, Bob's machine has no way to know what Alice saw. The instant any BLAKE3 anchor crosses from Alice to Bob through Git/GitHub, the split-view is caught.
-- **Host-side execution on GitHub-hosted runners:** `git bolt check-pins` detects upstream or repository-level SHA-1 collision swaps of reusable workflows and Actions. If GitHub's own backend is actively malicious and runs a targeted single-runner split-view on GitHub-hosted runners, GitHub already controls runner execution without needing a SHA-1 collision (self-hosted runners + `check-pins` narrow that further).
+- **Reusable workflows & host-side execution on GitHub-hosted runners:** For job-level reusable workflows (`uses: org/repo/.github/workflows/ci.yml@<sha>`), GitHub fetches the workflow directly without placing it under `_actions/`, so `git bolt check-pins` verifies a separate fetch of the repository at that SHA rather than inspecting the exact bytes the runner executed internally. If GitHub's own backend is actively malicious and runs a targeted single-runner split-view on GitHub-hosted runners, GitHub already controls runner execution without needing a SHA-1 collision (self-hosted runners + `check-pins` narrow that further).
 - **Human security audit:** `git-bolt` is still young and has not yet undergone an independent human security audit (see [`QUALITY.md`](QUALITY.md)).
 
 ---

@@ -88,13 +88,13 @@ where
     })
 }
 
-struct NotebookLock(PathBuf);
+pub(crate) struct FileLock(PathBuf);
 
-impl NotebookLock {
-    fn acquire(notebook_path: &Path) -> Result<Self, String> {
-        let parent = notebook_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+impl FileLock {
+    pub(crate) fn acquire(target_path: &Path) -> Result<Self, String> {
+        let parent = target_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
         ensure_private_dir(parent)?;
-        let fname = notebook_path.file_name().and_then(|n| n.to_str()).unwrap_or("notebook.tsv");
+        let fname = target_path.file_name().and_then(|n| n.to_str()).unwrap_or("lock");
         let lock_path = parent.join(format!(".{fname}.lock"));
         for _ in 0..100 {
             let mut opts = OpenOptions::new();
@@ -112,14 +112,14 @@ impl NotebookLock {
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                     std::thread::sleep(Duration::from_millis(50));
                 }
-                Err(e) => return Err(format!("acquire notebook lock {}: {e}", lock_path.display())),
+                Err(e) => return Err(format!("acquire lock {}: {e}", lock_path.display())),
             }
         }
-        Err(format!("timed out waiting for notebook lock {} (remove stale lock if no git-bolt process is running)", lock_path.display()))
+        Err(format!("timed out waiting for lock {} (remove stale lock if no git-bolt process is running)", lock_path.display()))
     }
 }
 
-impl Drop for NotebookLock {
+impl Drop for FileLock {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
     }
@@ -316,7 +316,7 @@ impl Notebook {
     /// re-verify every observation in `observed` (catching concurrent-writer collisions!),
     /// and persist any newly seen entries atomically if `!read_only`.
     pub fn merge_and_save_locked(path: &Path, observed: &[(ObjKind, GitOid, B3Digest)], read_only: bool) -> Result<(usize, usize, usize), String> {
-        let _lock = if read_only { None } else { Some(NotebookLock::acquire(path)?) };
+        let _lock = if read_only { None } else { Some(FileLock::acquire(path)?) };
         let mut nb = Self::load(path)?;
         let (added, matched) = nb.merge_observations(observed)?;
         if !read_only && added > 0 {

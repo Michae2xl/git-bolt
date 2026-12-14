@@ -45,7 +45,7 @@ Limit: causal testing verifies that every fix has a real failing witness and sur
 
 ## Planted-fault controls (`tools/controls.py`)
 
-`tools/controls.py` copies the repository to a temporary directory, disables one check at a time, and requires `cargo nextest run --locked` to fail (exit code 100 with a failing test) for each of the 19 planted faults:
+`tools/controls.py` copies the repository to a temporary directory, disables one check at a time, and requires `cargo nextest run --locked` to fail (exit code 100 with a failing test) for each of the 20 planted faults:
 
 1. `skip_bolt_tree_compare` (`src/chain/verify.rs`) — disables `bolt-tree` mismatch check.
 2. `skip_bolt_parent_compare` (`src/chain/verify.rs`) — disables `bolt-parent` mismatch check.
@@ -64,14 +64,15 @@ Limit: causal testing verifies that every fix has a real failing witness and sur
 15. `skip_dup_bolt_tree_reject` (`src/chain/verify.rs`) — disables duplicate `bolt-tree blake3` header rejection.
 16. `ignore_git_dir_in_ref_tx` (`src/hooks.rs`) — ignores Git's explicit `GIT_DIR` when invoked during `git clone` from a non-Git directory.
 17. `skip_notebook_collision_reject` (`src/notebook.rs`) — disables notebook collision rejection when a previously seen `(kind, git_oid)` reappears with a different BLAKE3 digest.
-18. `skip_anchor_tag_digest_check` (`src/anchor.rs`) — disables `Bolt-Commit: blake3:<64-hex>` digest verification on anchored tags.
+18. `skip_anchor_tag_rename_reject` (`src/anchor.rs`) — disables signed tag `tag <name>` vs refname rename-mismatch check.
 19. `skip_pin_mismatch_reject` (`src/pins.rs`) — disables `# blake3:<64-hex>` / `.bolt.lock` pin mismatch rejection in `git bolt check-pins`.
+20. `skip_signed_tag_pin_verify` (`src/pins.rs`) — disables publisher-signed `Bolt-Commit` tag verification requirement in `git bolt check-pins` / `pin-workflows`.
 
-Limit: these 19 controls confirm that the core verification, signing, notebook, anchor-tag, and pin checks are exercised by integration tests; they do not cover every branch in the codebase.
+Limit: these 20 controls confirm that the core verification, signing, notebook, anchor-tag, and pin checks are exercised by integration tests; they do not cover every branch in the codebase.
 
 ## Tested platforms and CI
 
-- CI (`.github/workflows/ci.yml`): GitHub Actions `ubuntu-24.04` (full `tools/land.py`, including 19 planted-fault `tools/controls.py`, Lean proofs, package check, and hash-pinned `cargo-causal` on PRs), `macos-15` (native build, `nextest`, and clean-`$HOME` real-user smoke suite), and `windows-latest` (`nextest` + locked install), alongside `cargo-deny`/`cargo-vet` and the org-level `git-bolt` required workflow enforcing strict BLAKE3 commitments on PR commits.
+- CI (`.github/workflows/ci.yml`): GitHub Actions `ubuntu-24.04` (full `tools/land.py`, including 20 planted-fault `tools/controls.py`, Lean proofs, package check, and hash-pinned `cargo-causal` on PRs), `macos-15` (native build, `nextest`, and clean-`$HOME` real-user smoke suite), and `windows-latest` (`nextest` + locked install), alongside `cargo-deny`/`cargo-vet` and the org-level `git-bolt` required workflow enforcing strict BLAKE3 commitments on PR commits.
 
 ## Reproducing checks locally
 

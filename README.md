@@ -64,7 +64,10 @@ That one 64-character BLAKE3 hash binds the entire history beneath it. `git-bolt
 Anchors are the part other people or systems can verify later.
 
 - **Signed BLAKE3 tags (`git bolt tag -s <name> [<rev>]`):** `git-bolt` computes the canonical BLAKE3 hash of the plain commit history and writes `Bolt-Commit: blake3:<64-hex>` into the tag message *before* invoking stock `git tag -s`. Your SSH, GPG, or YubiKey signs the tag name, message, and BLAKE3 hash in one tap. Plain SemVer tag names like `v1.4.0` keep working with Go modules, GitHub Actions, and package managers. Pass `--digest-name` if you also want `v1.4.0+blake3-<64-hex>`. One signed tag protects every plain commit beneath it — whether created locally, via GitHub Squash, Merge, Rebase-and-merge, Merge Queues, bots, or cloud coding agents. Verify with `git bolt tag --verify v1.4.0 --verify-sig`.
-- **Inline `# blake3:<64-hex>` and `.bolt.lock` pin checks (`git bolt check-pins`):** Teams already paste 40-character SHA-1 pins into `.github/workflows/*.yml` (`uses: owner/repo@<sha>`) and dependency manifests. `git bolt pin-workflows --write` appends `# blake3:<64-hex>` beside each SHA pin, and `.bolt.lock` pins submodules or external Git repositories. In CI, `git bolt check-pins` runs with **`permissions: contents: read` only** — fetching each pinned commit, computing its canonical BLAKE3 hash, and failing closed on any mismatch or unsupported YAML syntax.
+- **Inline `# blake3:<64-hex>`, publisher-signed tags, and `.bolt.lock` pin checks (`git bolt check-pins`):** Teams already paste 40-character SHA-1 pins into `.github/workflows/*.yml` (`uses: owner/repo@<sha>`) and dependency manifests. Two verification modes work side by side under **`permissions: contents: read` only**:
+  - **Publisher-signed tags (zero TOFU, Dependabot-friendly):** If an upstream repo signs releases with `git bolt tag -s`, pass `--signed-tag-repo <owner/repo> --allowed-signers <file>` (or `--verify-tags` for all pins). `git bolt check-pins` resolves the signed `Bolt-Commit: blake3:<64-hex>` tag pointing at the pinned SHA, checks its cryptographic signature, and recomputes `b3_commit` — so Dependabot SHA bumps work automatically with no `# blake3:` comment to maintain.
+  - **Inline `# blake3:<64-hex>` & `.bolt.lock`:** For third-party actions that do not yet publish signed BLAKE3 tags, `git bolt pin-workflows --write` appends `# blake3:<64-hex>` beside each SHA pin, and `.bolt.lock` pins submodules or external Git repositories.
+  - **CI mirror caching (`--cache-dir <dir>` / `$GIT_BOLT_PIN_CACHE`):** Reuses bare Git mirrors across runs to avoid redundant full clones while still recomputing canonical BLAKE3 digests and re-checking signatures from raw objects on every run.
 - **Shared BLAKE3 IDs (`git bolt id`):** For ad hoc comparison between two clones, two mirrors, or a SHA-1 repo and its SHA-256 conversion, `git bolt id` gives you the same canonical BLAKE3 commit ID without creating a tag.
 
 ### 2. Notebook — an append-only memory on your machine
@@ -138,7 +141,7 @@ git bolt tag -s <name> [<rev>] [-m <msg>] [--digest-name]         # create signe
 git bolt tag --verify <tag> [--verify-sig] [--strict]             # verify an anchor or digest-bound tag
 git bolt tag --verify-all [--only-digest-bound] [--verify-sig]    # verify all BLAKE3 tags in the repo
 git bolt pin-workflows [<path>...] [--write] [--update]           # compute/write `# blake3:` workflow pins
-git bolt check-pins [<path>...] [--lockfile <path>]               # verify workflow & `.bolt.lock` BLAKE3 pins
+git bolt check-pins [<path>...] [--lockfile <path>] [--verify-tags] [--signed-tag-repo <owner/repo>] [--allowed-signers <path>] [--cache-dir <dir>]  # verify workflow & `.bolt.lock` BLAKE3 pins
 git bolt id [<rev>]                                               # print canonical 64-hex BLAKE3 commit ID
 git bolt doctor                                                   # inspect Git version, hooks, policy, repo state
 ```
@@ -167,7 +170,7 @@ Assume an attacker can already generate two distinct Git objects with the same S
 ### What remains outside it
 
 - **Day-0 simultaneous split-view with no shared BLAKE3 anchor:** `git-bolt` intentionally uses no remote transparency server, witness, or quorum. If an attacker prepares colliding objects A and B upfront, serves A to Alice and B to Bob simultaneously, and *no* BLAKE3 anchor ever crosses between them, Bob's machine cannot know what Alice saw until an anchor does cross.
-- **Malicious GitHub-hosted CI backend:** `git bolt check-pins` catches upstream and repository-level SHA-1 pin swaps. If a hosted CI provider's own backend is malicious, it already controls runner execution without needing a SHA-1 collision.
+- **Reusable workflows & GitHub-hosted CI backends:** For job-level reusable workflows (`uses: org/repo/.github/workflows/ci.yml@<sha>`), GitHub does not check the reusable workflow out under `_actions/`, so `git bolt check-pins` verifies a separate fetch of the repository at that SHA (catching upstream, mirror, and collision swaps) rather than inspecting the internal bytes executed by GitHub's runner. If a hosted CI provider's own backend is malicious, it already controls runner execution without needing a SHA-1 collision.
 - **Partial clones and shallow grafts:** Partial clones (`--filter=...`) are refused (`GIT_NO_LAZY_FETCH=1`); shallow clones cannot verify ancestry past `.git/shallow` grafts (pass `--no-shallow` to require full history).
 - **Independent human security review:** `git-bolt` was written mostly by AI agents under human direction, verified with machine-checked Lean 4 proofs of the canonical core, planted-fault self-tests, and repeated cross-family AI audits. An independent human security review has not yet been performed (see [QUALITY.md](QUALITY.md)).
 

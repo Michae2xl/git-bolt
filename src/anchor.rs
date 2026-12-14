@@ -137,15 +137,19 @@ pub fn create_anchor_tag(repo: &mut GitRepo, name: &str, rev: &str, opts: &Ancho
 /// of its target commit and ancestry.
 ///
 /// Security checks:
-/// - When `verify_sig` is true, requires an annotated/signed tag object and a
-///   passing `git verify-tag` cryptographic signature check.
-/// - For annotated/signed tag objects, verifies the signed `tag <name>` header
-///   matches the ref name (preventing server-side tag-rename attacks).
-/// - Fails closed if both `+blake3-` name and `Bolt-Commit:` body exist and disagree.
-/// - Fails closed if neither anchor is present.
-/// - Recomputes the canonical pure-BLAKE3 Merkle root over every blob, tree, and
-///   ancestor commit (works on plain repos; set `require_carrying` for `--strict`).
-pub fn verify_anchor_tag(repo: &mut GitRepo, tag: &str, verify_sig: bool, require_carrying: bool, allow_shallow: bool) -> Result<VerifiedAnchorTag, String> {
+/// Verify an anchor tag with an optional explicit SSH `allowed_signers` file.
+///
+/// When `allowed_signers` is `Some(path)`, `git verify-tag` runs with
+/// `-c gpg.format=ssh -c gpg.ssh.allowedSignersFile=<canonical_path>` so CI jobs
+/// can verify publisher tags without modifying `~/.gitconfig`.
+pub fn verify_anchor_tag_with_signers(
+    repo: &mut GitRepo,
+    tag: &str,
+    verify_sig: bool,
+    allowed_signers: Option<&std::path::Path>,
+    require_carrying: bool,
+    allow_shallow: bool,
+) -> Result<VerifiedAnchorTag, String> {
     let bare = tag.strip_prefix("refs/tags/").unwrap_or(tag);
     let full_ref = format!("refs/tags/{bare}");
     let out = repo.run_output(["rev-parse", "--verify", "--quiet", &full_ref])?;
@@ -159,7 +163,22 @@ pub fn verify_anchor_tag(repo: &mut GitRepo, tag: &str, verify_sig: bool, requir
         if obj_kind != ObjKind::Tag {
             return Err(format!("tag {:?} is lightweight (not a signed tag object)", sanitize_for_tty(bare)));
         }
-        let sig_out = repo.run_output(["verify-tag", "--", &full_ref])?;
+        let sig_out = if let Some(signers) = allowed_signers {
+            let canon = std::fs::canonicalize(signers).map_err(|e| format!("resolve allowed_signers {}: {e}", signers.display()))?;
+            let raw_s = canon.to_string_lossy();
+            #[cfg(windows)]
+            let path_s: std::borrow::Cow<'_, str> = if let Some(unc) = raw_s.strip_prefix(r"\\?\UNC\") {
+                std::borrow::Cow::Owned(format!(r"\\{unc}"))
+            } else {
+                std::borrow::Cow::Borrowed(raw_s.strip_prefix(r"\\?\").unwrap_or(&raw_s))
+            };
+            #[cfg(not(windows))]
+            let path_s = raw_s;
+            let cfg_val = format!("gpg.ssh.allowedSignersFile={path_s}");
+            repo.run_output(["-c", "gpg.format=ssh", "-c", &cfg_val, "verify-tag", "--", &full_ref])?
+        } else {
+            repo.run_output(["verify-tag", "--", &full_ref])?
+        };
         if !sig_out.status.success() {
             return Err(format!("git verify-tag failed for {:?}: {}", sanitize_for_tty(bare), String::from_utf8_lossy(&sig_out.stderr).trim()));
         }
@@ -195,6 +214,85 @@ pub fn verify_anchor_tag(repo: &mut GitRepo, tag: &str, verify_sig: bool, requir
     }
 
     Ok(VerifiedAnchorTag { tag: bare.to_owned(), commit_oid, digest: dig, signature_verified: verify_sig })
+}
+
+/// - When `verify_sig` is true, requires an annotated/signed tag object and a
+///   passing `git verify-tag` cryptographic signature check.
+/// - For annotated/signed tag objects, verifies the signed `tag <name>` header
+///   matches the ref name (preventing server-side tag-rename attacks).
+/// - Fails closed if both `+blake3-` name and `Bolt-Commit:` body exist and disagree.
+/// - Fails closed if neither anchor is present.
+/// - Recomputes the canonical pure-BLAKE3 Merkle root over every blob, tree, and
+///   ancestor commit (works on plain repos; set `require_carrying` for `--strict`).
+pub fn verify_anchor_tag(repo: &mut GitRepo, tag: &str, verify_sig: bool, require_carrying: bool, allow_shallow: bool) -> Result<VerifiedAnchorTag, String> {
+    verify_anchor_tag_with_signers(repo, tag, verify_sig, None, require_carrying, allow_shallow)
+}
+
+/// Find and cryptographically verify at least one signed `Bolt-Commit: blake3:<64-hex>`
+/// anchor tag in `repo` whose peeled target commit is `commit_oid` and whose signed
+/// BLAKE3 digest equals `observed_digest`.
+///
+/// Fails closed immediately if *any* tag pointing to `commit_oid` carries a conflicting
+/// BLAKE3 digest, or if no tag pointing to `commit_oid` passes cryptographic signature
+/// verification. Unsigned floating tags (such as `v1`) pointing to the same commit are
+/// tolerated as long as at least one valid signed anchor tag (such as `v1.4.0`) verifies.
+pub fn verify_signed_anchor_tag_for_commit(
+    repo: &mut GitRepo,
+    commit_oid: &GitOid,
+    observed_digest: B3Digest,
+    allowed_signers: Option<&std::path::Path>,
+) -> Result<String, String> {
+    let tags = repo.for_each_ref_oid(Some("refs/tags"))?;
+    let mut verified_tag: Option<String> = None;
+    let mut candidate_errors: Vec<String> = Vec::new();
+
+    for (refname, tag_oid) in tags {
+        let Ok(peeled) = peel_to_commit_oid(repo, &tag_oid) else {
+            continue;
+        };
+        if peeled != *commit_oid {
+            continue;
+        }
+        let bare = refname.strip_prefix("refs/tags/").unwrap_or(&refname);
+        let (kind, raw) = repo.read_object_oid(&tag_oid)?;
+        if kind != ObjKind::Tag {
+            candidate_errors.push(format!("{bare}: lightweight (unsigned)"));
+            continue;
+        }
+        let (_, body_dig) = parse_anchor_tag_object(&raw)?;
+        let name_dig = if bare.contains("+blake3-") { Some(parse_digest_bound_tag_name(bare)?.1) } else { None };
+        for d in [body_dig, name_dig].into_iter().flatten() {
+            if d != observed_digest {
+                return Err(format!(
+                    "tag {:?} on commit {} has conflicting BLAKE3 digest {} (computed {})",
+                    sanitize_for_tty(bare),
+                    commit_oid.to_hex(),
+                    to_hex(&d),
+                    to_hex(&observed_digest)
+                ));
+            }
+        }
+        match verify_anchor_tag_with_signers(repo, bare, true, allowed_signers, false, false) {
+            Ok(v) if v.digest == observed_digest => {
+                if verified_tag.is_none() {
+                    verified_tag = Some(v.tag);
+                }
+            }
+            Ok(v) => {
+                return Err(format!("tag {:?} BLAKE3 digest {} != computed {}", sanitize_for_tty(bare), to_hex(&v.digest), to_hex(&observed_digest)));
+            }
+            Err(e) => candidate_errors.push(format!("{bare}: {e}")),
+        }
+    }
+
+    if let Some(tag) = verified_tag {
+        return Ok(tag);
+    }
+    if candidate_errors.is_empty() {
+        Err(format!("no signed `Bolt-Commit` tag points to commit {}", commit_oid.to_hex()))
+    } else {
+        Err(format!("no valid signed `Bolt-Commit` tag verified for {} ({})", commit_oid.to_hex(), candidate_errors.join("; ")))
+    }
 }
 
 /// Check whether `refs/tags/<bare>` carries a BLAKE3 anchor (either `+blake3-` in name

@@ -73,13 +73,13 @@ fn subcommand_help(cmd: &str) -> Option<String> {
             "usage: git bolt scan [--notebook <path>] [--no-shallow] [--read-only]\n\nRead-only scan of every reachable commit, tree, and blob against your local append-only BLAKE3 notebook (never edits Git objects or config).\n"
         }
         "check-pins" => {
-            "usage: git bolt check-pins [<path>...] [--lockfile <path>] [--allow-unpinned] [--allow-non-https-remotes] [--github-base <url>] [--map <slug>=<url>]\n\nRead-only verification of `# blake3:<64-hex>` pins in `.github/workflows/*.yml` and `.bolt.lock` against fetched canonical BLAKE3 digests.\n"
+            "usage: git bolt check-pins [<path>...] [--lockfile <path>] [--allow-unpinned] [--verify-tags] [--signed-tag-repo <owner/repo>] [--allowed-signers <path>] [--cache-dir <dir>] [--allow-non-https-remotes] [--github-base <url>] [--map <slug>=<url>]\n\nRead-only verification of `# blake3:<64-hex>` pins, publisher-signed `Bolt-Commit` tags, and `.bolt.lock` entries against fetched canonical BLAKE3 digests.\n"
         }
         "pin-workflows" => {
-            "usage: git bolt pin-workflows [<path>...] [--write] [--update] [--allow-non-https-remotes] [--github-base <url>] [--map <slug>=<url>]\n\nCompute canonical BLAKE3 digests for SHA-pinned `uses:` lines in GitHub Actions workflows and optionally write `# blake3:<64-hex>` comments in place.\n"
+            "usage: git bolt pin-workflows [<path>...] [--write] [--update] [--verify-tags] [--signed-tag-repo <owner/repo>] [--allowed-signers <path>] [--cache-dir <dir>] [--allow-non-https-remotes] [--github-base <url>] [--map <slug>=<url>]\n\nCompute canonical BLAKE3 digests for SHA-pinned `uses:` lines in GitHub Actions workflows and optionally write `# blake3:<64-hex>` comments in place.\n"
         }
         "audit" => {
-            "usage: git bolt audit [--notebook <path>] [--no-shallow] [--read-only] [--verify-sig] [--skip-pins] [--allow-unpinned] [--allow-non-https-remotes] [--github-base <url>] [--map <slug>=<url>]\n\nRun all zero-mutation v2.0 checks in one pass: local notebook scan + BLAKE3-anchored tags + workflow/`.bolt.lock` pins.\n"
+            "usage: git bolt audit [--notebook <path>] [--no-shallow] [--read-only] [--verify-sig] [--skip-pins] [--allow-unpinned] [--verify-tags] [--signed-tag-repo <owner/repo>] [--allowed-signers <path>] [--cache-dir <dir>] [--allow-non-https-remotes] [--github-base <url>] [--map <slug>=<url>]\n\nRun all zero-mutation v2.0 checks in one pass: local notebook scan + BLAKE3-anchored tags + workflow/`.bolt.lock` pins.\n"
         }
         "fetch" => {
             "usage: git bolt fetch [--notebook <path>] [--read-only] [--verify-sig] [--] [<git-fetch-args>...]\n\nRun stock `git fetch` (works on any Git version, zero hooks) and immediately verify fetched refs against your notebook and anchored tags.\n"
@@ -109,6 +109,23 @@ fn parse_pin_option(arg: &str, it: &mut std::slice::Iter<'_, String>, opts: &mut
         }
         "--allow-non-https-remotes" => {
             opts.allow_non_https_remotes = true;
+            Ok(true)
+        }
+        "--verify-tags" => {
+            opts.verify_tags = true;
+            Ok(true)
+        }
+        "--signed-tag-repo" => {
+            let repo = it.next().ok_or("--signed-tag-repo requires `<owner/repo>`")?;
+            opts.signed_tag_repos.insert(repo.clone());
+            Ok(true)
+        }
+        "--allowed-signers" => {
+            opts.allowed_signers = Some(PathBuf::from(it.next().ok_or("--allowed-signers requires a file path")?));
+            Ok(true)
+        }
+        "--cache-dir" => {
+            opts.cache_dir = Some(PathBuf::from(it.next().ok_or("--cache-dir requires a directory path")?));
             Ok(true)
         }
         "--github-base" => {

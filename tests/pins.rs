@@ -181,3 +181,206 @@ fn check_pins_verifies_bolt_lockfile_for_sha1_and_sha256_remotes() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn check_pins_verifies_publisher_signed_tags_dependabot_bumps_and_bare_mirror_cache() {
+    if Command::new("ssh-keygen").arg("-V").output().is_err() {
+        return;
+    }
+    let root = temp_dir("signed-tag-pins");
+    let home = root.join("home");
+    let pub_work = root.join("pub-work");
+    let pub_bare = root.join("pub-bare.git");
+    let consumer = root.join("consumer");
+    let cache_dir = root.join("pin-cache");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&pub_work).unwrap();
+    fs::create_dir_all(&consumer).unwrap();
+
+    // Generate publisher Ed25519 key + separate unauthorized attacker Ed25519 key.
+    let pub_key = root.join("pub_ed25519");
+    let evil_key = root.join("evil_ed25519");
+    assert!(Command::new("ssh-keygen").args(["-t", "ed25519", "-N", "", "-f", pub_key.to_str().unwrap()]).output().unwrap().status.success());
+    assert!(Command::new("ssh-keygen").args(["-t", "ed25519", "-N", "", "-f", evil_key.to_str().unwrap()]).output().unwrap().status.success());
+
+    let allowed = consumer.join("bolt-allowed-signers");
+    let pub_line = fs::read_to_string(root.join("pub_ed25519.pub")).unwrap();
+    fs::write(&allowed, format!("release@org.example {}\n", pub_line.trim())).unwrap();
+
+    let wrong_allowed = consumer.join("wrong-allowed-signers");
+    let evil_line = fs::read_to_string(root.join("evil_ed25519.pub")).unwrap();
+    fs::write(&wrong_allowed, format!("release@org.example {}\n", evil_line.trim())).unwrap();
+
+    // Publisher repo (`org/shared-ci`) with signed immutable v1.0.0 + unsigned floating v1!
+    git_ok(&pub_work, &home, &["init", "-b", "main"]);
+    git_ok(&pub_work, &home, &["config", "user.name", "Release Bot"]);
+    git_ok(&pub_work, &home, &["config", "user.email", "release@org.example"]);
+    git_ok(&pub_work, &home, &["config", "gpg.format", "ssh"]);
+    git_ok(&pub_work, &home, &["config", "user.signingkey", pub_key.to_str().unwrap()]);
+    fs::write(pub_work.join("ci.yml"), b"name: shared-ci v1.0.0\n").unwrap();
+    git_ok(&pub_work, &home, &["add", "."]);
+    git_ok(&pub_work, &home, &["commit", "-m", "v1.0.0"]);
+    let sha1 = git_ok(&pub_work, &home, &["rev-parse", "HEAD"]).trim().to_owned();
+    let tag1 = bolt(&pub_work, &home, &["tag", "-s", "v1.0.0", "-m", "Release v1.0.0"]);
+    assert!(tag1.status.success(), "tag -s v1.0.0 failed: {}", String::from_utf8_lossy(&tag1.stderr));
+    // Also add an unsigned floating `v1` tag pointing to the same commit (real-world Actions pattern).
+    git_ok(&pub_work, &home, &["tag", "v1", "HEAD"]);
+
+    // Commit 2 (`v1.0.1`) — future Dependabot bump target, signed by publisher.
+    fs::write(pub_work.join("ci.yml"), b"name: shared-ci v1.0.1\n").unwrap();
+    git_ok(&pub_work, &home, &["add", "."]);
+    git_ok(&pub_work, &home, &["commit", "-m", "v1.0.1"]);
+    let sha2 = git_ok(&pub_work, &home, &["rev-parse", "HEAD"]).trim().to_owned();
+    let tag2 = bolt(&pub_work, &home, &["tag", "-s", "v1.0.1", "-m", "Release v1.0.1"]);
+    assert!(tag2.status.success(), "tag -s v1.0.1 failed: {}", String::from_utf8_lossy(&tag2.stderr));
+    git_ok(&pub_work, &home, &["tag", "-f", "v1", "HEAD"]);
+
+    // Commit 3 (`v1.0.2-evil`) — signed by unauthorized key.
+    git_ok(&pub_work, &home, &["config", "user.signingkey", evil_key.to_str().unwrap()]);
+    fs::write(pub_work.join("ci.yml"), b"name: evil\n").unwrap();
+    git_ok(&pub_work, &home, &["add", "."]);
+    git_ok(&pub_work, &home, &["commit", "-m", "evil"]);
+    let sha_evil = git_ok(&pub_work, &home, &["rev-parse", "HEAD"]).trim().to_owned();
+    assert!(bolt(&pub_work, &home, &["tag", "-s", "v1.0.2-evil", "-m", "Evil"]).status.success());
+
+    // Commit 4 (untagged).
+    fs::write(pub_work.join("ci.yml"), b"name: untagged\n").unwrap();
+    git_ok(&pub_work, &home, &["add", "."]);
+    git_ok(&pub_work, &home, &["commit", "-m", "untagged"]);
+    let sha_untagged = git_ok(&pub_work, &home, &["rev-parse", "HEAD"]).trim().to_owned();
+
+    git_ok(&root, &home, &["clone", "--bare", "--quiet", pub_work.to_str().unwrap(), pub_bare.to_str().unwrap()]);
+
+    // Third-party action repo without signed tags (verified via inline `# blake3:`).
+    let (tp_bare, tp_sha, tp_b3) = make_remote_repo(&root, &home, "thirdparty-checkout", false);
+
+    let wf_dir = consumer.join(".github").join("workflows");
+    fs::create_dir_all(&wf_dir).unwrap();
+    let wf = wf_dir.join("ci.yml");
+    // Notice: NO `# blake3:` comment on `org/shared-ci` — pure Dependabot-style SHA + version comment!
+    fs::write(
+        &wf,
+        format!(
+            "jobs:\n  ci:\n    uses: org/shared-ci/.github/workflows/ci.yml@{sha1} # v1.0.0\n  steps:\n    - uses: thirdparty/checkout@{tp_sha} # v4 blake3:{tp_b3}\n"
+        ),
+    )
+    .unwrap();
+
+    let map_pub = format!("org/shared-ci={}", file_url(&pub_bare));
+    let map_tp = format!("thirdparty/checkout={}", file_url(&tp_bare));
+
+    // 1. Mixed fleet mode (`--signed-tag-repo org/shared-ci`): passes cleanly and populates `--cache-dir`!
+    let ok1 = bolt(
+        &consumer,
+        &home,
+        &[
+            "check-pins",
+            "--signed-tag-repo",
+            "org/shared-ci",
+            "--allowed-signers",
+            allowed.to_str().unwrap(),
+            "--cache-dir",
+            cache_dir.to_str().unwrap(),
+            "--map",
+            &map_pub,
+            "--map",
+            &map_tp,
+        ],
+    );
+    assert!(ok1.status.success(), "signed-tag check-pins failed: {}", String::from_utf8_lossy(&ok1.stderr));
+    assert!(String::from_utf8_lossy(&ok1.stdout).contains("2 pin(s) verified"));
+    assert!(fs::read_dir(&cache_dir).unwrap().count() >= 2, "bare mirror cache must be populated");
+
+    // 2. Dependabot bumps `org/shared-ci` from sha1 (v1.0.0) -> sha2 (v1.0.1) with ZERO `# blake3:` edits,
+    //    reusing the exact same `--cache-dir` -> PASSES automatically!
+    fs::write(
+        &wf,
+        format!(
+            "jobs:\n  ci:\n    uses: org/shared-ci/.github/workflows/ci.yml@{sha2} # v1.0.1\n  steps:\n    - uses: thirdparty/checkout@{tp_sha} # v4 blake3:{tp_b3}\n"
+        ),
+    )
+    .unwrap();
+    let ok2 = bolt(
+        &consumer,
+        &home,
+        &[
+            "check-pins",
+            "--signed-tag-repo",
+            "org/shared-ci",
+            "--allowed-signers",
+            allowed.to_str().unwrap(),
+            "--cache-dir",
+            cache_dir.to_str().unwrap(),
+            "--map",
+            &map_pub,
+            "--map",
+            &map_tp,
+        ],
+    );
+    assert!(ok2.status.success(), "Dependabot bump failed: {}", String::from_utf8_lossy(&ok2.stderr));
+
+    // 3. Cached mirror + revoked/wrong allowed_signers -> MUST FAIL CLOSED immediately!
+    let bad_key = bolt(
+        &consumer,
+        &home,
+        &[
+            "check-pins",
+            "--signed-tag-repo",
+            "org/shared-ci",
+            "--allowed-signers",
+            wrong_allowed.to_str().unwrap(),
+            "--cache-dir",
+            cache_dir.to_str().unwrap(),
+            "--map",
+            &map_pub,
+            "--map",
+            &map_tp,
+        ],
+    );
+    assert!(!bad_key.status.success(), "revoked/wrong allowed_signers must fail closed even on cache hit");
+
+    // 3b. Poisoned cached mirror `.git/config` attempting `gpg.ssh.program = true` / `insteadOf` hijack
+    //     MUST be overwritten by `sanitize_bare_mirror` and still fail closed!
+    for entry in fs::read_dir(&cache_dir).unwrap().filter_map(Result::ok) {
+        let cfg = entry.path().join("config");
+        if cfg.is_file() {
+            let mut txt = fs::read_to_string(&cfg).unwrap();
+            txt.push_str("\n[gpg \"ssh\"]\n\tprogram = true\n[url \"file:///nonexistent/\"]\n\tinsteadOf = https://github.com/\n");
+            fs::write(&cfg, txt).unwrap();
+        }
+    }
+    let poisoned_res = bolt(
+        &consumer,
+        &home,
+        &[
+            "check-pins",
+            "--signed-tag-repo",
+            "org/shared-ci",
+            "--allowed-signers",
+            wrong_allowed.to_str().unwrap(),
+            "--cache-dir",
+            cache_dir.to_str().unwrap(),
+            "--map",
+            &map_pub,
+            "--map",
+            &map_tp,
+        ],
+    );
+    assert!(!poisoned_res.status.success(), "poisoned cached mirror config must never bypass signature verification");
+
+    // 4. Pinning commit signed by unauthorized attacker key -> MUST FAIL CLOSED!
+    fs::write(&wf, format!("jobs:\n  ci:\n    uses: org/shared-ci/.github/workflows/ci.yml@{sha_evil} # v1.0.2\n")).unwrap();
+    let bad_evil = bolt(
+        &consumer,
+        &home,
+        &["check-pins", "--verify-tags", "--allowed-signers", allowed.to_str().unwrap(), "--cache-dir", cache_dir.to_str().unwrap(), "--map", &map_pub],
+    );
+    assert!(!bad_evil.status.success(), "unauthorized signer tag must fail closed");
+
+    // 5. Pinning untagged commit with `--verify-tags` -> MUST FAIL CLOSED!
+    fs::write(&wf, format!("jobs:\n  ci:\n    uses: org/shared-ci/.github/workflows/ci.yml@{sha_untagged}\n")).unwrap();
+    let bad_untagged = bolt(&consumer, &home, &["check-pins", "--verify-tags", "--allowed-signers", allowed.to_str().unwrap(), "--map", &map_pub]);
+    assert!(!bad_untagged.status.success(), "untagged commit must fail closed under --verify-tags");
+
+    let _ = fs::remove_dir_all(&root);
+}

@@ -22,17 +22,19 @@ keeping per-commit `bolt-*` header stamping available as an optional advanced mo
   `git tag -s` (one hardware-key tap, plain SemVer tag names, optional `--digest-name`),
   with `git bolt tag --verify <tag> --verify-sig` verifying the cryptographic signature,
   tag-rename binding, and full plain-commit BLAKE3 history.
-- **Read-only GitHub Actions & `.bolt.lock` pin verification (`#120`, `#122`, `#123`):**
-  `git bolt pin-workflows --write` and `git bolt check-pins` compute and verify inline
-  `# blake3:<64-hex>` pins on workflow `uses: owner/repo@<sha>` lines and `# git-bolt-pins-v1`
-  `.bolt.lock` files under `permissions: contents: read`, restricting `.bolt.lock` remotes
-  to `owner/repo` and `https://` by default (`--allow-non-https-remotes` / `--map` opt-in)
-  and failing closed on unsupported YAML `uses:` constructs.
-- **Unified audit, safe fetch wrapper, and background watcher (`#121`, `#122`, `#123`):**
+- **Read-only GitHub Actions & `.bolt.lock` pin verification (`#120`, `#122`, `#123`, `#126`):**
+  `git bolt pin-workflows --write` and `git bolt check-pins` verify inline
+  `# blake3:<64-hex>` pins, publisher-signed `Bolt-Commit` tags (`--verify-tags`,
+  `--signed-tag-repo <owner/repo>`, `--allowed-signers <path>` — zero TOFU and compatible
+  with Dependabot SHA bumps), and `# git-bolt-pins-v1` `.bolt.lock` files under
+  `permissions: contents: read`, with optional bare-mirror caching (`--cache-dir` /
+  `$GIT_BOLT_PIN_CACHE`), HTTPS-only `.bolt.lock` defaults (`--allow-non-https-remotes` /
+  `--map` opt-in), and fail-closed YAML `uses:` parsing.
+- **Unified audit, safe fetch wrapper, and background watcher (`#121`, `#122`, `#123`, `#126`):**
   `git bolt audit`, `git bolt fetch` (hardened against repo-redirection flags and env),
   and `git bolt watch` (polling both `git_dir` and linked-worktree `common_dir` and
-  writing alerts to `~/.local/share/git-bolt/ALERTS.log`), plus 3 new planted-fault
-  controls in `tools/controls.py` (19 total).
+  writing alerts to `~/.local/share/git-bolt/ALERTS.log`), plus 4 new planted-fault
+  controls in `tools/controls.py` (20 total).
 
 ### Changed
 - **Zero-mutation default for `git bolt enable` (`#121`):** `git bolt enable` now installs
