@@ -1,36 +1,32 @@
-# Advanced use patterns
+# Advanced use
 
-> Status: **v2.0 candidate ("Anchors & Notebook")** (Servil Software Factory). The `git-bolt-blake3-v1` format is frozen; see [README.md](README.md) and [QUALITY.md](QUALITY.md) for status and caveats.
+You need nothing on this page to use `git-bolt`. The default commands (`enable`, `verify`, `tag`, `lock`, `scan`, `fetch`) work without editing a single commit.
 
-You do not need anything on this page to get immediate value from `git-bolt v2.0`. The default zero-mutation workflow (`git bolt enable`, `git bolt verify`, `git bolt tag`, `git bolt lock`, `git bolt scan`, `git bolt fetch`) works without editing commits or breaking any GitHub workflow.
+This page is for teams that own their repositories, run **Git 2.56 or newer**, and want every new commit to carry its own `bolt-tree` and `bolt-parent` headers—using the same frozen `git-bolt-blake3-v1` digests.
 
-When a team owns its repositories, runs **Git 2.56 or newer**, and wants carrying `bolt-tree` / `bolt-parent` headers stamped into every commit — or eventually wants to drop SHA-1 altogether — these optional patterns layer on top of the exact same frozen `git-bolt-blake3-v1` format.
+## 1. Stamp headers into every commit (`--stamp-commits`, off by default)
 
-## 0. Optional per-commit `bolt-*` header stamping (`--stamp-commits`, OFF by default)
-
-In `git-bolt v2.0`, bare `git bolt enable` installs only a **read-only** Git 2.56+ `reference-transaction` hook (`hook.bolt-reference-transaction`) backed by the 256-way sharded local Notebook (`bolt.notebook = true`), verifying incoming commits, anchored tags, and carrying chains without ever modifying commits.
-
-To opt into the classic `1.x` per-commit stamping mode (attaching `bolt-tree` and `bolt-parent` headers to every commit you create locally):
+Bare `git bolt enable` installs only the read-only `reference-transaction` hook and local Notebook (`bolt.notebook = true`). To opt into classic `1.x` per-commit stamping:
 
 ```sh
 git bolt enable --stamp-commits              # global (--local scopes to one repo)
 ```
 
-This adds four native Git 2.56+ `[hook]` entries (`post-commit`, `post-merge`, `post-rewrite`, and `reference-transaction`) while leaving `core.hooksPath`, Husky, and `pre-commit` untouched. Run `git bolt disable` to remove all four entries cleanly before uninstalling `git-bolt`.
+This adds four native Git 2.56+ `[hook]` entries (`post-commit`, `post-merge`, `post-rewrite`, `reference-transaction`) while leaving `core.hooksPath`, Husky, and `pre-commit` untouched. Run `git bolt disable` before uninstalling `git-bolt`.
 
-Trade-offs to keep in mind before opting into `--stamp-commits`:
+Trade-offs before opting into `--stamp-commits`:
 
-- **Requires Git 2.56+** for native `[hook]` entries (does not touch `core.hooksPath`).
+- **Requires Git 2.56+** for native `[hook]` entries.
 - **Post-commit SHA update:** `post-commit` writes the carrying commit and moves `HEAD` before Git prints its `[branch <pre-hook-oid>]` summary line; scripts should read `git rev-parse HEAD` instead of scraping `git commit` stdout.
-- **Hardware-key double touch when re-signing:** with default `bolt.resign = true`, locally signed commits (`gpgsig` via SSH, OpenPGP, or X.509) are re-signed over the stamped headers so `git verify-commit` and GitHub's Verified badge stay valid; physical-touch keys prompt twice per commit (`git config bolt.resign false` skips re-signing and leaves signed commits unstamped with a stderr notice).
+- **Concurrent writers:** `post-commit` stamps synchronously inside `git commit`. External processes rewriting refs concurrently with a commit are outside what Git's hook protocol can make atomic; run one writer at a time in stamped repositories.
+- **Hardware-key double touch when re-signing:** with default `bolt.resign = true`, locally signed commits (`gpgsig` in SHA-1 repos; `gpgsig-sha256` in SHA-256 repos) are verified and re-signed over the stamped headers so local signature verification stays valid; physical-touch keys prompt twice per commit (`git config bolt.resign false` skips re-signing and leaves signed commits unstamped with a stderr notice).
 - **Avoid GitHub's "Rebase and merge" button** on multi-commit carrying PRs (GitHub rewrites committer timestamps without updating child `bolt-parent` headers; prefer fast-forward push, merge commit, or squash merge).
-- **Optional merge-time stamping on GitHub:** teams that want GitHub-merged PRs to carry `bolt-*` headers can opt into `servil-software-factory/.github`'s `/bolt-merge` workflow (requires `issue_comment` + `contents: write`) or self-hosted [`servil-software-factory/git-bolt-app`](https://github.com/servil-software-factory/git-bolt-app).
+- **Optional merge-time stamping on GitHub:** teams that want GitHub-merged PRs to carry `bolt-*` headers can use `/bolt-merge` from `servil-software-factory/.github` (requires `issue_comment` + `contents: write`) or self-hosted [`servil-software-factory/git-bolt-app`](https://github.com/servil-software-factory/git-bolt-app).
+- **Rejected-fetch cleanup:** see [SECURITY.md › Clearing objects from a rejected fetch](SECURITY.md#clearing-objects-from-a-rejected-fetch).
 
-## 1. Measuring coverage and enforcing `bolt-*` headers
+## 2. Measuring coverage and enforcing `bolt-*` headers
 
-In default mode (`bolt.missing = ignore`), commits without `bolt-*` headers pass silently so teammates without git-bolt are never blocked.
-
-Once contributors and automation on a repository have installed git-bolt, you can enforce header coverage on incoming remote/tag tips as a **coverage and hygiene policy** in two steps:
+Under default `bolt.missing = ignore`, commits without `bolt-*` headers pass silently so teammates without `git-bolt` are never blocked. Once contributors and automation on a repository have installed `git-bolt`, you can enforce incoming header coverage as a **coverage and hygiene policy**:
 
 ```sh
 git bolt coverage                    # count ref tips carrying BLAKE3 headers
@@ -38,79 +34,52 @@ git bolt policy --missing warn       # warn on incoming remote/tag refs lacking 
 git bolt policy --missing error      # reject incoming remote/tag refs lacking headers
 ```
 
-Note: `bolt.missing = error` is a **coverage policy, not an authentication boundary**. Because `bolt-*` headers are unauthenticated, a malicious mirror that can strip headers can equally recompute self-consistent headers over arbitrary content. To prevent tip substitution by a mirror you do not rely on, use digest-bound ref names (`+blake3-<64-hex>`) or `--expect <64-hex>` obtained over an authenticated channel (section 3 below).
+`coverage` and `policy` are 1.x command names kept as aliases. `git bolt policy` writes `bolt.missing` to local repository config by default (pass `--global` for user-wide config).
 
-`git bolt policy` writes `bolt.missing` to repository config by default (`--local`), or pass `--global`.
+`bolt.missing = error` is a **coverage policy, not an authentication boundary**: `bolt-*` headers alone are unauthenticated. To prevent tip substitution by an external mirror, use a signed anchor tag (`git bolt tag`), a digest-bound ref name (`+blake3-<64-hex>`), or `--expect <64-hex>` obtained over an authenticated channel.
 
-Limits to keep in mind before enabling `bolt.missing = error`:
+Limits before enabling `bolt.missing = error`:
 
-- Pull-request merges, squash merges, web edits, and bot commits created on GitHub carry no `bolt-*` headers and will be rejected on fetch.
-- Signed commits where `bolt.resign = false` (or where re-signing fails/cannot match the original signing key) are left untouched without `bolt-*` headers and will be rejected under `bolt.missing = error`. With the default `bolt.resign = true`, locally signed SSH/OpenPGP/X.509 commits are automatically re-signed with `bolt-*` headers and pass `bolt.missing = error`.
-- Annotated tags cannot carry custom headers; under `bolt.missing = error`, git-bolt peels each incoming tag to its target commit and requires that commit to carry verified `bolt-*` headers.
+- Incoming tips created without `git-bolt` (such as web UI merges, squash merges, or bots that do not stamp commits) will be rejected on fetch.
+- Signed commits left unstamped (`bolt.resign = false` or failed re-sign) will be rejected under `bolt.missing = error`.
+- Annotated tags cannot carry custom headers; under `bolt.missing = error`, `git-bolt` peels each incoming tag to its target commit and requires that commit to carry verified `bolt-*` headers.
 
-## 2. Manual digest lookup and verification
+## 3. Manual digest lookup and history inspection
 
-You can compute a commit's canonical 64-hex BLAKE3 ID and verify any revision against an expected digest or without shallow grafts:
+Compute a commit's canonical 64-hex BLAKE3 digest or inspect commit history explicitly:
 
 ```sh
-git bolt id [<rev>]                                        # print canonical 64-hex BLAKE3 commit ID
-git bolt check [<rev>] [--expect <64-hex>] [--no-shallow] [--strict] [--verify-submodules] [--json]
-git bolt fsck [--no-shallow]                               # verify all refs in the repository
+git bolt id [<rev>] [--commit | --tree]
+git bolt verify history [<rev>] [--expect <64-hex>] [--no-shallow] [--strict] [--verify-submodules] [--json]
+git bolt verify history --all-refs [--no-shallow]          # alias: git bolt fsck [--no-shallow]
 ```
 
-- `--strict` requires the target commit itself to have `CommitmentStatus::Verified` (failing on `absent`, `stale`, or `unsupported` commits, and when combined with `--verify-submodules`, failing if any asserted BLAKE3 gitlink remains unverified).
-- `--no-shallow` fails if verification encounters any commit listed in `.git/shallow` whose parent history is truncated.
+`git bolt check` is kept as a 1.x alias for `git bolt verify history`.
+
+- `--strict` requires the target commit itself to have status `verified` (failing on `absent`, `stale`, or `unsupported` commits, and when combined with `--verify-submodules`, failing if any asserted BLAKE3 gitlink remains unverified).
+- `--no-shallow` fails if verification encounters any commit listed in `<common_dir>/shallow` whose ancestry is truncated.
 - `--verify-submodules` independently verifies locally checked-out submodules referenced by `bolt-gitlink` headers.
-- `--json` emits a machine-readable JSON report including `status`, `ancestry`, and `submodules` coverage.
-- `git bolt id` only *computes* an ID: the output is meaningful solely when compared against an expectation obtained through a channel you can verify (a `+blake3-` pin, `--expect`, or a release note). An ID printed for a plain or unsupported commit attests to nothing by itself.
-- Hook limitation: `post-commit` stamps the commit synchronously inside `git commit`. An external process rewriting refs concurrently with a commit is outside what Git's hook protocol can make atomic; run one writer at a time in stamped repositories.
-- Rejected-fetch cleanup: `git fetch` writes received objects into `.git/objects` before `reference-transaction` aborts the ref update; run `git gc --prune=now --no-cruft` (or re-clone) to purge dangling objects from a rejected fetch — see [SECURITY.md](SECURITY.md#clearing-objects-from-a-rejected-fetch).
+- `--json` emits a machine-readable JSON report including `status`, `ancestry`, and `submodules` coverage (cannot be combined with `--all-refs`).
+- `git bolt id` only *computes* a digest: it is meaningful only when compared against an expectation obtained over a verifiable channel (`+blake3-` pin, `--expect`, signed anchor tag, or release notes).
 
-## 3. Bound identifiers
+## 4. Digest-bound ref names (`+blake3-<64-hex>`)
 
-Ordinary branch and tag names (`main`, `v1.0.0`) remain untouched by default. When a workflow needs an identifier itself to carry a cryptographic binding — for example in a release pipeline, dependency pin, or CI script — two complementary bound-identifier patterns are available.
-
-### Digest-bound ref names (`+blake3-<64-hex>`) — recommended for releases & pins
-
-Appending `+blake3-<64-lowercase-hex>` to any branch or tag name — for example:
+`git bolt tag v1.2.3` signs `Bolt-Tree` and `Bolt-Commit` inside the tag body while keeping plain SemVer names. If you also want the commit digest visible inside the tag name itself, pass `--digest-name`:
 
 ```sh
-B3=$(git bolt id HEAD)
-git tag -a "v1.2.3+blake3-${B3}" -m "Release v1.2.3"
+git bolt tag v1.2.3 --digest-name    # creates signed v1.2.3+blake3-<64-hex>
 ```
 
-pins that ref directly to a specific 256-bit canonical BLAKE3 commit ID while remaining both a valid Git tag name and valid SemVer build metadata:
+The resulting tag is both a valid Git tag and valid SemVer build metadata:
 
-- **Enforced unconditionally:** on `git fetch` (`reference-transaction`), `git bolt check`, and `git bolt fsck`, `git-bolt` extracts the 64-hex pin and rejects any update where the target commit's verified BLAKE3 ID does not match — **even when `bolt.missing = ignore`**, without requiring server changes or a flag-day migration.
-- **Annotated tags:** when applied to an annotated tag ref, the pin binds the peeled target commit's `b3_commit` ID (not the tag wrapper's own tagger/message fields).
-- **Fail-closed parsing:** if multiple `+blake3-` tokens appear in the same ref name and disagree, or if `--expect` disagrees with a refname pin, `git-bolt` fails closed.
-- **Reliance boundary:** `git-bolt` proves that the fetched commit matches `<64-hex>`. Reliance on the mapping from `(repository, release name)` to the tag string `v1.2.3+blake3-<64-hex>` comes from whatever authenticated channel delivered that tag string (signed release notes, signed attestation, or a pinned CI/lockfile entry).
-- See [SPEC.md §4](SPEC.md#4-optional-digest-pinned-ref-names) for parsing rules and [SPEC.md §5](SPEC.md#5-what-a-git-bolt-commitment-binds-and-reliance-boundaries) for complete commitment-binding boundaries.
+- **Checked whatever `bolt.missing` says:** by the `reference-transaction` hook during `git fetch`, by `git bolt verify` / `scan` / `fetch`, by `git bolt verify history` (`check`), and by `git bolt fsck`.
+- **Agreement with body trailers:** when a tag carries both a `+blake3-` name pin and a `Bolt-Commit:` body trailer, they must match ([SPEC.md §6.1](SPEC.md#61-signed-blake3-anchor-tags-bolt-tree-and-bolt-commit)).
+- **Reliance boundary:** `git-bolt` proves that the peeled target commit matches `<64-hex>`. Reliance on the mapping from `(repository, release version)` to the tag string comes from whichever authenticated channel delivered that string. See [SPEC.md §4](SPEC.md#4-optional-digest-pinned-ref-names) and [SPEC.md §5](SPEC.md#5-what-a-git-bolt-commitment-binds-and-reliance-boundaries).
 
-### Signet-bound identifiers (`.blincs-<52>` / `git-signet`)
+### Compatibility with `git-signet`
 
-BLAKE3 proves that nobody substituted a different file, directory, or parent commit under an ID, but it does not prove *who* authored a commit.
+`git-bolt` excludes `signet-tree` and `signet-parent` headers from canonical commit bytes ([SPEC.md §2.3](SPEC.md#23-commit-canonicalcommit-and-b3_commit)) and leaves them intact when stamping, so a commit's BLAKE3 ID is invariant to whether [git-signet](https://github.com/servil-software-factory/git-signet) headers are present.
 
-For post-quantum hash-based author authentication alongside BLAKE3 integrity, the companion tool [git-signet](https://github.com/servil-software-factory/git-signet) uses `BLINCS-48-X` signet identities (`.blincs-<52>`) that bind refs or repositories to an author's signing identity without relying on SHA-1 or classical elliptic curves.
+## 5. Dropping SHA-1 altogether (`git-bolt-b3`)
 
-`git-bolt` and `git-signet` compose cleanly:
-
-- `git-bolt` leaves foreign `signet-*` headers intact when inserting `bolt-*` headers into raw commits.
-- `git-bolt` excludes `signet-tree` and `signet-parent` headers from its canonical commit bytes ([SPEC.md §2.3](SPEC.md#23-commit-canonicalcommit-and-b3_commit)), so a commit's BLAKE3 ID is invariant to whether `signet-*` headers are present.
-
-## 4. Dropping SHA-1 backwards compatibility for speed (`git-bolt-b3`)
-
-As long as a team needs stock Git, GitHub, and existing IDEs to read a repository directly, SHA-1 remains underneath and `git-bolt` runs as an overlay on top.
-
-Because `git-bolt`'s canonical object model is already SHA-1-free, a team that someday decides to drop SHA-1 backwards compatibility can move to a pure-BLAKE3 repository format — keeping the exact same BLAKE3 integrity model while replacing Git's single-threaded SHA1DC + zlib storage path with multithreaded BLAKE3 + `zstd`.
-
-That pure-BLAKE3 storage engine lives in a separate experimental repository so `git-bolt` users depend on minimal code:
-
-- Companion repository: [jasonhadler25/git-bolt-b3](https://github.com/jasonhadler25/git-bolt-b3)
-
-In measured Apple Silicon benchmarks against stock Git (`git 2.56.1`) across four real repositories (`BurntSushi/ripgrep`, `git/git`, `python/cpython`, and `torvalds/linux`), `git-bolt-b3` with default `zstd -3` compression ran:
-
-- `init + add + commit`: **10.1× to 24.5× faster** (`torvalds/linux` HEAD: `43.89 s` → `1.79 s`, with `.git` `318 MiB` vs Git's `587 MiB`).
-- `fsck --full`: **6.4× to 23.4× faster** (`torvalds/linux` HEAD: `7.55 s` → `322 ms`).
-
-Important caveats (see `git-bolt-b3` for full tables and reproduction scripts): `git-bolt-b3` is an early storage prototype — it is not a drop-in C-Git replacement yet (it lacks `merge`, `branch`, `diff`, `.gitignore`, pack delta compression for deep histories, and SSH/HTTPS network remotes, its `status` walk is still slower than stock Git on large trees, and stock Git/GitHub cannot read pure-BLAKE3 repositories).
+Because `git-bolt`'s canonical object model omits SHA-1 IDs, a team that wants a pure-BLAKE3 repository format can experiment with the separate storage prototype in [jasonhadler25/git-bolt-b3](https://github.com/jasonhadler25/git-bolt-b3) (which holds its own benchmarks and caveats). Stock Git and GitHub cannot read pure-BLAKE3 repositories.

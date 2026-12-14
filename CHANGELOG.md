@@ -2,57 +2,71 @@
 
 All notable changes to `git-bolt` are documented in this file.
 
-## Unreleased (2.0.0 candidate — Anchors & Notebook)
+## Unreleased (2.0.0 — Anchors & Notebook)
 
-Major usability and architecture milestone introducing zero-mutation, zero-server,
-zero-Git-2.56-required **Anchors & Notebook** protection as the default mode while
-preserving 100% wire compatibility with the frozen `git-bolt-blake3-v1` format and
-keeping per-commit `bolt-*` header stamping available as an optional advanced mode
-(`git bolt enable --stamp-commits`).
+`git-bolt` no longer edits commits by default. Protection now comes from signed anchor
+tags, a workflow pin lockfile, and a local Notebook, and works on Git older than 2.56.
+Per-commit `bolt-*` header stamping remains available via `git bolt enable --stamp-commits`,
+and the frozen `git-bolt-blake3-v1` wire format and `1.x` Rust library API remain 100%
+compatible.
+
+### Upgrading from 1.x
+- **`git bolt enable` now installs one read-only hook** (`hook.bolt-reference-transaction`
+  + `bolt.notebook = true`) and unsets any `1.x` stamping hooks (`post-commit`,
+  `post-merge`, `post-rewrite`) in the same scope (`--global` or `--local`). Pass
+  `git bolt enable --stamp-commits` to keep stamping every commit.
+- **`git bolt tag <name>` now creates a signed tag named `<name>`** (delegating to
+  `git tag -s`) carrying `Bolt-Tree:` and `Bolt-Commit:` trailers on plain or carrying
+  commits. Pass `--digest-name` for the `1.3` `<name>+blake3-<64-hex>` tag-name form.
+- **`check`, `fsck`, `policy`, and `coverage` remain supported as aliases.**
 
 ### Added
-- **256-way sharded local BLAKE3 collision Notebook (`#118`, `#122`, `#123`, `#130`):**
+- **256-way sharded local BLAKE3 collision Notebook (`#118`, `#122`, `#123`, `#130`, `#133`):**
   `~/.local/share/git-bolt/notebook/<00..ff>.tsv` (with single-file `.tsv` support) records
-  `(kind, git_oid) -> blake3` atomically under ascending per-shard locks and fails closed
-  before writing any shard on collision (exit code `2`). `git bolt scan` records every
-  reachable commit, tree, blob, `FETCH_HEAD`, and direct blob/tree ref without modifying Git.
-- **Dual `Bolt-Tree:` + `Bolt-Commit:` signed BLAKE3 anchor tags (`#119`, `#130`):**
-  `git bolt tag <name> [<rev>]` signs (`-s` default, `--unsigned` / `--digest-name` optional)
-  both `Bolt-Tree: blake3:<64-hex>` (verifiable on `--depth=1` shallow clones via
-  `git bolt verify tag <name> --tree-only`) and `Bolt-Commit: blake3:<64-hex>` (full-history
-  Merkle root). Signature verification delegates straight to Git's native `git verify-tag`
-  (SSH, OpenPGP, X.509; `--allow-unsigned` opt-out; zero key files owned by `git-bolt`).
-- **Dependabot-safe `.bolt/policy` + `.bolt/pins.lock` CI pin verification (`#120`, `#126`, `#129`, `#130`):**
-  `git bolt lock` and `git bolt verify pins` keep `.github/workflows/*.yml` 100% untouched
-  (zero inline `# blake3:` comments), split human policy (`.bolt/policy`: `unlisted`,
-  `signed-tag <owner/repo> [tree|commit]`, `pin <owner/repo> [tree|commit]`) from generated
-  digests (`.bolt/pins.lock`, never overwriting an existing SHA with a different digest),
-  support additive `--personal` overlays (`.git/bolt/policy`, `~/.config/git-bolt/policy`),
-  and default to fast `--depth=1` `git ls-remote --tags` + ephemeral shallow fetch (no
-  persistent `--cache-dir` mirror cache). Distinct exit codes: `0` = OK, `1` = missing pin /
-  policy / usage error, `2` = `COLLISION / DIGEST MISMATCH`.
-- **Collapsed 10-command CLI + `status` & `doctor` (`#115`, `#116`, `#121`, `#130`):**
+  `(kind, git_oid) -> blake3` atomically under kernel-released advisory per-shard locks,
+  rejecting both same-kind digest mismatches and cross-type object-ID reuse (exit code `2`)
+  before writing any shard. Under `git bolt enable`, the `reference-transaction` hook checks
+  and records every verified session commit, tree, and blob (plus direct tree/blob refs);
+  `git bolt scan` and `git bolt fetch` additionally inspect `FETCH_HEAD`.
+- **`git bolt fetch` ref rollback on verification failure (`#130`, `#133`):** runs ordinary
+  `git fetch` (no Git 2.56 hooks required), always verifies fetched objects and anchored
+  tags even on partial fetch failure, and restores moved refs via `git update-ref --stdin`
+  if verification fails.
+- **Dual `Bolt-Tree:` + `Bolt-Commit:` signed BLAKE3 anchor tags (`#119`, `#130`, `#133`):**
+  `git bolt tag <name> [<rev>]` delegates signing to `git tag -s` (`--unsigned` and
+  `--digest-name` optional) and embeds both `Bolt-Tree: blake3:<64-hex>` (verifiable on
+  `--depth=1` shallow clones via `git bolt verify tag <name> --tree-only`) and
+  `Bolt-Commit: blake3:<64-hex>` (full-history Merkle root). Verification delegates to
+  Git's native `git verify-tag` (SSH, OpenPGP, X.509; `--allow-unsigned` opt-out; zero key
+  files owned by `git-bolt`).
+- **Dependabot-safe `.bolt/policy` + `.bolt/pins.lock` CI pin verification (`#120`, `#126`, `#129`, `#130`, `#133`):**
+  `git bolt lock` and `git bolt verify pins` keep `.github/workflows/*.yml` read-only,
+  resolve `.bolt/policy` and `.bolt/pins.lock` from the repository worktree root, split
+  human policy (`unlisted`, `signed-tag <owner/repo> [tree|commit]`,
+  `pin <owner/repo> [tree|commit]`) from locked digests (preserving standalone entries,
+  refusing digest overwrites with exit `2`, and refusing `commit` to `tree` downgrades),
+  support additive `--personal` overlays (`.git/bolt/policy`, `$XDG_CONFIG_HOME/git-bolt/policy`),
+  and fetch into ephemeral `--depth=1` temporary directories with no persistent mirror cache.
+  Distinct exit codes: `0` = OK, `1` = missing pin / policy / usage error, `2` = collision
+  or digest mismatch.
+- **Collapsed 10-command CLI + `status` & `doctor` (`#115`, `#116`, `#121`, `#130`, `#133`):**
   `enable`, `disable`, `verify` (`verify`, `verify pins`, `verify tag`, `verify history`),
   `tag`, `lock`, `scan`, `fetch`, `id` (`--commit` | `--tree`), `status`, and `doctor`
-  (with quiet 1.x aliases `check`, `fsck`, `policy`, `coverage`), plus 20 planted-fault
-  controls in `tools/controls.py`.
+  (with 1.x aliases `check`, `fsck`, `policy`, `coverage`).
+- **20 planted-fault controls** in `tools/controls.py`.
 
 ### Changed
-- **Unified read-only `git bolt enable` (`#121`, `#130`):** `git bolt enable` installs the
-  read-only `reference-transaction` hook + 256-way sharded Notebook (`bolt.notebook = true`)
-  and never rewrites commits; pass `--stamp-commits` for classic per-commit `bolt-*` headers.
-- **Updated v2.0 documentation (`#117`, `#124`, `#131`):** rewrote `README.md` via
-  three-family E.B. White editorial pass (`openai/gpt-6.3-astra`, `google/gemini-4-neon`,
-  `anthropic/claude-fable-5.2`) with an immediate 30-second busy-user Call to Action, and
-  synced `ANCHOR-AND-NOTEBOOK.md`, `SPEC.md`, `SECURITY.md`, `QUALITY.md`, and `ADVANCED.md`.
-- **Pre-registered & published three-family `v2.0.0` audit (`#132`, `#133`, `#134`):**
-  pre-registered across 4 independent public timestamps (immutable digest-bound tag, X,
-  Bluesky, Wayback Machine) before executing 12 clean-room runs (`anthropic/claude-fable-5.2`,
-  `google/gemini-4-neon`, `openai/gpt-6.3-astra`), remediated every verified finding with
-  regression tests in `#133` (`4c12c55`, 116/116 `cargo nextest`, 20/20 `tools/controls.py`),
-  and published full unedited transcripts, wall-clock time, token counts, USD spend, and
-  primary-source disposition ledger in `audits/v2.0.0/REPORT.md`.
+- **Unified read-only `git bolt enable` (`#121`, `#130`, `#133`):** installs the read-only
+  `reference-transaction` hook + 256-way sharded Notebook (`bolt.notebook = true`) without
+  rewriting commits; pass `--stamp-commits` for optional per-commit `bolt-*` headers.
+- **Documentation rewritten and unified for 2.0 (`#117`, `#124`, `#131`).**
 - **Empirical compiler lint baseline & retirement of `tools/counts.py` (`#110`, `#111`).**
+
+### Audited
+- **Pre-registered & published three-family `v2.0.0` audit (`#132`, `#133`, `#134`):**
+  pre-registered across 4 independent public timestamps before execution, remediated every
+  verified finding with regression tests in `#133`, and published all 12 unedited raw
+  transcripts, metrics, and primary-source disposition ledger in `audits/v2.0.0/REPORT.md`.
 
 ## 1.3.0 — 2026-12-13
 

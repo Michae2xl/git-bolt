@@ -1,102 +1,62 @@
 # Quality
 
-> Status: **v2.0 candidate ("Anchors & Notebook")** (Servil Software Factory). Audited by a pre-registered, publicly published three-family audit ([`audits/v2.0.0/REPORT.md`](audits/v2.0.0/REPORT.md); pre-registration in [`audits/v2.0.0/PREREGISTRATION.md`](audits/v2.0.0/PREREGISTRATION.md), remediation in [#133](https://github.com/servil-software-factory/git-bolt/pull/133)), prior cross-family security and simplicity rounds, and Lean 4 DAG proofs of the canonical core; an independent human security review has not yet been performed. See [README.md](README.md).
+Every protection below is stated beside what remains outside it.
 
-Following the Servil Software Factory manual, every protection layer below is stated beside what remains outside it.
+## Dependencies and codebase layout
 
-## Dependencies and codebase size
+`git-bolt` consists of focused, `#![forbid(unsafe_code)]` Rust modules (`hex.rs`, `canonical.rs`, `git.rs`, `cache.rs`, `sign.rs`, `chain/`, `hooks.rs`, `notebook.rs`, `anchor.rs`, `pins/`, and `main.rs`) with a single direct runtime dependency:
 
-`git-bolt` ships focused, `#![forbid(unsafe_code)]` Rust modules (`hex.rs`, `canonical.rs`, `git.rs`, `cache.rs`, `sign.rs`, `chain/`, `hooks.rs`, `notebook.rs`, `anchor.rs`, `pins/`, and `main.rs`) with a single direct runtime dependency:
+- All platforms (Linux, macOS, and Windows) use `blake3-servil-core = "=0.20.0"` (with its companion `blake3-servil-version` crate).
 
-- All platforms (Linux, macOS, and Windows) use `blake3-servil-core = "=0.20.0"` with its `blake3-servil-version` dependency.
+`git-bolt` links no SHA-1 library, no compression library, no YAML crate, and no signature library. An independent pure-Go `git-bolt-blake3-v1` verifier exists in [`terraform-provider-gitbolt`](https://github.com/servil-software-factory/terraform-provider-gitbolt) (verified against [`vectors/v1.json`](vectors/v1.json)), alongside pure-Python BLAKE3 reference vectors in [`tools/blake3_ref.py`](tools/blake3_ref.py).
 
-`git-bolt` links no SHA-1 library, no compression library, no YAML crate, and no signature library.
+## Compiler checks (`Cargo.toml`)
 
-## Compiler and script checks
-
-### Rust and Clippy lints (`Cargo.toml`)
-
-- `unsafe_code = "forbid"`: keeps this crate within Rust's safe subset; it does not apply to the BLAKE3 dependencies.
+- `unsafe_code = "forbid"`: keeps this crate within Rust's safe subset (does not apply to the BLAKE3 assembly dependencies).
 - `unused_must_use = "deny"` and `unreachable_patterns = "deny"`: prevent silently ignored `Result` values and dead match arms.
-- `clippy::correctness = "deny"` (with `clippy::all = "allow"`): fail builds on real Clippy correctness bugs without gating on high-false-positive style or cast-lint churn.
+- `clippy::correctness = "deny"` (with `clippy::all = "allow"`): fail builds on real Clippy correctness bugs without gating on noisy style churn.
 
-Limit: these lints do not prevent panics from `.unwrap()` on impossible-looking invariants or out-of-memory aborts on huge inputs.
+Limit: compiler checks do not prevent panics from `.unwrap()` on broken invariants or out-of-memory aborts on huge inputs.
 
 ## Hazards, protections, and limits
 
-| Hazard | Protection in 1.1.0 | What remains outside it |
+For Git subprocess isolation, `.bolt/` SSRF/YAML hardening, ephemeral fetches, and `<common_dir>/bolt-cache` validation, see [SECURITY.md › Hardening](SECURITY.md#hardening-in-git-subprocess-calls-pins-and-caches).
+
+| Hazard | Protection | What remains outside it |
 |---|---|---|
-| Repository redirects `git cat-file` via replace refs or lazy promisor fetches | Every Git subprocess sets `--no-replace-objects`, `GIT_NO_REPLACE_OBJECTS=1`, and `GIT_NO_LAZY_FETCH=1`. | Malicious `.git/config` hooks or a compromised `git` binary on `PATH` are outside scope. |
-| Poisoned or stale on-disk digest cache | Explicit audit commands (`git bolt fsck`, `git bolt check`, `git bolt id`, `git bolt coverage`) remain strictly raw-byte memory-only and never read or write `.git/bolt-cache`. Hook paths (`post-commit`, `post-merge`, `post-rewrite`, `reference-transaction`) use a strictly local, BLAKE3-checksummed `<common_dir>/bolt-cache` bound to immutable packfile hashes and `(dev, ino, size, mtime, ctime)` fingerprints (plus loose-object fingerprints with a 1-second racy-git smudge boundary), requiring whole-store OID disjointness for composite tree and verified-commit entries and persisting only on success (`GIT_BOLT_NO_CACHE=1` disables it). | Relies on local `.git/` directory integrity (already out of scope alongside `.git/config` hooks) and absence of silent in-place bit-rot inside an existing packfile without changing its file fingerprint (caught by `git bolt fsck` or `git fsck`). |
-| Oversized metadata object or hook stdin causes unbounded allocation | Metadata reads (`tree`, `commit`, `tag`) and hook stdin are capped at 64 MiB; larger inputs return an error. | Streaming blobs are hashed in 16 KiB chunks, but very large single trees under 64 MiB can still allocate several times their raw size when parsed. |
-| Deeply nested or cyclic trees exhaust the stack | Tree walks are iterative with an explicit depth limit of 4,096; tag peeling stops at depth 64 and rejects cycles. | Extremely wide single directories (millions of entries) can still consume substantial RAM. |
-| Forged submodule carrying commit copied into `bolt-gitlink` | `resolve_local_gitlinks` runs `verify_commit_chain` on each checked-out submodule commit before recording its digest. | Unchecked-out submodules still fall back to legacy 20-byte SHA-1 gitlinks (`0x01`). |
-| Terminal escape or bidi-override injection from ref names | `sanitize_for_tty` replaces ASCII/Unicode control and bidirectional-formatting characters with `?` before printing. | Raw bytes printed by stock `git` itself are unaffected. |
-| Malformed Git tree, commit, tag, or `reference-transaction` inputs | Strict parsers rejecting invalid modes, unsorted or non-adjacent duplicate tree entries, uppercase hex, padded config values, and malformed transaction lines; deterministic mutation fuzzing (`tests/parser_fuzz.rs`, 20k seeded cases in CI) requires every parser to fail closed without panicking. | Mutation fuzzing is seeded and finite; it does not prove the absence of panics on untested input shapes. |
+| Oversized metadata object or hook stdin causes unbounded allocation | Metadata reads (`tree`, `commit`, `tag`, `FETCH_HEAD`) and hook stdin are capped at 64 MiB; Notebook reads stream line-by-line up to 256 MiB. | Very large single trees under 64 MiB can still allocate several times their raw size when parsed. |
+| Deeply nested or cyclic trees exhaust the stack | Tree walks are iterative with a depth limit of 4,096; tag peeling stops at depth 64 and rejects cycles. | Extremely wide single directories (millions of entries) can still consume substantial RAM. |
+| Forged submodule carrying commit copied into `bolt-gitlink` | `resolve_local_gitlinks` verifies each checked-out submodule commit chain before recording its digest and propagates `Mismatch`/`Malformed` failures fail-closed. | Unchecked-out submodules fall back to their legacy Git commit ID (`0x01` in SHA-1 repos, `0x03` in SHA-256 repos). |
+| Terminal escape or bidi-override injection from ref names or remote stderr | `sanitize_for_tty` replaces ASCII/Unicode control, line/paragraph separator, zero-width, and bidirectional-formatting characters with `?` before printing. | Raw bytes printed directly by stock `git` are unaffected. |
+| Malformed Git tree, commit, tag, Notebook, workflow YAML, or `reference-transaction` inputs | Strict parsers rejecting invalid modes, unsorted or duplicate tree entries, uppercase hex, continuation lines on `bolt-* blake3` headers, symlinks, and malformed lines; seeded mutation fuzzing (`tests/parser_fuzz.rs`, 20k cases in CI) requires parsers to fail closed without panicking. | Seeded mutation fuzzing is finite; it does not prove the absence of panics on untested input shapes. |
 
-## Causal testing (`cargo-causal` + cross-family review)
+## Causal testing and formal verification
 
-`git-bolt` adopts Causal Testing from the Servil Software Factory manual in two halves:
+- **Lean 4 proofs (`lean/`):** Machine-checked DAG proofs covering canonical blob, tree, and commit encodings and conformance vectors (`lake build` + vector parity run in Linux CI).
+- **Red→green regression verification ([`cargo-causal`](https://github.com/servil-software-factory/cargo-causal)):** On every pull request, Linux CI applies only the PR's test diff onto the base commit and requires new regression tests for bug fixes to fail at runtime on the base commit and pass on the PR commit.
+- **Planted-fault controls ([`tools/controls.py`](tools/controls.py)):** Copies the repository to a temporary directory, disables one security check at a time across 20 controls (covering `bolt-tree`/`bolt-parent` checks, `bolt.missing = error`, malformed `reference-transaction` lines, `--no-shallow`, conflicting pins, cache MAC checks, SSH/OpenPGP/X.509 signer checks, unmatched `bolt-gitlink`, duplicate tree entries, tag type checks, duplicate `bolt-tree`, `GIT_DIR` handling, Notebook collision detection, anchor tag rename rejection, lockfile pin mismatch, and signed-tag verification), and requires `cargo nextest run --locked` to fail for every control.
 
-1. **Deterministic red→green split verification ([`cargo-causal`](https://github.com/servil-software-factory/cargo-causal))**: checks out `BASE` in a detached temporary worktree, applies only the test diff from `BASE..HEAD`, runs `cargo nextest run --locked` on `BASE` (requiring at least one new/modified test to fail at runtime — not merely fail to compile — in `fix` mode), and then runs the same tests on `HEAD` (requiring every witness test to pass). Supports explicit `Causal-Mode:` commit trailers (`fix`, `api`, `perf`, `refactor`). CI builds hash-pinned `servil-software-factory/cargo-causal` and runs it on every pull request with `--github-step-summary`.
-2. **Cross-family adversarial review + independent oracle vectors**: a fresh-context review from a different model family plants semantic faults and inspects parsers, hook invariants, and test gaps against `SPEC.md`. In 0.5.0, this pass surfaced 11 concrete bugs (including non-adjacent duplicate file/directory tree names, tag type mismatches returning `NotACommit`, unverified submodule `bolt-gitlink` publishing, `fsck` swallowing peel errors, squash `post-merge` and non-HEAD `post-rewrite` rewrites, `committer` continuation splitting, and padded config trimming) — all fixed and verified with a causal `RUNTIME_FAIL -> PASSED` receipt, alongside independent pure-Python BLAKE3 (`tools/blake3_ref.py`) reference vectors at `0`, `16,384`, and `16,385` bytes and for `0x01`/`0x02` gitlink tree entries.
+Limit: these 20 controls confirm that core verification checks are exercised by tests; they do not cover every branch in the codebase.
 
-Limit: causal testing verifies that every fix has a real failing witness and surfaces semantic bugs that syntax-level mutation misses, but it is not exhaustive formal verification or fuzzing.
+## The v2.0.0 pre-registered audit
 
-## Planted-fault controls (`tools/controls.py`)
+Before release, three AI model families (`anthropic/claude-fable-5.2`, `google/gemini-4-neon`, `openai/gpt-6.3-astra`) audited the v2.0.0 candidate (`700ce73f`) across four clean-room partitions covering all of `src/` and `SPEC.md` (12 runs total).
 
-`tools/controls.py` copies the repository to a temporary directory, disables one check at a time, and requires `cargo nextest run --locked` to fail (exit code 100 with a failing test) for each of the 20 planted faults:
+- **Pre-registration (timestamped before the first run):** [`audits/v2.0.0/PREREGISTRATION.md`](audits/v2.0.0/PREREGISTRATION.md), [`manifest.json`](audits/v2.0.0/manifest.json), and [`prompts.json`](audits/v2.0.0/prompts.json), externally timestamped via an immutable digest-bound Git tag, X, Bluesky, and the Internet Archive Wayback Machine.
+- **Published report, metrics, and unedited transcripts:** [`audits/v2.0.0/REPORT.md`](audits/v2.0.0/REPORT.md) (complete disposition ledger, wall-clock duration, token counts, and USD spend), [`audits/v2.0.0/runs.json`](audits/v2.0.0/runs.json), and all 12 verbatim transcripts under [`audits/v2.0.0/raw/`](audits/v2.0.0/raw/).
+- **Remediation:** Every verified Critical, High, Medium, and Low finding was fixed with automated regression tests before the raw transcripts were published.
 
-1. `skip_bolt_tree_compare` (`src/chain/verify.rs`) — disables `bolt-tree` mismatch check.
-2. `skip_bolt_parent_compare` (`src/chain/verify.rs`) — disables `bolt-parent` mismatch check.
-3. `ignore_missing_error_policy` (`src/hooks.rs`) — ignores `bolt.missing = error`.
-4. `ignore_malformed_ref_tx_line` (`src/hooks.rs`) — skips malformed `reference-transaction` stdin lines.
-5. `disable_no_shallow_enforcement` (`src/chain/verify.rs`) — ignores `--no-shallow` in `git bolt check`.
-6. `allow_conflicting_expect_pin` (`src/hooks.rs`) — lets `--expect` silently override a conflicting `+blake3-` refname pin.
-7. `ignore_cache_checksum_check` (`src/cache.rs`) — bypasses the BLAKE3 integrity checksum on `.git/bolt-cache`.
-8. `skip_ssh_pubkey_match` (`src/sign.rs`) — disables SSH signer public-key equality check on re-sign.
-9. `skip_gpg_like_signer_match` (`src/sign.rs`) — disables OpenPGP/X.509 verified `VALIDSIG` fingerprint equality check on re-sign.
-10. `skip_orig_ssh_sig_verify` (`src/sign.rs`) — disables cryptographic verification of the original SSH signature before re-signing.
-11. `skip_tip_digest_compare` (`src/chain/verify.rs`) — disables tip-pin expected BLAKE3 digest comparison.
-12. `skip_unmatched_gitlink_reject` (`src/chain/verify.rs`) — disables `C4` unmatched `bolt-gitlink` header rejection.
-13. `skip_dup_tree_entry_reject` (`src/canonical.rs`) — disables duplicate tree entry name rejection.
-14. `skip_tag_type_check` (`src/chain/verify.rs`) — disables annotated tag declared-vs-actual target type validation.
-15. `skip_dup_bolt_tree_reject` (`src/chain/verify.rs`) — disables duplicate `bolt-tree blake3` header rejection.
-16. `ignore_git_dir_in_ref_tx` (`src/hooks.rs`) — ignores Git's explicit `GIT_DIR` when invoked during `git clone` from a non-Git directory.
-17. `skip_notebook_collision_reject` (`src/notebook.rs`) — disables notebook collision rejection when a previously seen `(kind, git_oid)` reappears with a different BLAKE3 digest.
-18. `skip_anchor_tag_rename_reject` (`src/anchor.rs`) — disables signed tag `tag <name>` vs refname rename-mismatch check.
-19. `skip_pin_mismatch_reject` (`src/pins/mod.rs`) — disables `.bolt/pins.lock` pin mismatch rejection in `git bolt verify pins`.
-20. `skip_signed_tag_pin_verify` (`src/pins/mod.rs`) — disables publisher-signed `Bolt-Tree` / `Bolt-Commit` tag verification requirement in `git bolt verify pins`.
-
-Limit: these 20 controls confirm that the core verification, signing, notebook, anchor-tag, and pin checks are exercised by integration tests; they do not cover every branch in the codebase.
-
-## Pre-registered & published pre-release audit (`v2.0.0`)
-
-Following [Servil Software Factory Manual — Chapter 5](https://github.com/servil-software-factory/.github/blob/main/manual/05-preregistered-audits.md), the `v2.0.0` candidate (`700ce73f`, BLAKE3 `72770641...`) underwent a pre-registered, externally timestamped three-family audit (`anthropic/claude-fable-5.2`, `google/gemini-4-neon`, `openai/gpt-6.3-astra` across 4 clean-room partitions covering 100% of `src/` + `SPEC.md`):
-
-- **Pre-registration:** [`audits/v2.0.0/PREREGISTRATION.md`](audits/v2.0.0/PREREGISTRATION.md) ([`manifest.json`](audits/v2.0.0/manifest.json), [`prompts.json`](audits/v2.0.0/prompts.json); externally timestamped on an immutable digest-bound Git tag, X, Bluesky, and the Internet Archive Wayback Machine before spending any audit tokens).
-- **Published report & unedited raw outputs:** [`audits/v2.0.0/REPORT.md`](audits/v2.0.0/REPORT.md), [`audits/v2.0.0/runs.json`](audits/v2.0.0/runs.json), and all 12 unedited [`audits/v2.0.0/raw/*.raw.md`](audits/v2.0.0/raw/) transcripts (`2,534 s` parallel wall-clock / `4,569.50 s` sum, `472,107` prompt + `486,260` completion [`434,491` reasoning] tokens, `$17.1056` USD spent).
-- **Remediation:** Every verified Critical, High, Medium, and Low defect was fixed with regression tests in [#133](https://github.com/servil-software-factory/git-bolt/pull/133) (`4c12c55`, 116/116 `cargo nextest`, 20/20 `tools/controls.py`, 12/12 clean-`$HOME` real-user smoke tests) before publishing the unedited transcripts.
+Limits: the pre-registered audit examined candidate `700ce73f`, while the remediation commit was verified by `cargo-causal`, 116 integration/unit tests, 20 planted-fault controls, and 12 clean-`$HOME` smoke scenarios.
 
 ## Tested platforms and CI
 
-- CI (`.github/workflows/ci.yml`): GitHub Actions `ubuntu-24.04` (full `tools/land.py`, including 20 planted-fault `tools/controls.py`, Lean proofs, package check, and hash-pinned `cargo-causal` on PRs), `macos-15` (native build, `nextest`, and clean-`$HOME` real-user smoke suite), and `windows-latest` (`nextest` + locked install), alongside `cargo-deny`/`cargo-vet` and the org-level `git-bolt` required workflow enforcing strict BLAKE3 commitments on PR commits.
+- **Linux (`ubuntu-24.04`):** `tools/land.py` (including all 20 `tools/controls.py` planted-fault checks and the clean-`$HOME` real-user smoke suite), `cargo package --locked --no-verify`, Lean 4 proof build and test-vector diff, and hash-pinned `cargo-causal` on PRs.
+- **macOS (`macos-15`):** `tools/land.py --skip-controls` (native build, `nextest`, and clean-`$HOME` smoke suite).
+- **Windows (`windows-latest`):** `tools/land.py --skip-controls`, locked `cargo install`, and release binary build + SHA-256 sidecar verification.
+- **Org-wide supply-chain checks:** `cargo-deny`, `cargo-vet`, and strict `git-bolt` commitment verification on every pull request.
 
-## Reproducing checks locally
-
-Prerequisites: Rust stable toolchain, `cargo-nextest`, Python 3, and Git 2.56+.
-
-`tools/land.py` is a check-only gate (it never modifies git branches or pushes):
-
-```sh
-python3 tools/land.py --skip-clean-check   # check uncommitted changes
-python3 tools/land.py                      # check a clean committed tree
-cargo causal --base HEAD~1 --locked        # verify RED->GREEN causality of latest commit (servil-software-factory/cargo-causal)
-```
-
-`tools/land.py` runs `cargo fetch --locked`, `cargo fmt -- --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo doc --no-deps --locked` with `RUSTDOCFLAGS="-D warnings"`, `cargo nextest run --locked`, `cargo test --doc --locked`, and `tools/controls.py`.
+See [CONTRIBUTING.md](CONTRIBUTING.md#required-checks) to reproduce all gates locally.
 
 ## Not yet done
 
-- No human security or code audit.
-- Independent pure-Go `git-bolt-blake3-v1` verifier exists in [`terraform-provider-gitbolt`](https://github.com/servil-software-factory/terraform-provider-gitbolt) (verified against the `vectors/v1.json` conformance vectors), alongside pure-Python BLAKE3 vectors in `tools/blake3_ref.py`.
+- No independent human security review or code audit has been performed yet.

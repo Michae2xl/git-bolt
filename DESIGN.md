@@ -1,74 +1,70 @@
 # Design
 
-> Status: **Official 1.0** (Servil Software Factory). The `git-bolt-blake3-v1` format is frozen (see "Frozen decisions for 1.0" below); see [README.md](README.md) and [QUALITY.md](QUALITY.md) for status and caveats.
+This page records why `git-bolt` is built the way it is. [README.md](README.md) explains how to use it. [SPEC.md](SPEC.md) defines the byte-level formats.
 
-## Problem statement
+## The problem
 
-Git identifies every blob, tree, commit, and tag by a SHA-1 hash. Practical SHA-1 collisions exist, so Git ships a collision-detecting SHA-1 implementation (SHA1DC) as a defense, while keeping 160-bit SHA-1 object IDs on disk and on the wire.
+Git identifies blobs, trees, commits, and tags by a cryptographic hash—historically SHA-1 (now alongside optional SHA-256 repositories). Practical SHA-1 collisions exist, so Git ships a collision-detecting SHA-1 implementation (SHA1DC) while keeping 160-bit object IDs on disk and on the wire.
 
-Moving an existing repository off SHA-1 has stalled for years on adoption friction. Any format switch that breaks stock `git`, GitHub, CI runners, or teammates who have not upgraded forces an all-or-nothing flag day that teams keep postponing.
+Moving an existing repository off SHA-1 stalls on adoption friction. Any format switch that breaks stock `git`, forks, CI runners, or teammates forces a flag day that teams keep postponing.
 
-git-bolt takes a smaller, immediate step: add BLAKE3 verification on top of ordinary SHA-1 Git repositories through native Git hooks, with zero visible friction for teammates who have not installed it.
+`git-bolt` takes a smaller step. It computes a 256-bit BLAKE3 digest over ordinary Git objects and keeps that digest where a collision cannot reach it: a signed tag, a lockfile, or a local Notebook.
 
-## Why transparent mode is useful right away
+## Why 2.0 stopped editing commits
 
-An integrity overlay does not have to wait for 100% adoption before it starts protecting a repository.
+Versions 1.0 through 1.3 wrote `bolt-tree` and `bolt-parent` headers into every commit as it was created. The format was sound, but modifying commits by default carried heavy friction:
 
-In the Maya, Sam, and Dana workflow from [README.md](README.md):
+- It required Git 2.56+. Ubuntu 24.04, stock macOS, and many IDEs ship older Git.
+- It changed the commit ID after `git commit` had printed one, surprising scripts and coding agents.
+- It invalidated the commit's signature, forcing a re-sign and a second hardware-key touch.
+- It inserted headers into third-party repositories that the user did not own.
+- GitHub's "Rebase and merge" broke multi-commit header chains, and commits created by merge buttons, bots, and merge queues carried no headers.
+- It did nothing for `uses: owner/repo@<sha>` pins in GitHub Actions workflows.
 
-- Maya installs `git-bolt` alone and keeps pushing ordinary commits to GitHub.
-- Sam installs nothing and sees zero disruption.
-- Dana installs `git-bolt` later and immediately verifies every commit Maya has already written.
+The digest never required headers inside commits. `b3_commit` is a pure function of the stored Git objects, so it can be computed for any plain commit. Version 2.0 keeps the exact same `git-bolt-blake3-v1` digest and moves it to boundaries teams already sign or commit:
 
-Even while `bolt.missing` stays at its transparent default (`ignore`), every carrying commit Maya and Dana write locks its entire file tree and ancestor history under 256-bit BLAKE3. If forensic investigators disclose on some future Tuesday morning that SHA1DC-evading collisions have already been exploited in the wild — with nobody knowing how the attackers did it or how long they have had the capability — every file, directory, and ancestor commit already anchored by Maya and Dana's carrying commits is immediately verifiable with `git bolt fsck` and on `git fetch`.
+- **Signed tags** carry `Bolt-Tree` and `Bolt-Commit` trailers. `git tag -s` signs them; `git verify-tag` checks the signature. `git-bolt` owns no key files.
+- **`.bolt/pins.lock`** carries digests for workflow pins at the worktree root. Humans maintain `.bolt/policy`; `git bolt lock` writes the lockfile; workflow YAML stays read-only. Each check fetches into an ephemeral temporary repository and keeps no mirror between runs.
+- **The Notebook** stores append-only TSV records across 256 shards selected by the first byte of the object ID. Writers acquire advisory locks in ascending byte order and verify every touched shard before writing any.
+- **The read-only hook** installed by `git bolt enable` uses Git 2.56+ native `[hook]` entries, leaves `core.hooksPath` alone, and never rewrites a commit.
+- **`git bolt fetch`** gives older Git the same verification without hooks, restoring refs if verification fails.
 
-When a team wants stronger guarantees later, the same tool scales up without changing the commit format — strict `bolt.missing` policies, digest-bound or signet-bound identifiers, and eventually migrating to a pure-BLAKE3 store are described in [ADVANCED.md](ADVANCED.md).
+There is no `git-bolt` server. A central service would introduce another party to authenticate, and none of the checks above needs one.
 
-## One SHA-1-free BLAKE3 identity from day one
+Per-commit headers remain available via `git bolt enable --stamp-commits` ([ADVANCED.md](ADVANCED.md)). The `git-bolt-blake3-v1` wire format did not change.
 
-Every commit's BLAKE3 ID is computed over a canonical, SHA-1-free, signature-free byte representation (`src/canonical.rs`, specified in [SPEC.md](SPEC.md)):
+## One canonical BLAKE3 identity
+
+Every commit's BLAKE3 ID is computed over a canonical, signature-free byte representation (`src/canonical.rs`, specified in [SPEC.md](SPEC.md)):
 
 - Blobs hash their raw file bytes under `CTX_FILE`.
 - Trees encode sorted entries using 32-byte BLAKE3 IDs for blobs and subtrees under `CTX_DIR`.
-- Commits replace SHA-1 `tree` and `parent` headers with 64-hex BLAKE3 IDs and strip `bolt-*`, `signet-*`, and signature headers before hashing under `CTX_COMMIT`.
+- Commits replace Git `tree` and `parent` IDs with 64-hex BLAKE3 IDs and strip `bolt-tree`, `bolt-parent`, `bolt-gitlink`, `signet-tree`, `signet-parent`, `gpgsig`, and `gpgsig-sha256` headers before hashing under `CTX_COMMIT`.
 
 That gives three useful properties:
 
-- Adding or removing `bolt-tree`, `bolt-parent`, or `signet-*` headers never changes a commit's BLAKE3 ID. (One explicit exception: adding or removing a `bolt-gitlink` header switches a submodule tree entry between legacy `0x01 || sha1` and `0x02 || b3_commit`, which changes `b3_tree` and `b3_commit`; see [SPEC.md §5.1](SPEC.md#51-commit-scope-replacement-stripped-headers-and-tag-peeling).)
-- Two commits that differ only in their `gpgsig` / `gpgsig-sha256` signature share one BLAKE3 ID (meaning `b3_commit` binds content only, not signer identity; see [SPEC.md §5.2](SPEC.md#52-binding-independent-signature-and-approval-evidence-to-the-same-raw-commit)).
-- Because the canonical object model contains no SHA-1 references (except unmigrated submodules and any raw `mergetag` header), commits created today already have stable BLAKE3 identities if a team later moves to a pure-BLAKE3 repository engine.
+- Adding or removing `bolt-tree`, `bolt-parent`, `signet-tree`, or `signet-parent` headers never changes a commit's BLAKE3 ID. (Adding or removing a `bolt-gitlink` header switches a submodule entry between legacy `0x01`/`0x03` and `0x02 || b3_commit`, which does change `b3_tree` and `b3_commit`; see [SPEC.md §5.1](SPEC.md#51-commit-scope-replacement-stripped-headers-and-tag-peeling).)
+- Two commits differing only in their `gpgsig` / `gpgsig-sha256` signature share one BLAKE3 ID (`b3_commit` binds content, not signer identity; see [SPEC.md §5.2](SPEC.md#52-binding-independent-signature-and-approval-evidence-to-the-same-raw-commit)).
+- Because the canonical object model omits SHA-1 IDs (except for unasserted submodules and any raw `mergetag` header), commits already carry a stable BLAKE3 identity across a SHA-1 → SHA-256 repository conversion.
 
-For the exact commitment-binding and reliance boundaries — including what a digest does not bind (repository, branch, tag identity, review approvals, and host claims) and how to pair `b3_commit` with digest-bound tags (`<tag>+blake3-<64-hex>`) or external attestations — see [SPEC.md §5](SPEC.md#5-what-a-git-bolt-commitment-binds-and-reliance-boundaries).
+The experimental pure-BLAKE3 storage engine lives in a separate repository ([git-bolt-b3](https://github.com/jasonhadler25/git-bolt-b3)) so `git-bolt` stays focused. [QUALITY.md](QUALITY.md) lists the modules and the single runtime dependency.
 
-The experimental pure-BLAKE3 storage prototype and its benchmarks live in a separate repository ([git-bolt-b3](https://github.com/jasonhadler25/git-bolt-b3)) rather than inside `git-bolt`. Keeping the two separate lets `git-bolt` stay small and legible (about 6,030 lines of shipped Rust across eight single-responsibility modules: `hex.rs`, `canonical.rs`, `git.rs`, `cache.rs`, `sign.rs`, `chain.rs`, `hooks.rs`, and `main.rs`, with one direct runtime dependency) and avoids exposing overlay users to unfinished storage experiments.
+## Strengthening Git alongside SHA-256 mode
 
-One exception exists for submodules: if a submodule is not checked out locally at commit time (or if its local commit chain fails verification), its tree entry embeds its 20-byte legacy SHA-1 commit ID with a distinct tag byte (`0x01` instead of `0x02`). A SHA-1 collision inside an unmigrated submodule is therefore not detected.
+Git also offers a native `objectFormat = sha256` repository format. `git-bolt` complements it in two ways:
 
-## How git-bolt strengthens Git alongside SHA-256 mode
+1. **Adopt today, convert when you can.** `git-bolt` works identically before, during, and after a SHA-1 → SHA-256 conversion, preserving the exact same 64-hex `b3_commit` ID across the conversion (for trees without unasserted submodules).
+2. **Cryptographic diversity and clean domain separation.** Even on a native SHA-256 repository, `git-bolt` adds an independent 256-bit BLAKE3 commitment using native `derive_key` context separation for blobs, trees, and commits.
 
-Git ships an `objectFormat = sha256` repository format (now hosted on GitHub as well) alongside an interoperability design for translating between SHA-1 and SHA-256 repositories. `git-bolt` is designed as an additional, backwards-compatible strengthening alongside Git's SHA-256 support:
-
-1. **Install today, convert to SHA-256 when you can.** Installing `git-bolt` is fast, easy, and backwards-compatible with every tool and collaborator you already work with. Upgrading an existing SHA-1 (`SHA1DC`) repository to SHA-256 is a larger transition because rewriting object IDs can disrupt tools, forks, tags, submodules, or collaborators that interoperate with the repository. Whether you convert right away or later, `git-bolt` works the same way before, during, and after the transition—preserving the exact same 64-hex canonical BLAKE3 commit ID across a SHA-1 → SHA-256 conversion while continuing to anchor history in SHA-256.
-2. **Cryptographic diversity, hash speed, and clean domain separation.** Even on a native SHA-256 repository, `git-bolt` adds an independent 256-bit BLAKE3 commitment over the canonical object graph alongside SHA-256. BLAKE3 hashes several times faster than SHA-256 and SHA1DC on a single core (and scales cleanly across cores in a pure-BLAKE3 store) while providing native `derive_key` context separation for blobs, trees, and commits without ad hoc prefixes.
-
-The trade-off is equally clear: `git-bolt` is an additive overlay alongside Git's object format. Stock Git continues hashing objects with SHA1DC (or SHA-256) underneath, verification runs on machines where `git-bolt` is installed, and locally signed commits (`gpgsig` / `gpgsig-sha256`) require re-signing in `post-commit` (`bolt.resign = true` by default) to carry `bolt-*` headers while keeping their signatures valid.
+The trade-off is explicit: `git-bolt` is an additive overlay alongside Git's object store. Stock Git continues hashing objects with SHA1DC (or SHA-256) underneath, verification runs on machines where `git-bolt` is installed, and under optional `--stamp-commits`, locally signed commits require re-signing in `post-commit` (`bolt.resign = true` by default).
 
 ## Compatibility constraints
 
-- Native Git 2.56+ `[hook]` entries (`hook.bolt-*`) are used instead of `core.hooksPath`, so existing repository hooks, Husky, and pre-commit continue working undisturbed.
-- Annotated tag objects are never modified, because `git -c fsck.extraHeaderEntry=error fsck` rejects custom headers on tags. Instead, annotated tags are peeled (up to depth 64, checking each declared target type and rejecting cycles) to verify the target commit.
-- Locally created signed commits (`gpgsig`) are re-signed with Git's configured backend (`bolt.resign = true` by default; `bolt.resign = false` opts out), verifying signer key/certificate equality across SSH, OpenPGP, and X.509 and falling back to preserving the original signed commit untouched if re-signing fails; commits with `gpgsig-sha256` and calls to the low-level library helper `add_blake3_headers_to_commit` leave existing signatures untouched.
-- Repeating `<tree_sha1>` inside `bolt-tree blake3 <tree_sha1> <b3_tree>` lets verifiers tell a stale header (for example, from a `git commit --amend` run while the hook was disabled) apart from a tampered tree.
+- **Native `[hook]` entries:** `git bolt enable` configures `hook.bolt-*` instead of `core.hooksPath`, leaving existing repository hooks, Husky, and `pre-commit` intact.
+- **Untouched tag objects (under `--stamp-commits`):** Annotated tag objects are never rewritten with extra headers because `git -c fsck.extraHeaderEntry=error fsck` rejects custom tag headers. Instead, chain verification peels annotated tags (up to depth 64, verifying each declared target kind and rejecting cycles), while v2 anchor tags put `Bolt-Tree:` and `Bolt-Commit:` trailers inside the ordinary signed tag message body.
+- **Signature preservation (under `--stamp-commits`):** Locally created signed commits (`gpgsig` in SHA-1 repos; `gpgsig-sha256` in SHA-256 repos) are re-signed with Git's configured backend when `bolt.resign = true`, verifying signer key/certificate equality across SSH, OpenPGP, and X.509; foreign signature headers, `bolt.resign = false`, failed re-signs, and the non-resigning library helper leave existing signatures untouched.
+- **Stale vs. tampered detection (under `--stamp-commits`):** Repeating `<tree_oid>` inside `bolt-tree blake3 <tree_oid> <b3_tree>` distinguishes an un-hooked `git commit --amend` (`stale`) from a corrupted tree (`digest_mismatch`).
 
-## Frozen decisions for 1.0 (`git-bolt-blake3-v1`)
+## Frozen format (`git-bolt-blake3-v1`)
 
-Recorded at the 1.0 design freeze. Changing any of these after 1.0 requires a new profile identifier, not a silent reinterpretation:
-
-1. **Profile and headers.** The profile is `git-bolt-blake3-v1` (header token `blake3`). `bolt-tree`/`bolt-parent`/`bolt-gitlink` header grammar is as in `SPEC.md`; headers with any other algorithm token make the commit `Unsupported` under v1 — never partially verified.
-2. **Canonical encodings.** Blob/tree/commit canonical bytes are exactly `SPEC.md` §2 (domain-separated `derive_key` contexts for file/directory/commit). Two different object graphs must never share canonical bytes; one graph must never yield two digests.
-3. **Gitlink matching (C4).** Every `bolt-gitlink` header must match a gitlink entry in the commit's *root* tree; the check runs once, after the root tree is fully walked (never at intermediate subtrees). Unmatched headers are `Malformed`. Canonical tree entries keep the `0x01` (legacy SHA-1) vs `0x02` (asserted BLAKE3) tag distinction.
-4. **Shallow semantics (I1).** `.git/shallow` grafts bound only the ancestry of plain tips verified without an expected digest; a graft never swallows a missing blob/tree/object, and `--no-shallow` refuses shallow histories outright.
-5. **`bolt.missing` default.** Default is `ignore` (transparent adoption: plain commits never block local work). `error` is an opt-in coverage/hygiene policy for incoming tips — explicitly *not* an authentication boundary; authenticity comes only from out-of-band pins (`+blake3-<64-hex>` ref names or `--expect`).
-6. **SHA-256 repositories.** Initially refused at 1.0 until native SHA-256 support shipped in 1.2.0 (`extensions.objectFormat = sha256`, with unmigrated SHA-256 submodule gitlinks tagged `0x03 || sha256[32]` in `SPEC.md` §2.2); unrecognized object formats remain refused at open (`src/git.rs`), never reinterpreted.
-7. **`git-signet` boundary.** `signet-*` headers are stripped from canonical bytes exactly like signature headers; signer identity is a separate layer (`SPEC.md` §5) and no part of v1 commitments.
-8. **Outcome determinism.** A verification outcome is a function of the stored objects, the shallow set, and the expected digest alone — never of walk order, caching, or session state.
+The `git-bolt-blake3-v1` profile (header token `blake3`) is permanent: any future incompatible change to canonical encodings, context strings, or overlay semantics must allocate a new profile identifier and header token. [SPEC.md](SPEC.md) is the single normative definition for the canonical encodings, header grammar, shallow semantics, SHA-256 gitlinks (`0x03`), and v2 anchor/Notebook/pin formats.

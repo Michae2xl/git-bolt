@@ -2,13 +2,14 @@
 
 > Status: `git-bolt` `2.0` specification — canonicalization profile `git-bolt-blake3-v1` is stable and permanent (§0.1). See [README.md](README.md).
 
-## How this spec is organized (three layers)
+## How this spec is organized (four layers)
 
-This spec is written so machine-checked proofs (Lean 4) can link code to it. It has three layers, and a reader should know which layer a claim lives in:
+This spec is written so machine-checked proofs (Lean 4) can link code to it. It has four layers:
 
-1. **Core canonical object model (§1–§2):** what `b3_blob`, `b3_tree`, and `b3_commit` *are* — pure functions of stored object bytes. This is the primary proof target.
-2. **Overlay commitment & verifier spec (§3.1–§3.2, §5):** when a commit history *satisfies* a commitment — verifier soundness (an accepted tip's carrying history matches its digest chain) and completeness (honestly stamped histories verify), stated in §5 in problem vocabulary (commits, trees, digests).
-3. **Hook & refname policy (§3.3–§4):** deployment behavior (`reference-transaction`, `bolt.missing`, digest-pinned ref names). Operationally normative, but a lower proof priority.
+1. **Core canonical object model (§1–§2):** what `b3_blob`, `b3_tree`, and `b3_commit` *are* — pure functions of stored object bytes.
+2. **Overlay commitment & verifier spec (§3.1–§3.2, §5):** when a commit history *satisfies* a commitment — verifier soundness and completeness, stated in §5 in problem vocabulary (commits, trees, digests).
+3. **Hook & refname policy (§3.3–§4):** operational behavior (`reference-transaction`, `bolt.missing`, digest-pinned ref names).
+4. **Anchor, Notebook, and pin formats (§6):** the zero-commit-mutation formats that carry and record BLAKE3 digests outside commits.
 
 Implementation details (memoization, header insertion placement, input caps, session caches) are deliberately *not* part of this spec; they live in [DESIGN.md](DESIGN.md) and do not affect conformance. Two terms are kept distinct throughout: a **digest pin** is an expected `b3_commit` carried in a ref name (§4) or `--expect`; a **gitlink assertion** is a `bolt-gitlink` header's claimed submodule digest (§2.2).
 
@@ -113,17 +114,17 @@ A `CanonicalCommit` is constructed from `(b3_tree, ordered parent b3_commit list
 4. Copy every remaining header line (such as `author`, `committer`, `encoding`, `mergetag`, and any other custom headers) and its continuation lines unchanged, each followed by `\n`. Note: `mergetag` headers are not stripped; if a commit embeds a signed SHA-1 merge tag, that raw `mergetag` block remains part of the canonical commit bytes.
 5. Body and trailing newline:
    - If `body_bytes` is present (including empty `body_bytes = ""`), emit `\n` followed by `body_bytes` verbatim (preserving whether `body_bytes` ends with `\n` or not).
-   - If `body_bytes` is absent (no `\n\n` separator in `raw_commit`), `header_bytes.split('\n')` emits any trailing empty element as a blank line, and if at least one header line or parent line was emitted, strip the single trailing `\n` (`C3`).
+   - If `body_bytes` is absent (no `\n\n` separator in `raw_commit`), `header_bytes.split('\n')` emits any trailing empty element as a blank line, and if at least one header line or parent line was emitted, strip the single trailing `\n`.
 
-Note on tree mode classification (`C6`): exact octal mode `40000` is classified as a directory (`tree` object), exact octal mode `160000` is classified as a gitlink (submodule), and every other valid ASCII octal mode is hashed as a `blob` object (failing closed if the target object is not a blob).
+Note on tree mode classification: exact octal mode `40000` is classified as a directory (`tree` object), exact octal mode `160000` is classified as a gitlink (submodule), and every other valid ASCII octal mode is hashed as a `blob` object (failing closed if the target object is not a blob).
 
-Note on `bolt-gitlink` headers (`C4`): every `bolt-gitlink` header on a carrying commit MUST match at least one `160000` gitlink entry in that commit's tree; unmatched `bolt-gitlink` headers are rejected as `malformed`.
+Note on `bolt-gitlink` headers: every `bolt-gitlink` header on a carrying commit MUST match at least one `160000` gitlink entry in that commit's tree; unmatched `bolt-gitlink` headers are rejected as `malformed`.
 
 `b3_commit = BLAKE3_derive_key(CTX_COMMIT, canonical_commit_bytes)`
 
 ## 3. Overlay headers and verification
 
-*Peeling, defined once:* `peel(obj)` follows annotated tag objects (validating each tag's declared target type against its target's actual type, rejecting cycles and chains longer than 64 tags) until a non-tag object; it is undefined (a peel error) on type mismatch, cycles, overlong chains, or missing objects. Verification of a tag is verification of `peel(tag)` only; no tag-object field is bound by `b3_commit` (§5.1). The *order* of the verification walk (breadth-first, depth-first, or any other) cannot change any verification outcome or reported coverage set: outcomes are a function of the stored objects, the shallow set, and the expected digest (if any) alone.
+*Peeling, defined once:* `peel(obj)` follows annotated tag objects (validating each tag's declared target type against its target's actual type, rejecting cycles and chains longer than 64 tags) until a non-tag object; it is undefined (a peel error) on type mismatch, cycles, overlong chains, or missing objects. In commit-chain verification (§3.2), verification of a tag is verification of `peel(tag)` only; no tag-object field is bound by `b3_commit` (§5.1). (Signed anchor-tag verification additionally checks tag signatures, tag-name headers, and body trailers per §6.1.) The *order* of the verification walk (breadth-first, depth-first, or any other) cannot change any verification outcome or reported coverage set: outcomes are a function of the stored objects, the shallow set, and the expected digest (if any) alone.
 
 ### 3.1 Commit headers
 
@@ -141,7 +142,7 @@ In the rules below, `<git_oid>` is the repository's native lowercase hexadecimal
 
 The literal token `blake3` maps permanently to profile `git-bolt-blake3-v1` (§0.1); unrecognized algorithm payloads do not require UTF-8 validity, though their algorithm token itself MUST be non-empty ASCII graphic characters. Any `bolt-parent` or `bolt-gitlink` header without a `bolt-tree` header, duplicate `bolt-tree blake3` headers, or mismatched `bolt-parent` count (even on a stale commit) MUST be rejected as `malformed`.
 
-When inserting headers into a new local commit, git-bolt places them immediately after the `committer ` header block (including any space-prefixed continuation lines, or at the end of headers if `committer ` is absent), replacing prior `bolt-*` headers while preserving unrelated headers intact. Already-carrying commits are left untouched without modifying or re-verifying any signature they carry. For non-carrying signed commits stamped by hooks with the default `bolt.resign = true`, git-bolt cryptographically verifies the native signature (`gpgsig` in SHA-1 repositories, `gpgsig-sha256` in SHA-256 repositories), inserts `bolt-*` headers, and re-signs with the same key (§5.2); when `bolt.resign = false`, a commit carries a foreign signature header, re-signing fails, or stamping is invoked via the non-resigning library API, the original commit bytes and signature coverage are preserved untouched. Annotated tag objects are never modified.
+When commit stamping is enabled and inserting headers into a new local commit, git-bolt places them immediately after the `committer ` header block (including any space-prefixed continuation lines, or at the end of headers if `committer ` is absent), replacing prior `bolt-*` headers while preserving unrelated headers intact. Already-carrying commits are left untouched without modifying or re-verifying any signature they carry. For non-carrying signed commits stamped by hooks with the default `bolt.resign = true`, git-bolt cryptographically verifies the native signature (`gpgsig` in SHA-1 repositories, `gpgsig-sha256` in SHA-256 repositories), inserts `bolt-*` headers, and re-signs with the same key (§5.2); when `bolt.resign = false`, a commit carries a foreign signature header, re-signing fails, or stamping is invoked via the non-resigning library API, the original commit bytes and signature coverage are preserved untouched. Annotated tag objects are never modified.
 
 ### 3.2 Chain verification algorithm
 
@@ -157,7 +158,7 @@ Starting from a target object (peeling up to 64 annotated tag layers, validating
    - For a plain or stale commit: read its tree object to report legacy gitlink submodule coverage, and unless stopped at a permitted shallow graft, enqueue all `parent` commits to check whether any carrying commits exist deeper in history.
 3. If an expected BLAKE3 tip digest was supplied (via `--expect` or a refname pin) or explicitly requested by the caller, compute `tip`'s `b3_commit` if not yet memoized and fail if it differs.
 
-**Raw objects required & verification coverage reporting (`#13`):**
+**Raw objects required & verification coverage reporting:**
 - Recomputing and verifying a commit requires reading: (a) every reachable commit object up to root commits (or `.git/shallow` grafts when `allow_shallow = true`), (b) every tree and subtree object of verified carrying commits (plus trees of plain ancestors when computing a parent digest), and (c) every blob object referenced by those trees. Missing or unreadable objects cause an explicit store error (incomplete verification).
 - Verification results report **ancestry coverage** per target tip (`CompleteToRoots` vs. `ShallowBoundary { grafts }`), including across shared multi-ref sessions (`VerifySession`) on cache hits and regardless of tip verification order.
 - Verification results report **submodule coverage** for the target commit's tree using three distinct counters:
@@ -167,7 +168,7 @@ Starting from a target object (peeling up to 64 annotated tag layers, validating
 
 ### 3.3 `reference-transaction` hook and `bolt.missing` policy
 
-In the `prepared` phase, Git passes lines of the form `<old_id> <new_id> <refname>` separated by exact ASCII spaces (`0x20`) on stdin (capped at 64 MiB), where `<old_id>` and `<new_id>` are each either a lowercase hex `<git_oid>` matching the repository's object format (40 hex for SHA-1, 64 hex for SHA-256) or `ref:<non-empty-target>`. Malformed lines or format mismatches MUST fail the transaction.
+In the `prepared` phase, Git passes lines of the form `<old_id> <new_id> <refname>` separated by exact ASCII spaces (`0x20`) on stdin (capped at 64 MiB), where `<old_id>` and `<new_id>` are each either a lowercase hex `<git_oid>` matching the repository's object format (40 hex for SHA-1, 64 hex for SHA-256) or `ref:<non-empty-target>`. Malformed lines or format mismatches MUST fail the transaction. (*Note:* when `bolt.notebook = true`, the hook also records and checks every verified commit, tree, and blob in the session — plus direct tree/blob refs — against the local Notebook per §6.2.)
 
 Read `bolt.missing` verbatim from repository config (stripping only Git's trailing line terminator; surrounding whitespace is rejected). Default is `ignore`; valid values are `ignore`, `warn`, and `error`; any other value fails. For each update whose target is a non-zero object ID:
 
@@ -224,18 +225,18 @@ Because `b3_commit` strips `gpgsig` and `gpgsig-sha256`, it proves content integ
 
 `b3_commit` does **not** bind any of the following claims; any policy enforcing them MUST supply separate authenticated evidence binding the claim together with `b3_commit`:
 
-- **Repository identity:** `b3_commit` contains no repository URL, organization, or tenant identifier. A verified commit from an attacker's fork or an unrelated repository produces the identical `b3_commit` (cross-repository replay). Likewise, `signed-tag <owner/repo>` (§6.3) delegates signature verification to Git's native `git verify-tag` with no per-repository signer binding: any key configured in the caller's Git keyring (`gpg.ssh.allowedSignersFile`, OpenPGP keyring, or X.509 trust store) can satisfy `signed-tag` across repositories unless the caller restricts signers externally.
+- **Repository identity:** `b3_commit` contains no repository URL, organization, or tenant identifier. A verified commit from an attacker's fork or an unrelated repository produces the identical `b3_commit` (cross-repository replay). Likewise, `signed-tag <owner/repo>` (§6.3) delegates signature verification to Git's native `git verify-tag` with no per-repository signer binding: any key configured in the caller's Git keyring (`gpg.ssh.allowedSignersFile`, OpenPGP keyring, or X.509 certificate store) can satisfy `signed-tag` across repositories unless the caller restricts signers externally.
 - **Branch identity:** `b3_commit` contains no branch name (`main` vs. `staging` vs. `experimental`) and provides no monotonicity or rollback prevention on mutable branches.
 - **Release-tag identity:** `b3_commit` contains no tag name, version string, or annotated tag metadata. An adversary who controls an unsigned Git host can rename `v1.0.0-rc1+blake3-<H>` to `v1.0.0+blake3-<H>` and `git-bolt` will still verify `H`.
 - **Ordered-stack and review approval:** Although `b3_commit` commits to the ordered parent DAG, it does not attest which base commit a reviewer inspected, whether each commit in an ordered stack was individually approved for a target branch, or whether CI passed. Furthermore, server-side **Squash and Merge** synthesizes a new commit with a different `b3_commit` (retaining only `b3_tree` equivalence, not commit-chain continuity).
 
-**Recommended practice — digest-bound tags (`<tag>+blake3-<64-hex>`):** For releases, dependency pins, and CI pipelines operating over stock Git hosts, we strongly recommend **digest-bound tags** such as `v1.2.3+blake3-<64-hex>` (§4, [ADVANCED.md](ADVANCED.md#digest-bound-ref-names-blake3-64-hex)). They are valid Git tag names and valid SemVer build metadata, require zero server changes, and are enforced unconditionally by `git fetch`, `git bolt check`, and `git bolt fsck` even while a repository stays in default `bolt.missing = ignore` mode. Be explicit about the reliance boundary: `git-bolt` enforces that the fetched commit matches `<64-hex>`, while reliance on the mapping from `(repository, release version)` to the string `v1.2.3+blake3-<64-hex>` comes from whichever authenticated channel delivered that tag string (such as a signed release announcement, signed attestation, or pinned manifest).
+**Digest-bound tags (`<tag>+blake3-<64-hex>`):** For releases, dependency pins, and CI pipelines operating over stock Git hosts, digest-bound tags such as `v1.2.3+blake3-<64-hex>` (§4, [ADVANCED.md](ADVANCED.md#4-digest-bound-ref-names-blake3-64-hex)) are valid Git tag names and valid SemVer build metadata, require zero server changes, and are checked by the `reference-transaction` hook during `git fetch` as well as by `git bolt verify`, `git bolt verify history` (alias `check`), and `git bolt fsck` even while a repository stays in default `bolt.missing = ignore` mode. For signed releases with plain SemVer names, see §6.1; a name pin and a `Bolt-Commit:` trailer MUST agree when both are present (§6.1 rule 4). Be explicit about the reliance boundary: `git-bolt` enforces that the fetched commit matches `<64-hex>`, while reliance on the mapping from `(repository, release version)` to the string `v1.2.3+blake3-<64-hex>` comes from whichever authenticated channel delivered that tag string (such as a signed release announcement, signed attestation, or pinned manifest).
 
 ### 5.4 Local-inspection scope vs. claims about a host
 
 A `git-bolt` verification run describes **only the exact objects read from the local object store during that invocation** (bounded by `.git/shallow` grafts when `allow_shallow = true` and excluding uninspected submodule repositories).
 
-Passing `git bolt check` or `git bolt fsck` locally makes **no claim** about:
+Passing `git bolt verify history` (alias `check`) or `git bolt fsck` locally makes **no claim** about:
 
 - What a remote Git host serves to other clients (split-view / equivocation attacks);
 - What the host serves at a later time (time-of-check/time-of-use ref changes or rollbacks); or
@@ -277,7 +278,7 @@ where `<kind>` is one of `blob`, `tree`, or `commit`, and `<git-oid>` is 40 lowe
 
 ### 6.3 External pin policy (`.bolt/policy`) and lockfile (`.bolt/pins.lock`)
 
-Workflow YAML files (`.github/workflows/*.yml`) are strictly read-only — `git-bolt` never writes inline `# blake3:` comments into workflow YAML.
+Workflow YAML files (`.github/workflows/*.yml`) are strictly read-only — `git-bolt` never writes into workflow YAML. Default `.bolt/policy`, `.bolt/pins.lock`, and `.github/workflows` paths are resolved relative to the repository worktree root.
 
 - **Policy file (`.bolt/policy`, header `# git-bolt-policy-v2`):** Human-authored line-oriented policy:
   ```text

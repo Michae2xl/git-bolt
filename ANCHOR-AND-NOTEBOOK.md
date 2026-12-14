@@ -1,145 +1,91 @@
-# Zero-Mutation `git-bolt` ("Anchors & Notebook")
+# The Anchor and the Notebook
 
-> **Status: Implemented as the `git-bolt v2.0` default on `main`.**
-> Feedback and edge-case reports are welcome on [`#113`](https://github.com/servil-software-factory/git-bolt/issues/113) or new issues.
+`git-bolt` needs somewhere to keep a 256-bit BLAKE3 digest where a SHA-1 collision cannot follow it. It uses two places:
 
-## The Headline Change
+- An **anchor** is a digest you publish: in a signed release tag, or in a lockfile committed beside your workflows.
+- The **Notebook** is a digest you keep: a local, append-only record of every Git object your machine has seen.
 
-**In `git-bolt v2.0`, inserting BLAKE3 headers into every commit (`git bolt enable --stamp-commits`) is OFF by default and becomes an optional *advanced* feature.**
+Neither lives inside a commit. Commit IDs stay untouched, commit signatures stay valid, and GitHub's merge button, merge queues, and bots work without interruption.
 
-Out of the box, `git-bolt` will:
-- **Never edit a commit** (commit IDs never change after `git commit`),
-- **Never install commit-rewriting hooks into Git** (default `git bolt enable` installs only a read-only `reference-transaction` hook backed by your local sharded Notebook; on Git < 2.56, zero hooks are needed via `scan` / `fetch` / `verify`),
-- **Never require Git 2.56+** for core protection (works on Ubuntu 24.04's Git 2.43, stock macOS Apple Git 2.54, Windows, and IDEs hardcoding `/usr/bin/git`),
-- **Never touch your signing key or ask for a second YubiKey tap** (signing delegates directly to `git tag -s` and `git verify-tag`; `git-bolt` owns zero key files),
-- **Never inject foreign headers into client repositories you don't own**,
-- **Never touch `.github/workflows/*.yml`** (zero inline `# blake3:` comments, so Dependabot version comments keep working cleanly),
-- **Never require `issue_comment` + `contents: write` in CI** (runs with `permissions: contents: read` only, compatible with GitHub Merge, Squash, Rebase-and-merge, Merge Queues, bots, and cloud coding agents), and
-- **Never rely on any new remote service, server, witness, quorum, or committee** (pure Git + local/CI math).
+## One digest covers an entire history
 
-And it still protects you even if **attackers already know how to generate SHA-1 collisions that evade Git's built-in SHA1DC collision detector**.
+`git-bolt` computes canonical digests from the bottom up ([SPEC.md §1–§2](SPEC.md)):
 
----
+1. **Blob (`b3_blob`):** the domain-separated BLAKE3 digest of the file's raw bytes.
+2. **Tree (`b3_tree`):** the digest of the directory's sorted entries—each entry's normalized mode, name, and its own `b3_blob` or `b3_tree`. Git's object IDs do not enter into it.
+3. **Commit (`b3_commit`):** the digest of the root `b3_tree`, every ordered parent's `b3_commit`, and the commit's author, committer, non-stripped headers, and message.
 
-## 1. Why People Held Back on `git-bolt 1.x`
+Change one byte of one file from years ago and every `b3_commit` above it changes, even if every SHA-1 stays the same. One 64-character digest, kept where a collision cannot alter it, covers every commit beneath it—even on a plain repository that has never run `git-bolt` before.
 
-Every major piece of non-adopter feedback traced back to one design choice in `git-bolt 1.0`–`1.3`: **editing every commit in-place right after `git commit` to insert `bolt-tree` and `bolt-parent` headers.**
+One exception: a submodule entry with no `bolt-gitlink` header is bound only by its Git commit ID (`0x01 || sha1` on SHA-1 repos, `0x03 || sha256` on SHA-256 repos; see [SPEC.md §2.2](SPEC.md#22-tree-canonicaltree-and-b3_tree)).
 
-That single choice created almost all of the real-world friction:
+## Anchors: digests you publish
 
-1. **Required Git ≥ 2.56** (blocking Ubuntu 24.04's Git 2.43, stock macOS Git 2.54, and IDEs hardcoding `/usr/bin/git`).
-2. **Changed the commit ID right after `git commit`**, breaking scripts and coding agents that read `git commit`'s stdout and confusing first-time users.
-3. **Invalidated commit signatures**, forcing `git-bolt` to re-sign commits with the user's signing key (privileged access + two physical hardware-key taps per commit).
-4. **Injected extra headers into client repos** that consultants and contractors don't own.
-5. **Broke on GitHub's "Rebase and merge"** (`#36`), which rewrites committer timestamps and invalidates child `bolt-parent` headers.
-6. **Missed GitHub UI merges, bots, cloud coding agents, and Merge Queues**, forcing a `/bolt-merge` workflow with `issue_comment` + `contents: write` that strict CI policies reject.
-7. **Sat in the write path of every ref update**, turning any bug or forgotten uninstall into workflow breakage across every repo (`#108`).
-8. **Left GitHub Actions `uses: org/repo/...@<sha1>` pins uncovered** — often the exact place multi-repo teams rely most heavily on SHA-1.
+### Signed release tags
 
----
+`git bolt tag v1.4.0` computes `b3_tree` and `b3_commit` for the target commit, writes them as trailers in the tag message, and calls `git tag -s`:
 
-## 2. The Core Realization: You Don't Need to Edit Commits to Hash the Whole History in BLAKE3
+```text
+Bolt-Tree: blake3:<64-hex>
+Bolt-Commit: blake3:<64-hex>
+```
 
-Even on a completely plain, untouched Git repository that has never heard of `git-bolt`, `git-bolt`'s canonical hash (`git-bolt-blake3-v1`, specified in [`SPEC.md`](SPEC.md)) computes a pure 256-bit BLAKE3 fingerprint from the bottom up with **SHA-1 completely left out**:
+Your signature covers both digests. Every commit below the tag is covered, however it was merged.
 
-1. **Every file (`b3_file`):** BLAKE3 of the raw bytes of that file.
-2. **Every folder (`b3_folder`):** BLAKE3 of the sorted list of items in that folder — each item's type/permissions, filename, and its **`b3_file` or `b3_folder` BLAKE3 hash** (never its SHA-1). Subfolders roll up into parent folders all the way to the top folder.
-3. **Every commit (`b3_commit`):** BLAKE3 of the top folder's `b3_folder`, the previous commit's `b3_commit` (which recursively rolls up every earlier commit back to commit #1), and the commit's author, committer, timestamps, headers, and message.
+`git bolt verify tag v1.4.0` performs four checks:
 
-Because it is a pure-BLAKE3 Merkle root over every file, folder, and past commit, swapping **even one byte of one file from years ago** (even with an identical SHA-1 that evades SHA1DC) changes `b3_commit` all the way up to the latest commit.
+1. Hands signature verification to Git's own `git verify-tag`. Git decides which signers to accept from your SSH, OpenPGP, or X.509 configuration; `git-bolt` holds no keys.
+2. Requires the signed `tag <name>` header inside the tag object to match the ref name (blocking tag-rename spoofing).
+3. Parses trailers strictly before signature armor (`-----BEGIN `), rejecting duplicates or malformed lines.
+4. Recomputes the BLAKE3 digests from the local objects and compares.
 
-That means **one 64-character BLAKE3 hash recorded at a boundary you already sign or commit** protects every plain commit below it — with zero commit editing and zero external servers.
+`--tree-only` verifies `Bolt-Tree` alone, which works on a `--depth=1` shallow clone while still verifying the tag signature. `--allow-unsigned` skips step 1 and checks only that the contents match the tag.
 
----
+### Workflow pin lockfiles
 
-## 3. The New Default Design: Anchors & Notebook
+A GitHub Actions line like `uses: actions/checkout@<sha>` relies on a 40-hex SHA-1. `git bolt lock` records the BLAKE3 digest for each pinned SHA in `.bolt/pins.lock` at the repository worktree root without editing workflow YAML. `git bolt verify pins` checks those pins in CI with `permissions: contents: read`. A locked digest never changes silently: `git bolt lock` refuses to overwrite a mismatched digest (exiting `2`) and refuses `commit` to `tree` downgrades.
 
-### Part A — Anchors (put the BLAKE3 hash in places you already sign or commit)
+See [README.md](README.md#protect-github-actions-pins) for setup and [SPEC.md §6.3](SPEC.md#63-external-pin-policy-boltpolicy-and-lockfile-boltpinslock) for the normative grammar.
 
-#### 1. Signed BLAKE3 Tags (`git bolt tag`) — for your own repo's releases & checkpoints
-Today, `git commit -S` and `git tag -s` only sign a 40-character SHA-1 pointer. If an attacker can produce a SHA1DC-evading file or folder collision, **a forged tree silently passes `git verify-commit` and `git tag -v`**.
+## The Notebook: digests you keep
 
-With `git bolt tag v1.4.0`:
-- `git-bolt` computes both the checkout-tree digest (`b3_tree`) and the full-history Merkle root (`b3_commit`) over the plain commit history and writes them into the tag message **before** calling stock `git tag -s` (pass `--unsigned` to skip signing, or `--digest-name` for `v1.4.0+blake3-<64-hex>`):
-  ```text
-  Release v1.4.0
+The Notebook is an append-only store of plain TSV files on your machine:
 
-  Bolt-Tree: blake3:<64-hex>
-  Bolt-Commit: blake3:<64-hex>
-  ```
-- Your GPG, SSH, or YubiKey signs the tag object (name + message + `Bolt-Tree` + `Bolt-Commit`) in **one tap**.
-- **One signed tag protects every plain commit below it** — whether created on GitHub's web UI, Squash, Rebase-and-merge, Merge Queue, bots, cloud coding agents, or old Git.
-- Verifying with `git bolt verify tag v1.4.0` delegates signature verification straight to Git's native `git verify-tag` (SSH, OpenPGP, X.509), confirms the tag ref name matches the signed `tag` line inside the tag object, and recomputes the BLAKE3 digest (`--tree-only` verifies `Bolt-Tree` on a `--depth=1` shallow clone in milliseconds; `--allow-unsigned` checks digests without a signature).
+```text
+~/.local/share/git-bolt/notebook/<00..ff>.tsv
+```
 
-#### 2. Dependabot-safe `.bolt/policy` + `.bolt/pins.lock` (`git bolt verify pins` & `git bolt lock`) — for GitHub Actions `uses:` pins, submodules & external repos
-Teams already paste 40-character SHA-1 pins into `.github/workflows/*.yml`. `git bolt verify pins` checks them under **`permissions: contents: read` only** without ever touching workflow YAML:
+Each row maps an object to its canonical BLAKE3 digest:
 
-- **`.bolt/policy` (`# git-bolt-policy-v2`, human-authored):** Declares `unlisted = error|ignore`, `signed-tag <owner/repo> [tree|commit]` (delegates straight to Git's native `git verify-tag` — zero key files in `.bolt/`), and `pin <owner/repo> [tree|commit]`.
-- **`.bolt/pins.lock` (`# git-bolt-pins-v2`, maintained by `git bolt lock`):** Stores `<owner/repo>\t<sha>\t(tree|commit):blake3:<64-hex>`. `git bolt lock` adds new workflow SHAs, prunes removed ones, and refuses to overwrite an existing SHA with a differing digest (exiting `2`).
-- **Fast `--depth=1` ephemeral fetches (zero `--cache-dir` mirror cache):** Defaults to `git ls-remote --tags` + `--depth=1` shallow fetch of `Bolt-Tree` in an ephemeral temp directory (kilobytes / milliseconds; pass `--full-history` or `commit` scope for full-history `Bolt-Commit`).
-- **Additive `--personal` overlay:** Layers `.git/bolt/policy` and `~/.config/git-bolt/policy` by strict AND over repo policy.
-- **Distinct exit codes:** `0` = verified, `1` = routine `MISSING PIN` / `UNLISTED` / `UNPINNED` (e.g. a Dependabot bump waiting on `git bolt lock`), `2` = **COLLISION / DIGEST MISMATCH**.
+```text
+<blob|tree|commit>	<git-oid>	<64-hex-blake3>
+```
 
----
+Rows are sharded by the first byte of `<git-oid>`, so lookups touch only the shards needed for that batch.
 
-### Part B — Sharded Local Notebook (`~/.local/share/git-bolt/notebook/<00..ff>.tsv`)
+| Entry point | What it records and checks |
+| --- | --- |
+| Read-only hook (`git bolt enable`, Git 2.56+) on `git fetch`, `pull`, and `clone` | Every verified commit, tree, and blob in the arriving history, plus direct tree/blob refs, anchored tags, and carrying chains. |
+| `git bolt scan`, `git bolt fetch`, `git bolt verify` (any Git) | Every reachable commit, tree, and blob, plus `FETCH_HEAD` and direct tree/blob refs. |
 
-For developers working across repositories they don't control (on GitHub, Azure DevOps, GitLab, etc.) — or anyone who refuses commit-rewriting hooks — `git-bolt` maintains a local, **append-only 256-way sharded key-value Notebook** on your own machine:
+Rows are only ever added. If an object ID arrives with a different BLAKE3 digest—or reuses a recorded object ID under a different kind (`blob`, `tree`, or `commit`)—`git-bolt` writes nothing and exits `2`. The hook aborts the reference update; `git bolt fetch` restores the refs it moved.
 
-- **Key:** `(kind, git_hash)` — `commit:<oid>`, `tree:<oid>`, or `blob:<oid>` (SHA-1 or SHA-256), sharded by the first byte of `<oid>` (`00.tsv`..`ff.tsv`) so hook lookups stay O(1).
-- **Value:** the canonical 256-bit BLAKE3 hash of that exact object (`b3_commit`, `b3_tree`, `b3_blob`).
+Writers acquire kernel-released advisory locks on touched shards in ascending byte order, reload and verify every touched shard, and only write once every check passes. A collision leaves the Notebook unchanged.
 
-Properties:
-- **Zero commit mutation:** never modifies `.git/objects` or rewrites commits.
-- **Automatic on Git 2.56+ (`git bolt enable`):** installs a read-only `reference-transaction` hook (`core.hooksPath` untouched) that records and checks arriving commits in your Notebook, checks anchored tags and carrying chains, and aborts `git fetch`/`pull`/`clone` immediately on collision.
-- **Zero hooks on older Git:** `git bolt scan`, `git bolt fetch`, and `git bolt verify` record and check every reachable commit, tree, and blob with no Git hooks at all.
-- **Append-only collision detector:** locks touched shards in ascending byte order and rejects any collision atomically before writing any shard (exit code `2`).
+## How the two cover for each other
 
----
+| Situation | Notebook | Anchor |
+| --- | --- | --- |
+| An object you fetched last month arrives with different contents | Catches it | Catches it if beneath a tag or pin |
+| You clone a release for the first time | Has nothing to compare yet | The signed tag catches it |
+| Commits newer than the latest tag | Catches changes on machines that saw them | Covered at the next tag |
+| An action pinned by SHA in CI | Not involved | The lockfile or `signed-tag` catches it |
+| Two people are shown different objects from the start and never exchange an anchor | Cannot know | Cannot know |
 
-### Part C — Per-Commit Headers (`git bolt enable --stamp-commits`): Optional Advanced Mode (OFF by Default)
+The last row is a real boundary. [SECURITY.md](SECURITY.md#what-git-bolt-does-not-stop) states it and every other limit in full.
 
-The classic `git-bolt 1.x` mode — installing all four Git 2.56+ native `[hook]` entries that stamp `bolt-tree` and `bolt-parent` headers into every commit — remains **100% supported and wire-compatible** (computing the exact same frozen `git-bolt-blake3-v1` canonical hash). See [`ADVANCED.md`](ADVANCED.md).
+## Per-commit headers
 
----
+`git bolt enable --stamp-commits` writes `bolt-tree` and `bolt-parent` headers into each new local commit, as 1.x did, using the same `git-bolt-blake3-v1` digests. It is off by default because it changes commit IDs and requires Git 2.56+. See [ADVANCED.md](ADVANCED.md).
 
-## 4. How This Maps to the Feedback We Received
-
-| Friction point reported | `git-bolt 1.x` default (commit-mutating hooks) | Proposed default (Anchors & Notebook) |
-|---|---|---|
-| Ubuntu 24.04 Git 2.43 / macOS Git 2.54 / IDE `/usr/bin/git` | Blocked (requires Git ≥ 2.56) | **Works on Git 2.0+ and any IDE** |
-| Post-commit SHA-1 rewrite breaking agents & stdout scrapers | Rewrites `HEAD` after `git commit` | **Commits are never edited; IDs never change** |
-| Hardware-key double touch & touching signing keys | Required `bolt.resign` | **1 tap on `git bolt tag -s`; never touches keys on commits** |
-| Foreign headers in client repos you don't own | Blocked (`--global` stamps all repos) | **Notebook is 100% local & read-only; zero remote traces** |
-| GitHub "Rebase and merge" breaking chains (`#36`) | Broke multi-commit PR chains | **Unaffected — commits stay plain; tags anchor the merged result** |
-| GitHub UI merges, bots, cloud agents, Merge Queues, no `contents: write` | Needed `/bolt-merge` (`contents: write`) | **Covered from the next signed checkpoint tag down (`contents: read` CI); commits after the latest tag anchor on the next tag or scan** |
-| GitHub Actions `uses: org/repo/...@<sha1>` pins | Uncovered | **Covered by `git bolt verify pins` + `.bolt/policy` + `.bolt/pins.lock` (YAML untouched)** |
-| Uninstall or bug breaking Git across repos (`#108`) | Commit-writing hooks ran on every commit | **Zero commit-writing hooks; zero hooks required on older Git** |
-| Installing Rust (`rustc` / `cargo`) | Fixed in `#112` (prebuilt binaries) | **Standalone prebuilt binaries + pure-CI read-only check** |
-| Reliance on a new remote server / witness / quorum | None | **None — 100% local & Git-native** |
-
----
-
-## 5. Threat Model & Honest Limits (Assuming Live SHA1DC-Evading Collisions)
-
-Assume an attacker can already generate two distinct Git objects $A \neq B$ with $\text{SHA1}(A) = \text{SHA1}(B)$ that pass Git's SHA1DC detector undetected.
-
-### What Anchors & Notebook catches
-- **Retroactive swaps anywhere in history:** swapping any file, folder, or past commit under a SHA-1 collision below a signed BLAKE3 tag, `.bolt/pins.lock` entry, or previously recorded Notebook entry fails verification closed with exit code `2`.
-- **SHA1DC collisions fooling signed tags (`git tag -s`):** closed completely because the tag signature covers `Bolt-Tree` and `Bolt-Commit` over the plain checkout tree and commit history.
-- **Upstream/maintainer/mirror swaps of pinned GitHub Actions (`uses: ...@<sha1>`) or submodules:** caught by `git bolt verify pins` against `.bolt/policy` and `.bolt/pins.lock`.
-- **Split-view attacks across reviewers and consumers** whenever *any* BLAKE3 anchor (a signed tag, a `.bolt/pins.lock` update, or a reviewer's `git bolt id`) passes from the reviewed copy to the consumer through Git/GitHub.
-
-### What remains outside it (honest boundaries)
-- **Simultaneous Day-0 split-view with zero shared BLAKE3 hash:** because there is intentionally no remote transparency server or witness quorum, if an attacker crafts colliding $(A, B)$ upfront, serves benign $A$ to Alice and malicious $B$ to Bob at the same time, and **no** BLAKE3 anchor (signed tag, `.bolt/pins.lock`, or shared `git bolt id`) ever passes from Alice's side to Bob's side, Bob's machine has no way to know what Alice saw. The instant any BLAKE3 anchor crosses from Alice to Bob through Git/GitHub, the split-view is caught.
-- **Reusable workflows & host-side execution on GitHub-hosted runners:** For job-level reusable workflows (`uses: org/repo/.github/workflows/ci.yml@<sha>`), GitHub fetches the workflow directly without placing it under `_actions/`, so `git bolt verify pins` verifies a separate fetch of the repository at that SHA rather than inspecting the exact bytes the runner executed internally. If GitHub's own backend is actively malicious and runs a targeted single-runner split-view on GitHub-hosted runners, GitHub already controls runner execution without needing a SHA-1 collision (self-hosted runners + `verify pins` narrow that further).
-- **Human security audit:** `git-bolt` is still young and has not yet undergone an independent human security audit (see [`QUALITY.md`](QUALITY.md)).
-
----
-
-## 6. Feedback Wanted
-
-If you looked at `git-bolt` earlier and passed on it:
-1. Would **Anchors (`git bolt tag`, `git bolt verify pins`) + read-only Notebook (`git bolt enable` / `scan`)**, with commit-mutating hooks **off by default**, fit your workflow?
-2. Which of the three pieces (signed `Bolt-Tree`/`Bolt-Commit` tags, `.bolt/policy` + `.bolt/pins.lock` for Actions/submodules, or the read-only local Notebook) is most useful to you first?
-3. What friction, edge case, or threat-model gap still stops you?
+[DESIGN.md](DESIGN.md) explains why 2.0 moved the digests out of commits. Found an edge case? [Open an issue](https://github.com/servil-software-factory/git-bolt/issues).
