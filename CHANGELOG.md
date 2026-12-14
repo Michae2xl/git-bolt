@@ -63,10 +63,14 @@ compatible.
 - **Empirical compiler lint baseline & retirement of `tools/counts.py` (`#110`, `#111`).**
 
 ### Audited
-- **Pre-registered & published three-family `v2.0.0` audit (`#132`, `#133`, `#134`):**
-  pre-registered across 4 independent public timestamps before execution, remediated every
-  verified finding with regression tests in `#133`, and published all 12 unedited raw
-  transcripts, metrics, and primary-source disposition ledger in `audits/v2.0.0/REPORT.md`.
+- **Pre-registered & published three-family `v2.0.0` audits — Round 1 (`#132`, `#133`, `#134`) & Round 2 (`#140`, `#142`, `#143`):**
+  two full rounds pre-registered across 4 independent public timestamps each before execution,
+  remediating every verified Critical, High, Medium, and Low finding with causal regression
+  tests (`#133`, `#142`), and publishing all unedited raw transcripts, metrics, and primary-source
+  disposition ledgers in `audits/v2.0.0/REPORT.md` and `audits/v2.0.0-r2/REPORT.md`.
+- **Unwritable Notebook diagnostics (`#141`, `#142`, credit `@Yonkoo11`):** actionable recovery
+  hints (`GIT_BOLT_NOTEBOOK`, `GIT_BOLT_NO_NOTEBOOK=1`, `git bolt disable`), `git bolt doctor`
+  Notebook writability check, single directory advisory lock (1 FD max), and documentation.
 
 ## 1.3.0 — 2026-12-13
 

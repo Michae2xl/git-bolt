@@ -46,15 +46,14 @@ Before every major release, `git-bolt` undergoes a three-stage **pre-registered 
 2. **Stage 2 — Private execution and remediation:** Every pre-registered run executes verbatim under a short private embargo while findings are verified at primary source. Every confirmed vulnerability affecting users is fixed with automated `cargo-causal` regression tests before raw transcripts are released.
 3. **Stage 3 — Complete unedited publication:** We publish `audits/<release>/REPORT.md` (with a full disposition ledger mapping every finding to its fix or documented boundary, plus wall-clock time, prompt/reasoning/output token counts, and exact USD spend), `runs.json`, and **every unedited raw transcript** under `audits/<release>/raw/`—including incomplete runs, token-ceiling hits, or model refusals.
 
-### The v2.0.0 audit
+### The v2.0.0 audits (Round 1 & Round 2)
 
-Three AI model families (`anthropic/claude-fable-5.2`, `google/gemini-4-neon`, `openai/gpt-6.3-astra`) audited v2.0.0 candidate `700ce73f` across four clean-room partitions covering all of `src/` and `SPEC.md` (12 runs total; `$17.11` USD):
+Three AI model families (`anthropic/claude-fable-5.2`, `google/gemini-4-neon`, `openai/gpt-6.3-astra`) audited `git-bolt` v2.0.0 across two full pre-registered rounds covering 100% of `src/` and `SPEC.md` (four clean-room partitions per round):
 
-- **Pre-registration:** [`audits/v2.0.0/PREREGISTRATION.md`](audits/v2.0.0/PREREGISTRATION.md), [`manifest.json`](audits/v2.0.0/manifest.json), and [`prompts.json`](audits/v2.0.0/prompts.json) (publicly timestamped via immutable digest-bound tag, X, Bluesky, and Wayback Machine before token #1).
-- **Published report, metrics, and raw transcripts:** [`audits/v2.0.0/REPORT.md`](audits/v2.0.0/REPORT.md), [`audits/v2.0.0/runs.json`](audits/v2.0.0/runs.json), and all 12 unedited transcripts under [`audits/v2.0.0/raw/`](audits/v2.0.0/raw/).
-- **Remediation:** All verified Critical (2/2), High (15/15), Medium, and Low findings were fixed with regression tests before the transcripts were published.
+- **Round 1 (candidate `700ce73f`, 12 runs, `$17.11` USD):** [`PREREGISTRATION.md`](audits/v2.0.0/PREREGISTRATION.md), [`manifest.json`](audits/v2.0.0/manifest.json), [`prompts.json`](audits/v2.0.0/prompts.json), [`REPORT.md`](audits/v2.0.0/REPORT.md), [`runs.json`](audits/v2.0.0/runs.json), and all 12 unedited transcripts under [`audits/v2.0.0/raw/`](audits/v2.0.0/raw/). All verified Critical (2/2), High (15/15), Medium, and Low findings were fixed with regression tests before publication.
+- **Round 2 (post-remediation / post-refactor / post-dogfood candidate `52b9cc78`, 15 attempts across 12 runs, `$19.99` USD):** [`PREREGISTRATION.md`](audits/v2.0.0-r2/PREREGISTRATION.md), [`manifest.json`](audits/v2.0.0-r2/manifest.json), [`prompts.json`](audits/v2.0.0-r2/prompts.json), [`REPORT.md`](audits/v2.0.0-r2/REPORT.md), [`runs.json`](audits/v2.0.0-r2/runs.json), and all 15 unedited attempt transcripts under [`audits/v2.0.0-r2/raw/`](audits/v2.0.0-r2/raw/). All verified Critical (1/1), High (5/5), Medium, and Low findings were fixed with regression tests before publication.
 
-Limits: the pre-registered audit examined candidate `700ce73f`, while the remediation and pre-release polish commits were verified by `cargo-causal`, 117 integration/unit tests, 20 planted-fault controls, and 12 clean-`$HOME` smoke scenarios.
+Limits: the two pre-registered audits examined candidates `700ce73f` and `52b9cc78`, while the final remediation commit (`004ef4f7`) was verified by `cargo-causal`, 121 integration/unit tests, 20 planted-fault controls, and 12 clean-`$HOME` smoke scenarios.
 
 ## Tested platforms and CI
 

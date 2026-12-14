@@ -1,6 +1,6 @@
 # Security
 
-`git-bolt` 2.0.0 was audited before release by three independent AI model families under our [pre-registered and published AI auditing process](QUALITY.md#pre-registered-and-published-ai-auditing)—with the target commit, models, and exact prompts committed and publicly timestamped before the first run, every verified finding fixed with regression tests, and all 12 unedited raw transcripts, wall-clock times, token counts, and USD spend published in [`audits/v2.0.0/REPORT.md`](audits/v2.0.0/REPORT.md). Its canonical core is also machine-proved in Lean 4.
+`git-bolt` 2.0.0 was audited before release across two full rounds by three independent AI model families under our [pre-registered and published AI auditing process](QUALITY.md#pre-registered-and-published-ai-auditing)—with target commits, models, and exact prompts committed and publicly timestamped before the first run, every verified finding fixed with regression tests, and all unedited raw transcripts, wall-clock times, token counts, and USD spend published in [`audits/v2.0.0/REPORT.md`](audits/v2.0.0/REPORT.md) and [`audits/v2.0.0-r2/REPORT.md`](audits/v2.0.0-r2/REPORT.md). Its canonical core is also machine-proved in Lean 4.
 
 ## Reporting vulnerabilities
 
