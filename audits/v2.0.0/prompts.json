@@ -1,0 +1,90 @@
+{
+  "schema": "ssf-preregistered-audit-v1",
+  "release": "v2.0.0",
+  "repository": "https://github.com/servil-software-factory/git-bolt",
+  "base_ref": "v1.3.0+blake3-eac202bc277e4893a1b4e60d2614218e7ecc7f9a89136ca967d9fc79ac178efd",
+  "candidate_commit": "700ce73f0ee144ef8dec8c1a313327ec6bd7cdc5",
+  "candidate_bolt_id": "7277064139dd47b06c90e35c1699619c71ab017029b591f29abf6ffe276118e5",
+  "models": [
+    {
+      "id": "anthropic/claude-fable-5.2",
+      "reasoning_effort": "high",
+      "temperature": 0.2
+    },
+    {
+      "id": "google/gemini-4-neon",
+      "reasoning_effort": "high",
+      "temperature": 0.2
+    },
+    {
+      "id": "openai/gpt-6.3-astra",
+      "reasoning_effort": "high",
+      "temperature": 0.2
+    }
+  ],
+  "prompts": [
+    {
+      "name": "p1-v2-anchors-pins-spec",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "SPEC.md",
+        "src/anchor.rs",
+        "src/pins/policy.rs",
+        "src/pins/mod.rs"
+      ],
+      "bytes": 110118,
+      "lines": 1988,
+      "sha256": "17153a4ec49ed78eb4d43c5dfea62d2e1828829239c71ebbb5ef600d67bf9009",
+      "blake3": "a2c404f19cf3b1f339d89830b8fab4b9a3170c07658b233163982fcb38c9b743"
+    },
+    {
+      "name": "p2-v2-notebook-hooks-cli",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/lib.rs",
+        "src/notebook.rs",
+        "src/hooks.rs",
+        "src/main.rs"
+      ],
+      "bytes": 131047,
+      "lines": 2969,
+      "sha256": "76b4746c8e9c36833c779f6bb413f3cb4aea9a91f2efef5df3f2dbd27638c989",
+      "blake3": "b2c6fc70b99b73bcd77554673515eba22ced4b3bbcd95f20dcb6b05df771fecc"
+    },
+    {
+      "name": "p3-core-chain-canonical",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/hex.rs",
+        "src/canonical.rs",
+        "src/chain/mod.rs",
+        "src/chain/parse.rs",
+        "src/chain/hash.rs",
+        "src/chain/verify.rs",
+        "src/chain/stamp.rs",
+        "src/chain/cache.rs"
+      ],
+      "bytes": 118492,
+      "lines": 2675,
+      "sha256": "025663ffe4b62b02e2c6453b3ef6af388f6f1048219cd52aed1a7bab3ddfc8c8",
+      "blake3": "2b94caa6a3744ca9ea3df6b590fe6d5543594d42aef5dec7fde893cc7628482e"
+    },
+    {
+      "name": "p4-core-git-cache-sign",
+      "mode": "git-files",
+      "template": "prompt-template.txt",
+      "paths": [
+        "src/git.rs",
+        "src/cache.rs",
+        "src/sign.rs"
+      ],
+      "bytes": 115601,
+      "lines": 2775,
+      "sha256": "09fcbdc3b9fe3fc4efb90aa93731e348f4bb5087b081df008daafb61e9966ae8",
+      "blake3": "9810a4afc630d46e68e98a7afa38db19af290d86271c90361dead52c407917dc"
+    }
+  ]
+}
