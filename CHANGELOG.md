@@ -2,6 +2,48 @@
 
 All notable changes to `git-bolt` are documented in this file.
 
+## Unreleased (2.0.0 candidate — Anchors & Notebook)
+
+Major usability and architecture milestone introducing zero-mutation, zero-server,
+zero-Git-2.56-required **Anchors & Notebook** protection as the default mode while
+preserving 100% wire compatibility with the frozen `git-bolt-blake3-v1` format and
+keeping per-commit `bolt-*` header stamping available as an optional advanced mode
+(`git bolt enable --stamp-commits`).
+
+### Added
+- **Read-only local BLAKE3 collision notebook (`#118`, `#122`, `#123`):** `git bolt scan`
+  computes canonical 256-bit BLAKE3 digests over every reachable commit, tree, blob,
+  `FETCH_HEAD`, and non-commit blob/tree ref without modifying Git objects or config,
+  persisting `(kind, git_oid) -> blake3` entries atomically under an exclusive lock
+  (`~/.local/share/git-bolt/notebook.tsv`) and failing closed on any SHA-1/SHA-256
+  collision.
+- **Signed BLAKE3 anchor tags (`#119`):** `git bolt tag -s|--sign|--anchor <name> [<rev>]`
+  embeds `Bolt-Commit: blake3:<64-hex>` into signed/annotated tag messages before stock
+  `git tag -s` (one hardware-key tap, plain SemVer tag names, optional `--digest-name`),
+  with `git bolt tag --verify <tag> --verify-sig` verifying the cryptographic signature,
+  tag-rename binding, and full plain-commit BLAKE3 history.
+- **Read-only GitHub Actions & `.bolt.lock` pin verification (`#120`, `#122`, `#123`):**
+  `git bolt pin-workflows --write` and `git bolt check-pins` compute and verify inline
+  `# blake3:<64-hex>` pins on workflow `uses: owner/repo@<sha>` lines and `# git-bolt-pins-v1`
+  `.bolt.lock` files under `permissions: contents: read`, restricting `.bolt.lock` remotes
+  to `owner/repo` and `https://` by default (`--allow-non-https-remotes` / `--map` opt-in)
+  and failing closed on unsupported YAML `uses:` constructs.
+- **Unified audit, safe fetch wrapper, and background watcher (`#121`, `#122`, `#123`):**
+  `git bolt audit`, `git bolt fetch` (hardened against repo-redirection flags and env),
+  and `git bolt watch` (polling both `git_dir` and linked-worktree `common_dir` and
+  writing alerts to `~/.local/share/git-bolt/ALERTS.log`), plus 3 new planted-fault
+  controls in `tools/controls.py` (19 total).
+
+### Changed
+- **Zero-mutation default for `git bolt enable` (`#121`):** `git bolt enable` now installs
+  only the read-only `reference-transaction` hook (`hook.bolt-ref-tx`) by default and
+  never rewrites commits; pass `--stamp-commits` for classic per-commit `bolt-*` stamping.
+- **Updated v2.0 documentation (`#117`, `#124`):** rewrote `README.md` via dual-family
+  E.B. White editorial pass (`openai/gpt-5.4` + `google/gemini-3.1-pro-preview`) and
+  synced `ANCHOR-AND-NOTEBOOK.md`, `ADVANCED.md`, and `QUALITY.md`.
+- **Empirical compiler lint baseline & retirement of `tools/counts.py` (`#110`, `#111`),
+  read-only `git bolt doctor` (`#116`), and `-h`/`--help` on all subcommands (`#115`).**
+
 ## 1.3.0 — 2026-12-13
 
 Minor release promoting Windows x86-64 to a first-class platform alongside Linux and

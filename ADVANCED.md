@@ -1,10 +1,30 @@
 # Advanced use patterns
 
-> Status: **Official 1.0** (Servil Software Factory). The `git-bolt-blake3-v1` format is frozen; see [README.md](README.md) and [QUALITY.md](QUALITY.md) for status and caveats.
+> Status: **v2.0 candidate ("Anchors & Notebook")** (Servil Software Factory). The `git-bolt-blake3-v1` format is frozen; see [README.md](README.md) and [QUALITY.md](QUALITY.md) for status and caveats.
 
-You do not need anything on this page to get immediate value from `git-bolt`. Default transparent mode (`git bolt enable`) already anchors every carrying commit and its ancestry under 256-bit BLAKE3 with zero workflow changes.
+You do not need anything on this page to get immediate value from `git-bolt v2.0`. The default Anchors & Notebook workflow (`git bolt audit`, `git bolt fetch`, `git bolt watch`, `git bolt tag -s`, `git bolt check-pins`) works on any Git version without editing commits or installing write hooks.
 
-When a team wants stronger guarantees later — or eventually wants to drop SHA-1 altogether — these optional patterns layer on top of the exact same commit headers without changing the format.
+When a team owns its repositories, runs **Git 2.56 or newer**, and wants carrying `bolt-tree` / `bolt-parent` headers stamped into every commit — or eventually wants to drop SHA-1 altogether — these optional patterns layer on top of the exact same frozen `git-bolt-blake3-v1` format.
+
+## 0. Optional per-commit `bolt-*` header stamping (`--stamp-commits`, OFF by default)
+
+In `git-bolt v2.0`, bare `git bolt enable` installs only a **read-only** Git 2.56+ `reference-transaction` hook (`hook.bolt-ref-tx`) that verifies incoming anchored tags and carrying chains without ever modifying commits.
+
+To opt into the classic `1.x` per-commit stamping mode (attaching `bolt-tree` and `bolt-parent` headers to every commit you create locally):
+
+```sh
+git bolt enable --stamp-commits              # global (--local scopes to one repo)
+```
+
+This adds four native Git 2.56+ `[hook]` entries (`post-commit`, `post-merge`, `post-rewrite`, and `reference-transaction`) while leaving `core.hooksPath`, Husky, and `pre-commit` untouched. Run `git bolt disable` to remove all four entries cleanly before uninstalling `git-bolt`.
+
+Trade-offs to keep in mind before opting into `--stamp-commits`:
+
+- **Requires Git 2.56+** for native `[hook]` entries (does not touch `core.hooksPath`).
+- **Post-commit SHA update:** `post-commit` writes the carrying commit and moves `HEAD` before Git prints its `[branch <pre-hook-oid>]` summary line; scripts should read `git rev-parse HEAD` instead of scraping `git commit` stdout.
+- **Hardware-key double touch when re-signing:** with default `bolt.resign = true`, locally signed commits (`gpgsig` via SSH, OpenPGP, or X.509) are re-signed over the stamped headers so `git verify-commit` and GitHub's Verified badge stay valid; physical-touch keys prompt twice per commit (`git config bolt.resign false` skips re-signing and leaves signed commits unstamped with a stderr notice).
+- **Avoid GitHub's "Rebase and merge" button** on multi-commit carrying PRs (GitHub rewrites committer timestamps without updating child `bolt-parent` headers; prefer fast-forward push, merge commit, or squash merge).
+- **Optional merge-time stamping on GitHub:** teams that want GitHub-merged PRs to carry `bolt-*` headers can opt into `servil-software-factory/.github`'s `/bolt-merge` workflow (requires `issue_comment` + `contents: write`) or self-hosted [`servil-software-factory/git-bolt-app`](https://github.com/servil-software-factory/git-bolt-app).
 
 ## 1. Measuring coverage and enforcing `bolt-*` headers
 
