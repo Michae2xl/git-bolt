@@ -2,9 +2,9 @@
 
 use super::cache::DigestCache;
 use super::hash::{compute_tree_digest_oid, resolve_local_gitlinks_cached};
-use super::parse::{ChainError, ChainErrorKind, CommitClassOid, ParsedCommitOid, parse_commit_oid};
+use super::parse::{BoltHeaderAlgo, ChainError, CommitClassOid, ParsedCommitOid, parse_commit_oid, split_bolt_header};
 use super::verify::{VerifySession, verify_commit_chain_in_session_oid};
-use super::{GitlinkMap, GitlinkOidMap, HEADER_GITLINK_PREFIX, HEADER_PARENT_PREFIX, HEADER_TREE_PREFIX, gitlinks_to_oid_map};
+use super::{GitlinkMap, GitlinkOidMap, gitlinks_to_oid_map};
 use crate::canonical::{
     B3Digest, ContextKeys, HEADER_ALGO_TOKEN, HeaderBlocks, build_canonical_commit, has_gpgsig_header, join_header_body, split_header_body,
 };
@@ -12,13 +12,7 @@ use crate::git::{GitOid, GitRepo, ObjKind, Oid};
 use crate::hex::to_hex;
 
 fn is_blake3_bolt_header(line: &[u8]) -> bool {
-    let Some(rest) =
-        line.strip_prefix(HEADER_TREE_PREFIX).or_else(|| line.strip_prefix(HEADER_PARENT_PREFIX)).or_else(|| line.strip_prefix(HEADER_GITLINK_PREFIX))
-    else {
-        return false;
-    };
-    let tok = HEADER_ALGO_TOKEN.as_bytes();
-    rest == tok || rest.strip_prefix(tok).is_some_and(|r| r.starts_with(b" "))
+    matches!(split_bolt_header(line), Some((_, BoltHeaderAlgo::Blake3(_))))
 }
 
 /// Insert `bolt-tree`, `bolt-parent`, and `bolt-gitlink` headers immediately after the
@@ -86,7 +80,7 @@ pub(crate) enum StampOutcome {
 
 /// Add `bolt-tree`, `bolt-parent`, and `bolt-gitlink` headers to commit `oid` if missing or stale
 /// (`Sha1` or `Sha256`), preserving structured [`ChainError`] diagnostics (such as
-/// [`ChainErrorKind::ShallowBoundary`]).
+/// [`super::ChainErrorKind::ShallowBoundary`]).
 pub fn add_blake3_headers_to_commit_oid_typed(repo: &mut GitRepo, oid: &GitOid) -> Result<GitOid, ChainError> {
     let mut cache = DigestCache::open_disk(&repo.common_dir, repo.object_format);
     let outcome = stamp_commit_in_cache(repo, oid, &mut cache, false)?;
@@ -155,23 +149,25 @@ pub(crate) fn stamp_parsed_commit_in_cache(
     let ctx = ContextKeys::new();
     let gitlinks = resolve_local_gitlinks_cached(repo, &ctx, &parsed.tree, cache)?;
     let tree_dig = compute_tree_digest_oid(repo, &ctx, &parsed.tree, &gitlinks, cache)?;
-    // Verify every parent commit chain before deriving `bolt-parent` digests so
-    // a forged syntactically-`Carrying` parent can never propagate bogus digests
-    // into new child commits. Reuses `cache` so already-verified ancestors stay O(1).
-    let mut session = VerifySession::from_cache(repo, std::mem::replace(cache, DigestCache::memory_only()), true);
     let mut parent_digs = Vec::with_capacity(parsed.parents.len());
-    let parent_res: Result<(), ChainError> = (|| {
-        for p in &parsed.parents {
-            let rep = verify_commit_chain_in_session_oid(repo, &ctx, p, None, true, &mut session)?;
-            let Some(dig) = rep.digest else {
-                return Err(ChainError::shallow_boundary(format!("cannot compute BLAKE3 digest for parent {}", p.to_hex())));
-            };
-            parent_digs.push(dig);
-        }
-        Ok(())
-    })();
-    *cache = session.into_cache();
-    parent_res?;
+    if !parsed.parents.is_empty() {
+        // Verify every parent commit chain before deriving `bolt-parent` digests so
+        // a forged syntactically-`Carrying` parent can never propagate bogus digests
+        // into new child commits. Reuses `cache` so already-verified ancestors stay O(1).
+        let mut session = VerifySession::from_cache(repo, std::mem::replace(cache, DigestCache::memory_only()), true);
+        let parent_res: Result<(), ChainError> = (|| {
+            for p in &parsed.parents {
+                let rep = verify_commit_chain_in_session_oid(repo, &ctx, p, None, true, &mut session)?;
+                let Some(dig) = rep.digest else {
+                    return Err(ChainError::shallow_boundary(format!("cannot compute BLAKE3 digest for parent {}", p.to_hex())));
+                };
+                parent_digs.push(dig);
+            }
+            Ok(())
+        })();
+        *cache = session.into_cache();
+        parent_res?;
+    }
 
     let canon = build_canonical_commit(&tree_dig, &parent_digs, &parsed.raw);
     let b3_commit = ctx.hash_commit(&canon);
@@ -198,6 +194,6 @@ pub(crate) fn stamp_parsed_commit_in_cache(
         None => (carrying_unsigned, false),
     };
 
-    let new_oid = repo.hash_object_write_oid(ObjKind::Commit, &final_bytes).map_err(|msg| ChainError { kind: ChainErrorKind::StoreFailure, message: msg })?;
+    let new_oid = repo.hash_object_write_oid(ObjKind::Commit, &final_bytes).map_err(ChainError::store_failure)?;
     Ok(StampOutcome::Stamped { new_oid, b3_commit, resigned })
 }

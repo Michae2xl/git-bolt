@@ -7,13 +7,14 @@
 //! appears with a different canonical 256-bit BLAKE3 digest.
 
 use crate::canonical::{B3Digest, ContextKeys, sanitize_for_tty};
-use crate::chain::{DigestCache, VerifySession, compute_tree_digest_oid, hash_blob_streaming_oid, verify_commit_chain_in_session_oid};
+use crate::chain::{DigestCache, VerifySession};
 use crate::git::{GitOid, GitRepo, MAX_METADATA_OBJECT_BYTES, ObjKind, StoreErrorKind, parse_tag_target_oid};
 use crate::hex::{decode_lower_hex, extract_blake3_pin_from_refname, to_hex};
+use crate::hooks::{hash_standalone_object, verify_ref_commit_in_session};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -48,19 +49,32 @@ pub(crate) fn refuse_symlink(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Read a regular (non-symlink) UTF-8 file bounded by `MAX_METADATA_OBJECT_BYTES`.
-pub(crate) fn read_bounded_regular_file(path: &Path) -> Result<String, String> {
-    let meta = fs::symlink_metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+/// Open a regular (non-symlink) file bounded by `max_bytes`, returning `Ok(None)` only on `NotFound`.
+fn open_bounded_regular_file_opt(path: &Path, max_bytes: u64, label: &str) -> Result<Option<File>, String> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("stat {label} {}: {e}", path.display())),
+    };
     if meta.file_type().is_symlink() {
-        return Err(format!("refusing to read symlinked path {}", path.display()));
+        return Err(format!("refusing to read symlinked {label} {}", path.display()));
     }
     if !meta.file_type().is_file() {
-        return Err(format!("refusing to read non-regular file {}", path.display()));
+        return Err(format!("refusing to read non-regular {label} {}", path.display()));
     }
-    if meta.len() > MAX_METADATA_OBJECT_BYTES as u64 {
-        return Err(format!("file {} exceeds {MAX_METADATA_OBJECT_BYTES}-byte safety limit", path.display()));
+    if meta.len() > max_bytes {
+        return Err(format!("{label} {} exceeds {max_bytes}-byte safety limit", path.display()));
     }
-    fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))
+    File::open(path).map(Some).map_err(|e| format!("open {label} {}: {e}", path.display()))
+}
+
+/// Read a regular (non-symlink) UTF-8 file bounded by `MAX_METADATA_OBJECT_BYTES`.
+pub(crate) fn read_bounded_regular_file(path: &Path) -> Result<String, String> {
+    let mut file =
+        open_bounded_regular_file_opt(path, MAX_METADATA_OBJECT_BYTES as u64, "file")?.ok_or_else(|| format!("stat {}: file not found", path.display()))?;
+    let mut out = String::new();
+    file.read_to_string(&mut out).map_err(|e| format!("read {}: {e}", path.display()))?;
+    Ok(out)
 }
 
 /// Atomically write `path` via a unique `create_new` sibling temp file + `sync_all` + rename,
@@ -188,10 +202,11 @@ pub struct ScanReport {
     pub total_entries: usize,
 }
 
-/// Append-only local `(ObjKind, GitOid) -> B3Digest` collision notebook.
+/// Append-only local `GitOid -> (ObjKind, B3Digest)` collision notebook.
+/// Keyed by `GitOid` alone so cross-type OID reuse is unrepresentable by construction.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Notebook {
-    entries: BTreeMap<(ObjKind, GitOid), B3Digest>,
+    entries: BTreeMap<GitOid, (ObjKind, B3Digest)>,
 }
 
 impl Notebook {
@@ -262,35 +277,26 @@ impl Notebook {
     }
 
     pub fn get(&self, kind: ObjKind, oid: &GitOid) -> Option<B3Digest> {
-        self.entries.get(&(kind, *oid)).copied()
+        self.entries.get(oid).and_then(|&(k, d)| (k == kind).then_some(d))
     }
 
     /// Load a notebook from disk using a streaming line reader (capped at 256 MiB).
     /// A non-existent file yields an empty notebook; any symlink, non-regular file, truncated
     /// 0-byte file, malformed line, or conflicting duplicate/cross-type entry fails closed.
     pub fn load(path: &Path) -> Result<Self, String> {
-        let meta = match fs::symlink_metadata(path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(e) => return Err(format!("stat notebook {}: {e}", path.display())),
-            Ok(m) => m,
+        let Some(file) = open_bounded_regular_file_opt(path, MAX_NOTEBOOK_BYTES, "notebook")? else {
+            return Ok(Self::default());
         };
-        if meta.file_type().is_symlink() {
-            return Err(format!("refusing to read symlinked notebook {}", path.display()));
-        }
-        if !meta.file_type().is_file() {
-            return Err(format!("refusing to read non-regular notebook {}", path.display()));
-        }
-        if meta.len() > MAX_NOTEBOOK_BYTES {
-            return Err(format!("notebook {} exceeds {MAX_NOTEBOOK_BYTES}-byte safety limit", path.display()));
-        }
-        let file = File::open(path).map_err(|e| format!("open notebook {}: {e}", path.display()))?;
-        let mut reader = BufReader::new(file);
+        Self::parse_reader(BufReader::new(file)).map_err(|e| format!("notebook {}: {e}", path.display()))
+    }
+
+    fn parse_reader<R: BufRead>(mut reader: R) -> Result<Self, String> {
         let mut line = String::new();
         let mut nb = Self::default();
         let mut lineno = 0usize;
         loop {
             line.clear();
-            let n = reader.read_line(&mut line).map_err(|e| format!("read notebook {}: {e}", path.display()))?;
+            let n = reader.read_line(&mut line).map_err(|e| format!("read: {e}"))?;
             if n == 0 {
                 break;
             }
@@ -299,14 +305,14 @@ impl Notebook {
             let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
             if lineno == 1 {
                 if trimmed != HEADER {
-                    return Err(format!("notebook {}: line 1: expected header {HEADER:?}", path.display()));
+                    return Err(format!("line 1: expected header {HEADER:?}"));
                 }
                 continue;
             }
-            Self::parse_entry_line(&mut nb, lineno, trimmed).map_err(|e| format!("notebook {}: {e}", path.display()))?;
+            Self::parse_entry_line(&mut nb, lineno, trimmed)?;
         }
         if lineno == 0 {
-            return Err(format!("notebook {}: line 1: expected header {HEADER:?} (empty notebook file)", path.display()));
+            return Err(format!("line 1: expected header {HEADER:?} (empty notebook file)"));
         }
         Ok(nb)
     }
@@ -339,36 +345,20 @@ impl Notebook {
     /// Parse strict `# git-bolt-notebook-v1` TSV text.
     /// Rejects truncated 0-byte files (`Notebook::load` handles `NotFound` separately).
     pub fn parse(raw: &str) -> Result<Self, String> {
-        let mut lines = raw.lines().enumerate();
-        let Some((_, first)) = lines.next() else {
-            return Err(format!("line 1: expected header {HEADER:?} (empty notebook file)"));
-        };
-        if first != HEADER {
-            return Err(format!("line 1: expected header {HEADER:?}"));
-        }
-        let mut nb = Self::default();
-        for (idx, line) in lines {
-            Self::parse_entry_line(&mut nb, idx + 1, line)?;
-        }
-        Ok(nb)
+        Self::parse_reader(Cursor::new(raw.as_bytes()))
     }
 
     /// Check an observation against the notebook and record it if unseen.
     /// Never overwrites an existing entry; returns `Err(Collision)` on same-kind digest
     /// mismatch OR cross-type Git OID reuse (`blob`/`tree`/`commit` sharing one OID).
     pub fn check_and_record(&mut self, kind: ObjKind, oid: GitOid, observed: B3Digest) -> Result<RecordOutcome, Collision> {
-        for other_kind in [ObjKind::Blob, ObjKind::Tree, ObjKind::Commit] {
-            if other_kind != kind {
-                if let Some(&recorded) = self.entries.get(&(other_kind, oid)) {
-                    return Err(Collision { kind, oid, recorded, observed });
-                }
+        match self.entries.get(&oid) {
+            Some(&(k, recorded)) if k == kind && recorded == observed => Ok(RecordOutcome::Matched),
+            Some(&(_, recorded)) => Err(Collision { kind, oid, recorded, observed }),
+            None => {
+                self.entries.insert(oid, (kind, observed));
+                Ok(RecordOutcome::Added)
             }
-        }
-        if let Some(&recorded) = self.entries.get(&(kind, oid)) {
-            if recorded == observed { Ok(RecordOutcome::Matched) } else { Err(Collision { kind, oid, recorded, observed }) }
-        } else {
-            self.entries.insert((kind, oid), observed);
-            Ok(RecordOutcome::Added)
         }
     }
 
@@ -376,8 +366,8 @@ impl Notebook {
     pub fn save(&self, path: &Path) -> Result<(), String> {
         atomic_write_new_file(path, true, |w| {
             writeln!(w, "{HEADER}").map_err(|e| format!("write notebook header: {e}"))?;
-            for (&(kind, oid), b3) in &self.entries {
-                writeln!(w, "{}\t{}\t{}", kind.as_str(), oid.to_hex(), to_hex(b3)).map_err(|e| format!("write notebook entry: {e}"))?;
+            for (&oid, &(kind, b3)) in &self.entries {
+                writeln!(w, "{}\t{}\t{}", kind.as_str(), oid.to_hex(), to_hex(&b3)).map_err(|e| format!("write notebook entry: {e}"))?;
             }
             Ok(())
         })
@@ -388,42 +378,24 @@ impl Notebook {
     /// mutating `self`. Returns `(added, matched)` on success.
     pub fn merge_observations(&mut self, observed: &[(ObjKind, GitOid, B3Digest)]) -> Result<(usize, usize), String> {
         let mut collisions: Vec<String> = Vec::new();
-        let mut staged: BTreeMap<(ObjKind, GitOid), B3Digest> = BTreeMap::new();
-        let mut seen_oid_kind: BTreeMap<GitOid, ObjKind> = BTreeMap::new();
-        for &(k, oid) in self.entries.keys() {
-            seen_oid_kind.insert(oid, k);
-        }
+        let mut staged: BTreeMap<GitOid, (ObjKind, B3Digest)> = BTreeMap::new();
         let mut matched = 0usize;
         for &(kind, oid, dig) in observed {
             if kind == ObjKind::Tag {
                 continue;
             }
-            if let Some(&prev_kind) = seen_oid_kind.get(&oid) {
-                if prev_kind != kind {
-                    collisions.push(format!(
-                        "COLLISION DETECTED: cross-type Git OID {} recorded as {} and observed as {}",
-                        oid.to_hex(),
-                        prev_kind.as_str(),
-                        kind.as_str()
-                    ));
-                    continue;
+            match self.entries.get(&oid).or_else(|| staged.get(&oid)) {
+                Some(&(prev_kind, _)) if prev_kind != kind => collisions.push(format!(
+                    "COLLISION DETECTED: cross-type Git OID {} recorded as {} and observed as {}",
+                    oid.to_hex(),
+                    prev_kind.as_str(),
+                    kind.as_str()
+                )),
+                Some(&(_, prev_dig)) if prev_dig == dig => matched += 1,
+                Some(&(_, prev_dig)) => collisions.push(Collision { kind, oid, recorded: prev_dig, observed: dig }.to_string()),
+                None => {
+                    staged.insert(oid, (kind, dig));
                 }
-            }
-            if let Some(recorded) = self.get(kind, &oid) {
-                if recorded == dig {
-                    matched += 1;
-                } else {
-                    collisions.push(Collision { kind, oid, recorded, observed: dig }.to_string());
-                }
-            } else if let Some(&prev_staged) = staged.get(&(kind, oid)) {
-                if prev_staged == dig {
-                    matched += 1;
-                } else {
-                    collisions.push(Collision { kind, oid, recorded: prev_staged, observed: dig }.to_string());
-                }
-            } else {
-                seen_oid_kind.insert(oid, kind);
-                staged.insert((kind, oid), dig);
             }
         }
         if !collisions.is_empty() {
@@ -432,9 +404,7 @@ impl Notebook {
             return Err(collisions.join("\n"));
         }
         let added = staged.len();
-        for ((kind, oid), dig) in staged {
-            let _ = self.check_and_record(kind, oid, dig);
-        }
+        self.entries.extend(staged);
         Ok((added, matched))
     }
 
@@ -443,53 +413,44 @@ impl Notebook {
     /// (failing atomically BEFORE writing any shard if any collision exists!), and
     /// persist any newly seen entries atomically if `!read_only`.
     /// When `!read_only`, acquires exclusive per-file/per-shard locks in deterministic
-    /// order so concurrent hooks and scans never race or deadlock; when `read_only`
-    /// is true, creates no lockfiles so verification works on read-only mounts.
+    /// ascending order so concurrent hooks and scans never race or deadlock; when
+    /// `read_only` is true, creates no lockfiles so verification works on read-only mounts.
     pub fn merge_and_save_locked(path: &Path, observed: &[(ObjKind, GitOid, B3Digest)], read_only: bool) -> Result<(usize, usize, usize), String> {
-        if Self::is_single_file_path(path) {
-            let _lock = if read_only { None } else { Some(FileLock::acquire(path)?) };
-            let mut nb = Self::load(path)?;
-            let persisted_before = nb.len();
-            let (added, matched) = nb.merge_observations(observed)?;
-            if !read_only && added > 0 {
-                nb.save(path)?;
+        let single_file = Self::is_single_file_path(path);
+        let targets: Vec<(PathBuf, Vec<(ObjKind, GitOid, B3Digest)>)> = if single_file {
+            vec![(path.to_path_buf(), observed.to_vec())]
+        } else {
+            refuse_symlink(path)?;
+            if !read_only {
+                ensure_private_dir(path)?;
             }
-            let persisted_after = if read_only { persisted_before } else { nb.len() };
-            return Ok((added, matched, persisted_after));
-        }
-
-        // 256-way sharded directory (`<path>/<00..ff>.tsv`): only touch shards present in `observed`!
-        refuse_symlink(path)?;
-        if !read_only {
-            ensure_private_dir(path)?;
-        }
-        let mut by_shard: BTreeMap<u8, Vec<(ObjKind, GitOid, B3Digest)>> = BTreeMap::new();
-        for &(kind, oid, dig) in observed {
-            if kind == ObjKind::Tag {
-                continue;
+            let mut by_shard: BTreeMap<u8, Vec<(ObjKind, GitOid, B3Digest)>> = BTreeMap::new();
+            for &(kind, oid, dig) in observed {
+                if kind != ObjKind::Tag {
+                    by_shard.entry(oid.as_bytes()[0]).or_default().push((kind, oid, dig));
+                }
             }
-            by_shard.entry(oid.as_bytes()[0]).or_default().push((kind, oid, dig));
-        }
+            by_shard.into_iter().map(|(b, items)| (path.join(format!("{b:02x}.tsv")), items)).collect()
+        };
 
-        // Lock shards in ascending byte order (00..ff) so concurrent writers never deadlock,
-        // and verify EVERY shard before writing ANY shard so a collision leaves disk untouched.
-        let mut locks: Vec<FileLock> = Vec::new();
-        let mut prepared: Vec<(PathBuf, Notebook, usize)> = Vec::new();
+        let mut locks: Vec<FileLock> = Vec::with_capacity(targets.len());
+        let mut prepared: Vec<(PathBuf, Notebook, usize, usize)> = Vec::with_capacity(targets.len());
         let mut total_added = 0usize;
         let mut total_matched = 0usize;
         let mut all_errors: Vec<String> = Vec::new();
 
-        for (shard_byte, items) in by_shard {
-            let shard_path = path.join(format!("{shard_byte:02x}.tsv"));
+        for (target_path, items) in targets {
             if !read_only {
-                locks.push(FileLock::acquire(&shard_path)?);
+                locks.push(FileLock::acquire(&target_path)?);
             }
-            let mut nb = Self::load(&shard_path)?;
+            let mut nb = Self::load(&target_path)?;
+            let before = nb.len();
             match nb.merge_observations(&items) {
                 Ok((added, matched)) => {
                     total_added += added;
                     total_matched += matched;
-                    prepared.push((shard_path, nb, added));
+                    let persisted = if read_only { before } else { nb.len() };
+                    prepared.push((target_path, nb, added, persisted));
                 }
                 Err(err) => all_errors.push(err),
             }
@@ -498,35 +459,25 @@ impl Notebook {
             return Err(all_errors.join("\n"));
         }
         if !read_only {
-            for (shard_path, nb, added) in &prepared {
+            for (target_path, nb, added, _) in &prepared {
                 if *added > 0 {
-                    nb.save(shard_path)?;
+                    nb.save(target_path)?;
                 }
             }
         }
         drop(locks);
-        let touched_total: usize = prepared.iter().map(|(_, nb, _)| nb.len()).sum();
-        Ok((total_added, total_matched, touched_total))
+        let total_persisted: usize = prepared.iter().map(|(_, _, _, p)| *p).sum();
+        Ok((total_added, total_matched, total_persisted))
     }
 }
 
 fn read_fetch_head_oids(repo: &GitRepo) -> Result<Vec<GitOid>, String> {
     let fh = repo.git_dir.join("FETCH_HEAD");
-    let meta = match fs::symlink_metadata(&fh) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(format!("stat FETCH_HEAD: {e}")),
+    let Some(mut file) = open_bounded_regular_file_opt(&fh, MAX_METADATA_OBJECT_BYTES as u64, "FETCH_HEAD")? else {
+        return Ok(Vec::new());
     };
-    if meta.file_type().is_symlink() {
-        return Err("refusing symlinked FETCH_HEAD".into());
-    }
-    if !meta.file_type().is_file() {
-        return Err("refusing non-regular FETCH_HEAD".into());
-    }
-    if meta.len() > MAX_METADATA_OBJECT_BYTES as u64 {
-        return Err(format!("FETCH_HEAD exceeds {MAX_METADATA_OBJECT_BYTES}-byte safety limit"));
-    }
-    let raw = fs::read(&fh).map_err(|e| format!("read FETCH_HEAD: {e}"))?;
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw).map_err(|e| format!("read FETCH_HEAD: {e}"))?;
     let want_len = repo.object_format.hex_len();
     let mut out = Vec::new();
     for line in raw.split(|&b| b == b'\n') {
@@ -585,19 +536,14 @@ impl CollectedDigests {
 }
 
 fn collect_repo_digests(repo: &mut GitRepo, allow_shallow: bool) -> Result<CollectedDigests, String> {
-    if !allow_shallow && (repo.common_dir.join("shallow").exists() || repo.git_dir.join("shallow").exists()) {
+    if !allow_shallow && repo.has_shallow_grafts() {
         return Err("repository is a shallow clone (pass without --no-shallow or unshallow first)".into());
     }
 
     let mut refs = repo.for_each_ref_oid(None)?;
-    let sym = repo.run_output(["symbolic-ref", "-q", "HEAD"])?;
-    match sym.status.code() {
-        Some(0) => {}
-        Some(1) => {
-            let head_oid = repo.rev_parse_oid("HEAD")?;
-            refs.push(("HEAD".to_owned(), head_oid));
-        }
-        _ => return Err(format!("git symbolic-ref HEAD failed: {}", sanitize_for_tty(String::from_utf8_lossy(&sym.stderr).trim()))),
+    if repo.head_symref()?.is_none() {
+        let head_oid = repo.rev_parse_oid("HEAD")?;
+        refs.push(("HEAD".to_owned(), head_oid));
     }
     for oid in read_fetch_head_oids(repo)? {
         match repo.object_info_oid(&oid) {
@@ -618,58 +564,46 @@ fn collect_repo_digests(repo: &mut GitRepo, allow_shallow: bool) -> Result<Colle
         let (target_kind, target_oid) = peel_tag_chain(repo, oid).map_err(|e| format!("scan ref {safe_ref}: {e}"))?;
         match target_kind {
             ObjKind::Commit => {
-                let report = verify_commit_chain_in_session_oid(repo, &ctx, &target_oid, pin.as_ref(), true, &mut session)
-                    .map_err(|e| format!("scan ref {safe_ref}: {}", e.message))?;
-                if let Some(msg) = report.status.failure_message() {
-                    return Err(format!("ref {safe_ref}: {msg}"));
-                }
-                if let Some(expected_pin) = pin {
-                    if report.digest != Some(expected_pin) {
-                        return Err(format!("ref {safe_ref}: COLLISION / DIGEST MISMATCH (pinned {} could not be verified)", to_hex(&expected_pin)));
-                    }
-                }
+                let _ = verify_ref_commit_in_session(repo, &ctx, &safe_ref, &target_oid, pin.as_ref(), true, &mut session)?;
             }
-            ObjKind::Tree => {
+            ObjKind::Tree | ObjKind::Blob => {
                 if pin.is_some() {
-                    return Err(format!("ref {safe_ref}: pins a BLAKE3 commit digest but points to a tree"));
+                    return Err(format!("ref {safe_ref}: pins a BLAKE3 commit digest but points to a {}", target_kind.as_str()));
                 }
-                let empty_gitlinks = BTreeMap::new();
-                let _ = compute_tree_digest_oid(repo, &ctx, &target_oid, &empty_gitlinks, &mut standalone_cache)
-                    .map_err(|e| format!("scan tree ref {safe_ref}: {}", e.message))?;
-            }
-            ObjKind::Blob => {
-                if pin.is_some() {
-                    return Err(format!("ref {safe_ref}: pins a BLAKE3 commit digest but points to a blob"));
-                }
-                let _ =
-                    hash_blob_streaming_oid(repo, &ctx, &target_oid, &mut standalone_cache).map_err(|e| format!("scan blob ref {safe_ref}: {}", e.message))?;
+                hash_standalone_object(repo, &ctx, target_kind, &target_oid, &mut standalone_cache)
+                    .map_err(|e| format!("scan {} ref {safe_ref}: {e}", target_kind.as_str()))?;
             }
             ObjKind::Tag => continue,
         }
         refs_checked += 1;
     }
 
-    let mut dedup: BTreeMap<(ObjKind, GitOid), B3Digest> = BTreeMap::new();
+    let mut dedup: BTreeMap<GitOid, (ObjKind, B3Digest)> = BTreeMap::new();
     let (mut commits, mut trees, mut blobs) = (0usize, 0usize, 0usize);
     for (kind, oid, dig) in session.into_cache().iter_computed_digests().chain(standalone_cache.iter_computed_digests()) {
         if kind == ObjKind::Tag {
             continue;
         }
-        if let Some(&prev) = dedup.get(&(kind, oid)) {
-            if prev != dig {
-                return Err(Collision { kind, oid, recorded: prev, observed: dig }.to_string());
+        match dedup.get(&oid) {
+            Some(&(prev_kind, _)) if prev_kind != kind => {
+                return Err(format!("COLLISION DETECTED: cross-type Git OID {} seen as {} and {}", oid.to_hex(), prev_kind.as_str(), kind.as_str()));
             }
-        } else {
-            match kind {
-                ObjKind::Commit => commits += 1,
-                ObjKind::Tree => trees += 1,
-                ObjKind::Blob => blobs += 1,
-                ObjKind::Tag => {}
+            Some(&(_, prev_dig)) if prev_dig != dig => {
+                return Err(Collision { kind, oid, recorded: prev_dig, observed: dig }.to_string());
             }
-            dedup.insert((kind, oid), dig);
+            Some(_) => {}
+            None => {
+                match kind {
+                    ObjKind::Commit => commits += 1,
+                    ObjKind::Tree => trees += 1,
+                    ObjKind::Blob => blobs += 1,
+                    ObjKind::Tag => {}
+                }
+                dedup.insert(oid, (kind, dig));
+            }
         }
     }
-    let observed = dedup.into_iter().map(|((k, o), d)| (k, o, d)).collect();
+    let observed = dedup.into_iter().map(|(o, (k, d))| (k, o, d)).collect();
     Ok(CollectedDigests { refs_checked, commits, trees, blobs, observed })
 }
 

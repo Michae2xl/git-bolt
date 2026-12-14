@@ -1,13 +1,12 @@
 //! Commit-chain inspection, session caching, and submodule verification.
 
+use super::StagedDigests;
 use super::cache::DigestCache;
 use super::hash::{
-    checked_add_cov, compute_commit_digest_with_deps, compute_tree_digest_with_coverage, open_contained_submodule, staged_lookup, walk_checked_out_gitlinks,
-    walk_tree,
+    checked_add_cov, compute_commit_digest_with_deps, compute_tree_digest_with_coverage, scan_tree_gitlink_coverage, staged_lookup, walk_checked_out_gitlinks,
 };
 use super::parse::{ChainError, ChainErrorKind, CommitClassOid, parse_commit_detailed, parse_commit_oid};
-use super::{GitlinkOidMap, StagedDigests};
-use crate::cache::{DiskCache, PackDeps, merge_pack_deps, pack_deps_for_object};
+use crate::cache::{PackDeps, merge_pack_deps};
 use crate::canonical::{B3Digest, ContextKeys, build_canonical_commit};
 use crate::git::{GitOid, GitRepo, ObjKind, ObjectFormat, Oid, StoreError};
 use crate::hex::to_hex;
@@ -203,9 +202,22 @@ pub(super) struct VerifiedCommitInfo {
     pub(super) status: CommitmentStatus,
     unknown_companion_algorithms: Vec<String>,
     reachable_grafts: BTreeSet<GitOid>,
-    tip_submodules: SubmoduleCoverage,
-    pack_deps: Option<PackDeps>,
-    can_cache_verified: bool,
+    pub(super) tip_submodules: SubmoduleCoverage,
+    pub(super) pack_deps: Option<PackDeps>,
+    pub(super) can_cache_verified: bool,
+}
+
+impl VerifiedCommitInfo {
+    pub(super) fn from_disk(legacy_gl: usize, deps: PackDeps) -> Self {
+        Self {
+            status: CommitmentStatus::Verified,
+            unknown_companion_algorithms: Vec::new(),
+            reachable_grafts: BTreeSet::new(),
+            tip_submodules: SubmoduleCoverage { legacy_sha1_gitlinks: legacy_gl, asserted_blake3_gitlinks: 0, verified_submodules: 0 },
+            pack_deps: Some(deps),
+            can_cache_verified: false,
+        }
+    }
 }
 
 /// Reusable multi-ref verification state bound to a single `allow_shallow` mode.
@@ -234,27 +246,9 @@ impl VerifySession {
     }
 
     /// Build a verification session reusing an already-opened [`DigestCache`] for `repo`,
-    /// seeding any persisted `verified_commits` when the repo has no shallow grafts.
+    /// seeding any persisted `verified_commits` once when the repo has no shallow grafts.
     pub(crate) fn from_cache(repo: &GitRepo, mut cache: DigestCache, allow_shallow: bool) -> Self {
-        if !repo.has_shallow_grafts()
-            && let Some(disk) = cache.disk.as_ref()
-        {
-            let entries = disk.verified_commits();
-            for (oid, dig, legacy_gl, deps) in entries {
-                cache.put_commit_digest(oid, dig, Some(deps.clone()));
-                cache.put_verified(
-                    oid,
-                    VerifiedCommitInfo {
-                        status: CommitmentStatus::Verified,
-                        unknown_companion_algorithms: Vec::new(),
-                        reachable_grafts: BTreeSet::new(),
-                        tip_submodules: SubmoduleCoverage { legacy_sha1_gitlinks: legacy_gl, asserted_blake3_gitlinks: 0, verified_submodules: 0 },
-                        pack_deps: Some(deps),
-                        can_cache_verified: false,
-                    },
-                );
-            }
-        }
+        cache.seed_verified_from_disk(!repo.has_shallow_grafts());
         let effective = repo.effective_shallow_oids();
         Self { cache, allow_shallow, disk_open_pending: false, bound_repo: Some((repo.common_dir.clone(), repo.object_format, effective)) }
     }
@@ -286,26 +280,8 @@ impl VerifySession {
         if !std::mem::take(&mut self.disk_open_pending) {
             return;
         }
-        let Some(disk) = DiskCache::open(&repo.common_dir, repo.object_format) else {
-            return;
-        };
-        if !repo.has_shallow_grafts() {
-            for (oid, dig, legacy_gl, deps) in disk.verified_commits() {
-                self.cache.put_commit_digest(oid, dig, Some(deps.clone()));
-                self.cache.put_verified(
-                    oid,
-                    VerifiedCommitInfo {
-                        status: CommitmentStatus::Verified,
-                        unknown_companion_algorithms: Vec::new(),
-                        reachable_grafts: BTreeSet::new(),
-                        tip_submodules: SubmoduleCoverage { legacy_sha1_gitlinks: legacy_gl, asserted_blake3_gitlinks: 0, verified_submodules: 0 },
-                        pack_deps: Some(deps),
-                        can_cache_verified: false,
-                    },
-                );
-            }
-        }
-        self.cache.disk = Some(disk);
+        self.cache.attach_disk(&repo.common_dir, repo.object_format);
+        self.cache.seed_verified_from_disk(!repo.has_shallow_grafts());
     }
 
     /// Atomically persist validated entries accumulated during a successful verification run.
@@ -453,183 +429,11 @@ pub fn inspect_commit_chain_in_session_oid(
         let counts = if info.status == CommitmentStatus::Verified { (1, 0) } else { (0, 1) };
         (info, counts)
     } else {
-        let mut carrying_commits = 0usize;
-        let mut plain_commits = 0usize;
-
-        // Iterative post-order DFS over unverified commits so every commit records its exact
-        // own `reachable_grafts` and `tip_submodules`, while merging into `session.cache`
-        // ONLY if the entire walk passes cleanly.
-        struct Pending {
-            info: VerifiedCommitInfo,
-            parents: Vec<GitOid>,
-            is_graft: bool,
+        let mut st = WalkState::default();
+        match walk_unverified_chain(repo, ctx, tip, allow_shallow, repo_has_shallow, session, &mut local_verified, &mut local_commit_digests, &mut st) {
+            Ok(info) => (info, (st.carrying_commits, st.plain_commits)),
+            Err(e) => return Ok(make_fail_report(*tip, chain_err_to_status(e)?, st.tip_unknown, (st.carrying_commits, st.plain_commits))),
         }
-
-        let mut stack: Vec<(GitOid, Option<Pending>)> = vec![(*tip, None)];
-        let mut active: HashSet<GitOid> = HashSet::new();
-        let mut tip_unknown_cache: Vec<String> = Vec::new();
-
-        macro_rules! fail {
-            ($status:expr) => {
-                return Ok(make_fail_report(*tip, $status, tip_unknown_cache, (carrying_commits, plain_commits)))
-            };
-        }
-
-        while let Some((oid, pending_opt)) = stack.pop() {
-            if let Some(mut pending) = pending_opt {
-                active.remove(&oid);
-                let mut pack_deps = if pending.is_graft || repo_has_shallow { None } else { pending.info.pack_deps.take() };
-                if pending.is_graft {
-                    pending.info.reachable_grafts.insert(oid);
-                } else {
-                    for p in &pending.parents {
-                        if let Some(pinfo) = session.cache.get_verified(p).or_else(|| local_verified.get(p)) {
-                            pending.info.reachable_grafts.extend(pinfo.reachable_grafts.iter().copied());
-                            pack_deps = merge_pack_deps(pack_deps, pinfo.pack_deps.as_ref());
-                        } else {
-                            pack_deps = None;
-                        }
-                    }
-                }
-                if !pending.info.reachable_grafts.is_empty() {
-                    pack_deps = None;
-                }
-                pending.info.pack_deps = pack_deps;
-                local_verified.insert(oid, pending.info);
-                continue;
-            }
-
-            if session.cache.is_verified(&oid) || local_verified.contains_key(&oid) {
-                continue;
-            }
-            if !active.insert(oid) {
-                fail!(CommitmentStatus::DigestMismatch { message: format!("commit graph cycle at {}", oid.to_hex()) });
-            }
-
-            let (kind, raw) = repo.read_object_oid(&oid)?;
-            if kind != ObjKind::Commit {
-                fail!(CommitmentStatus::Malformed { message: format!("expected commit for {}, got {}", oid.to_hex(), kind.as_str()) });
-            }
-
-            let parsed = match parse_commit_detailed(raw, repo.object_format) {
-                Ok(p) => {
-                    if oid == *tip {
-                        tip_unknown_cache = p.unknown_algorithms.clone();
-                    }
-                    p
-                }
-                Err((e, unknowns)) => {
-                    if oid == *tip {
-                        tip_unknown_cache = unknowns;
-                    }
-                    fail!(chain_err_to_status(e)?);
-                }
-            };
-            let is_graft = allow_shallow && repo.is_shallow_graft(&oid);
-
-            let info = match &parsed.class {
-                CommitClassOid::Carrying { expected_tree, expected_parents, gitlinks } => {
-                    carrying_commits += 1;
-                    let (actual_tree, tip_submodules, tree_deps) =
-                        match compute_tree_digest_with_coverage(repo, ctx, &parsed.tree, gitlinks, &mut session.cache) {
-                            Ok(v) => v,
-                            Err(e) => fail!(chain_err_to_status(e)?),
-                        };
-                    if actual_tree != *expected_tree {
-                        let msg = format!(
-                            "bolt-tree mismatch at commit {}: header {}, computed {} (headers disagree with content: forged header, tool/rebase bug, or collision)",
-                            oid.to_hex(),
-                            to_hex(expected_tree),
-                            to_hex(&actual_tree)
-                        );
-                        fail!(CommitmentStatus::DigestMismatch { message: msg });
-                    }
-                    let canon = build_canonical_commit(expected_tree, expected_parents, &parsed.raw);
-                    let commit_own_deps = pack_deps_for_object(session.cache.disk.as_ref(), &oid);
-                    local_commit_digests.insert(oid, (ctx.hash_commit(&canon), commit_own_deps.clone()));
-                    let mut agg_deps = merge_pack_deps(commit_own_deps, tree_deps.as_ref());
-                    if !is_graft {
-                        for (idx, (p_oid, exp_p)) in parsed.parents.iter().zip(expected_parents.iter()).enumerate() {
-                            let (actual_p, p_digest_deps) =
-                                match compute_commit_digest_with_deps(repo, ctx, p_oid, &mut session.cache, &mut local_commit_digests) {
-                                    Ok(d) => d,
-                                    Err(e) => {
-                                        // Audit I1: Only skip `bolt-parent` comparison when `compute_commit_digest`
-                                        // hit an explicit `.git/shallow` graft boundary (after verifying all trees
-                                        // and blobs above it). The enclosing DFS still walks `p_oid` and collects
-                                        // its exact `reachable_grafts`. Never swallow `ChainErrorKind::Incomplete`.
-                                        if allow_shallow && e.kind == ChainErrorKind::ShallowBoundary {
-                                            agg_deps = None;
-                                            continue;
-                                        }
-                                        fail!(chain_err_to_status(e)?);
-                                    }
-                                };
-                            if actual_p != *exp_p {
-                                let msg = format!(
-                                    "bolt-parent #{idx} mismatch at commit {}: header {}, computed {} (headers disagree with content: forged header, tool/rebase bug, or collision)",
-                                    oid.to_hex(),
-                                    to_hex(exp_p),
-                                    to_hex(&actual_p)
-                                );
-                                fail!(CommitmentStatus::DigestMismatch { message: msg });
-                            }
-                            agg_deps = merge_pack_deps(agg_deps, p_digest_deps.as_ref());
-                        }
-                    } else {
-                        agg_deps = None;
-                    }
-                    let can_cache_verified = !repo_has_shallow && gitlinks.is_empty() && parsed.unknown_algorithms.is_empty() && !is_graft;
-                    VerifiedCommitInfo {
-                        status: CommitmentStatus::Verified,
-                        unknown_companion_algorithms: parsed.unknown_algorithms,
-                        reachable_grafts: BTreeSet::new(),
-                        tip_submodules,
-                        pack_deps: agg_deps,
-                        can_cache_verified,
-                    }
-                }
-                CommitClassOid::Plain | CommitClassOid::Stale | CommitClassOid::Unsupported => {
-                    plain_commits += 1;
-                    let empty_gl = GitlinkOidMap::new();
-                    let (_, tip_submodules, _) = match walk_tree(repo, None, &parsed.tree, &empty_gl, &mut session.cache) {
-                        Ok(v) => v,
-                        Err(e) => fail!(chain_err_to_status(e)?),
-                    };
-                    let (status, unknown_companion_algorithms, pack_deps) = match parsed.class {
-                        CommitClassOid::Plain => {
-                            let pdeps = if repo_has_shallow { None } else { pack_deps_for_object(session.cache.disk.as_ref(), &oid) };
-                            (CommitmentStatus::Absent, Vec::new(), pdeps)
-                        }
-                        CommitClassOid::Stale => (CommitmentStatus::Stale, parsed.unknown_algorithms, None),
-                        CommitClassOid::Unsupported => (CommitmentStatus::Unsupported { algorithms: parsed.unknown_algorithms }, Vec::new(), None),
-                        CommitClassOid::Carrying { .. } => unreachable!(),
-                    };
-                    VerifiedCommitInfo {
-                        status,
-                        unknown_companion_algorithms,
-                        reachable_grafts: BTreeSet::new(),
-                        tip_submodules,
-                        pack_deps,
-                        can_cache_verified: false,
-                    }
-                }
-            };
-
-            let pending_idx = stack.len();
-            stack.push((oid, None));
-            if !is_graft {
-                for &p_oid in parsed.parents.iter().rev() {
-                    if !session.cache.is_verified(&p_oid) && !local_verified.contains_key(&p_oid) {
-                        stack.push((p_oid, None));
-                    }
-                }
-            }
-            stack[pending_idx].1 = Some(Pending { info, parents: parsed.parents, is_graft });
-        }
-
-        let tip_info = local_verified.get(tip).cloned().expect("tip must be verified after clean post-order DFS");
-        (tip_info, (carrying_commits, plain_commits))
     };
 
     let report = session.finalize_tip_report(repo, ctx, tip, tip_info, expected_digest, need_tip_digest, counts, &mut local_commit_digests)?;
@@ -639,20 +443,178 @@ pub fn inspect_commit_chain_in_session_oid(
     if !report.status.is_failure() {
         session.cache.absorb_staged(local_commit_digests);
         for (oid, info) in local_verified {
-            if !repo_has_shallow
-                && info.can_cache_verified
-                && info.status == CommitmentStatus::Verified
-                && let Some(ref deps) = info.pack_deps
-                && let Some(dig) = session.cache.get_commit_oid(&oid)
-                && let Some(disk) = session.cache.disk.as_mut()
-            {
-                disk.put_verified_commit(oid, Some(deps), dig, info.tip_submodules.legacy_sha1_gitlinks);
-            }
-            session.cache.put_verified(oid, info);
+            session.cache.commit_verified(oid, info);
         }
     }
 
     Ok(report)
+}
+
+#[derive(Default)]
+struct WalkState {
+    carrying_commits: usize,
+    plain_commits: usize,
+    tip_unknown: Vec<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_unverified_chain(
+    repo: &mut GitRepo,
+    ctx: &ContextKeys,
+    tip: &GitOid,
+    allow_shallow: bool,
+    repo_has_shallow: bool,
+    session: &mut VerifySession,
+    local_verified: &mut HashMap<GitOid, VerifiedCommitInfo>,
+    local_commit_digests: &mut StagedDigests,
+    st: &mut WalkState,
+) -> Result<VerifiedCommitInfo, ChainError> {
+    struct Pending {
+        info: VerifiedCommitInfo,
+        parents: Vec<GitOid>,
+        is_graft: bool,
+    }
+
+    let mut stack: Vec<(GitOid, Option<Pending>)> = vec![(*tip, None)];
+    let mut active: HashSet<GitOid> = HashSet::new();
+
+    while let Some((oid, pending_opt)) = stack.pop() {
+        if let Some(mut pending) = pending_opt {
+            active.remove(&oid);
+            let mut pack_deps = if pending.is_graft || repo_has_shallow { None } else { pending.info.pack_deps.take() };
+            if pending.is_graft {
+                pending.info.reachable_grafts.insert(oid);
+            } else {
+                for p in &pending.parents {
+                    if let Some(pinfo) = session.cache.get_verified(p).or_else(|| local_verified.get(p)) {
+                        pending.info.reachable_grafts.extend(pinfo.reachable_grafts.iter().copied());
+                        pack_deps = merge_pack_deps(pack_deps, pinfo.pack_deps.as_ref());
+                    } else {
+                        pack_deps = None;
+                    }
+                }
+            }
+            if !pending.info.reachable_grafts.is_empty() {
+                pack_deps = None;
+            }
+            pending.info.pack_deps = pack_deps;
+            local_verified.insert(oid, pending.info);
+            continue;
+        }
+
+        if session.cache.is_verified(&oid) || local_verified.contains_key(&oid) {
+            continue;
+        }
+        if !active.insert(oid) {
+            return Err(ChainError::mismatch(format!("commit graph cycle at {}", oid.to_hex())));
+        }
+
+        let (kind, raw) = repo.read_object_oid(&oid).map_err(ChainError::store)?;
+        if kind != ObjKind::Commit {
+            return Err(ChainError::malformed(format!("expected commit for {}, got {}", oid.to_hex(), kind.as_str())));
+        }
+
+        let parsed = match parse_commit_detailed(raw, repo.object_format) {
+            Ok(p) => {
+                if oid == *tip {
+                    st.tip_unknown = p.unknown_algorithms.clone();
+                }
+                p
+            }
+            Err((e, unknowns)) => {
+                if oid == *tip {
+                    st.tip_unknown = unknowns;
+                }
+                return Err(e);
+            }
+        };
+        let is_graft = allow_shallow && repo.is_shallow_graft(&oid);
+
+        let info = match parsed.class {
+            CommitClassOid::Carrying { expected_tree, expected_parents, gitlinks } => {
+                st.carrying_commits += 1;
+                let (actual_tree, tip_submodules, tree_deps) = compute_tree_digest_with_coverage(repo, ctx, &parsed.tree, &gitlinks, &mut session.cache)?;
+                if actual_tree != expected_tree {
+                    return Err(ChainError::mismatch(format!(
+                        "bolt-tree mismatch at commit {}: header {}, computed {} (headers disagree with content: forged header, tool/rebase bug, or collision)",
+                        oid.to_hex(),
+                        to_hex(&expected_tree),
+                        to_hex(&actual_tree)
+                    )));
+                }
+                let canon = build_canonical_commit(&expected_tree, &expected_parents, &parsed.raw);
+                let commit_own_deps = session.cache.object_pack_deps(&oid);
+                local_commit_digests.insert(oid, (ctx.hash_commit(&canon), commit_own_deps.clone()));
+                let mut agg_deps = merge_pack_deps(commit_own_deps, tree_deps.as_ref());
+                if !is_graft {
+                    for (idx, (p_oid, exp_p)) in parsed.parents.iter().zip(expected_parents.iter()).enumerate() {
+                        let (actual_p, p_digest_deps) = match compute_commit_digest_with_deps(repo, ctx, p_oid, &mut session.cache, local_commit_digests) {
+                            Ok(d) => d,
+                            Err(e) if allow_shallow && e.kind == ChainErrorKind::ShallowBoundary => {
+                                agg_deps = None;
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        };
+                        if actual_p != *exp_p {
+                            return Err(ChainError::mismatch(format!(
+                                "bolt-parent #{idx} mismatch at commit {}: header {}, computed {} (headers disagree with content: forged header, tool/rebase bug, or collision)",
+                                oid.to_hex(),
+                                to_hex(exp_p),
+                                to_hex(&actual_p)
+                            )));
+                        }
+                        agg_deps = merge_pack_deps(agg_deps, p_digest_deps.as_ref());
+                    }
+                } else {
+                    agg_deps = None;
+                }
+                let can_cache_verified = !repo_has_shallow && gitlinks.is_empty() && parsed.unknown_algorithms.is_empty() && !is_graft;
+                VerifiedCommitInfo {
+                    status: CommitmentStatus::Verified,
+                    unknown_companion_algorithms: parsed.unknown_algorithms,
+                    reachable_grafts: BTreeSet::new(),
+                    tip_submodules,
+                    pack_deps: agg_deps,
+                    can_cache_verified,
+                }
+            }
+            other => {
+                st.plain_commits += 1;
+                let tip_submodules = scan_tree_gitlink_coverage(repo, &parsed.tree, &mut session.cache)?;
+                let (status, unknown_companion_algorithms, pack_deps) = match other {
+                    CommitClassOid::Plain => {
+                        let pdeps = if repo_has_shallow { None } else { session.cache.object_pack_deps(&oid) };
+                        (CommitmentStatus::Absent, Vec::new(), pdeps)
+                    }
+                    CommitClassOid::Stale => (CommitmentStatus::Stale, parsed.unknown_algorithms, None),
+                    CommitClassOid::Unsupported => (CommitmentStatus::Unsupported { algorithms: parsed.unknown_algorithms }, Vec::new(), None),
+                    CommitClassOid::Carrying { .. } => unreachable!(),
+                };
+                VerifiedCommitInfo {
+                    status,
+                    unknown_companion_algorithms,
+                    reachable_grafts: BTreeSet::new(),
+                    tip_submodules,
+                    pack_deps,
+                    can_cache_verified: false,
+                }
+            }
+        };
+
+        let pending_idx = stack.len();
+        stack.push((oid, None));
+        if !is_graft {
+            for &p_oid in parsed.parents.iter().rev() {
+                if !session.cache.is_verified(&p_oid) && !local_verified.contains_key(&p_oid) {
+                    stack.push((p_oid, None));
+                }
+            }
+        }
+        stack[pending_idx].1 = Some(Pending { info, parents: parsed.parents, is_graft });
+    }
+
+    Ok(local_verified.get(tip).cloned().expect("tip must be verified after clean post-order DFS"))
 }
 
 /// Inspect `tip` using a shared [`VerifySession`] (SHA-1 1.x compatibility API; fails closed on SHA-256).
@@ -694,9 +656,9 @@ fn verify_submodules_for_commit(
 
     let mut verified_now = 0usize;
     let mut scan_cache = DigestCache::memory_only();
-    walk_checked_out_gitlinks(repo, &parsed.tree, &mut scan_cache, |gitlink_oid, canon_wt, canon_modules, child_path| {
+    walk_checked_out_gitlinks(repo, &parsed.tree, &mut scan_cache, |gitlink_oid, child_path, open_sub| {
         if let Some(&expected_sub_b3) = gitlinks.get(&gitlink_oid)
-            && let Some(mut sub_repo) = open_contained_submodule(canon_wt, canon_modules, child_path).map_err(|m| ChainError::store(StoreError::failed(m)))?
+            && let Some(mut sub_repo) = open_sub().map_err(ChainError::store_failure)?
         {
             if sub_repo.object_format != gitlink_oid.format() {
                 return Err(ChainError::mismatch(format!(

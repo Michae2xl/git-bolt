@@ -80,10 +80,13 @@ impl ChainError {
     pub fn not_a_commit(msg: impl Into<String>) -> Self {
         Self { kind: ChainErrorKind::NotACommit, message: msg.into() }
     }
+    pub(crate) fn store_failure(msg: impl Into<String>) -> Self {
+        Self { kind: ChainErrorKind::StoreFailure, message: msg.into() }
+    }
     pub fn store(e: StoreError) -> Self {
         match e.kind {
             StoreErrorKind::Missing => Self::incomplete(e.message),
-            StoreErrorKind::Failed => Self { kind: ChainErrorKind::StoreFailure, message: e.message },
+            StoreErrorKind::Failed => Self::store_failure(e.message),
         }
     }
 }
@@ -91,12 +94,6 @@ impl ChainError {
 impl From<ChainError> for String {
     fn from(e: ChainError) -> Self {
         e.message
-    }
-}
-
-fn record_err(slot: &mut Option<ChainError>, err: ChainError) {
-    if slot.is_none() {
-        *slot = Some(err);
     }
 }
 
@@ -110,10 +107,6 @@ fn validate_unknown_algo_token(rest: &[u8], header_name: &str, unknown: &mut BTr
     Ok(())
 }
 
-fn strip_blake3_token(rest: &[u8]) -> Option<&[u8]> {
-    rest.strip_prefix(HEADER_ALGO_TOKEN.as_bytes())?.strip_prefix(b" ")
-}
-
 #[derive(Default)]
 struct BoltHeaderState {
     tree_claim: Option<(GitOid, B3Digest)>,
@@ -125,10 +118,35 @@ struct BoltHeaderState {
 }
 
 #[derive(Clone, Copy)]
-enum BoltHeaderKind {
+pub(super) enum BoltHeaderKind {
     Tree,
     Parent,
     Gitlink,
+}
+
+pub(super) enum BoltHeaderAlgo<'a> {
+    /// `None` = bare `blake3` missing args; `Some(args)` = `blake3 <args>`.
+    Blake3(Option<&'a [u8]>),
+    Other(&'a [u8]),
+}
+
+pub(super) fn split_bolt_header(line: &[u8]) -> Option<(BoltHeaderKind, BoltHeaderAlgo<'_>)> {
+    let (kind, rest) = if let Some(r) = line.strip_prefix(HEADER_TREE_PREFIX) {
+        (BoltHeaderKind::Tree, r)
+    } else if let Some(r) = line.strip_prefix(HEADER_PARENT_PREFIX) {
+        (BoltHeaderKind::Parent, r)
+    } else if let Some(r) = line.strip_prefix(HEADER_GITLINK_PREFIX) {
+        (BoltHeaderKind::Gitlink, r)
+    } else {
+        return None;
+    };
+    let tok = HEADER_ALGO_TOKEN.as_bytes();
+    let algo = match rest.strip_prefix(tok) {
+        Some(b"") => BoltHeaderAlgo::Blake3(None),
+        Some(after) if after.starts_with(b" ") => BoltHeaderAlgo::Blake3(Some(&after[1..])),
+        _ => BoltHeaderAlgo::Other(rest),
+    };
+    Some((kind, algo))
 }
 
 fn split_two_fields<'a>(s: &'a str, header_name: &str) -> Result<(&'a str, &'a str), ChainError> {
@@ -140,24 +158,28 @@ fn split_two_fields<'a>(s: &'a str, header_name: &str) -> Result<(&'a str, &'a s
 }
 
 fn parse_bolt_header_line(line: &[u8], has_continuation: bool, fmt: ObjectFormat, st: &mut BoltHeaderState) -> Result<(), ChainError> {
-    let (kind, header_name, missing_msg, rest) = if let Some(r) = line.strip_prefix(HEADER_TREE_PREFIX) {
-        st.saw_any_tree = true;
-        (BoltHeaderKind::Tree, "bolt-tree", "missing arguments", r)
-    } else if let Some(r) = line.strip_prefix(HEADER_PARENT_PREFIX) {
-        st.saw_any_non_tree = true;
-        (BoltHeaderKind::Parent, "bolt-parent", "missing digest", r)
-    } else if let Some(r) = line.strip_prefix(HEADER_GITLINK_PREFIX) {
-        st.saw_any_non_tree = true;
-        (BoltHeaderKind::Gitlink, "bolt-gitlink", "missing arguments", r)
-    } else {
+    let Some((kind, algo)) = split_bolt_header(line) else {
         return Ok(());
     };
-
-    let Some(args) = strip_blake3_token(rest) else {
-        if rest == HEADER_ALGO_TOKEN.as_bytes() {
-            return Err(ChainError::malformed(format!("malformed {header_name} blake3 header: {missing_msg}")));
+    let (header_name, missing_msg) = match kind {
+        BoltHeaderKind::Tree => {
+            st.saw_any_tree = true;
+            ("bolt-tree", "missing arguments")
         }
-        return validate_unknown_algo_token(rest, header_name, &mut st.unknown_algos);
+        BoltHeaderKind::Parent => {
+            st.saw_any_non_tree = true;
+            ("bolt-parent", "missing digest")
+        }
+        BoltHeaderKind::Gitlink => {
+            st.saw_any_non_tree = true;
+            ("bolt-gitlink", "missing arguments")
+        }
+    };
+
+    let args = match algo {
+        BoltHeaderAlgo::Blake3(Some(a)) => a,
+        BoltHeaderAlgo::Blake3(None) => return Err(ChainError::malformed(format!("malformed {header_name} blake3 header: {missing_msg}"))),
+        BoltHeaderAlgo::Other(rest) => return validate_unknown_algo_token(rest, header_name, &mut st.unknown_algos),
     };
     if has_continuation {
         return Err(ChainError::malformed(format!("malformed multi-line {header_name} blake3 header")));
@@ -197,33 +219,30 @@ fn parse_bolt_header_line(line: &[u8], has_continuation: bool, fmt: ObjectFormat
 /// Parse a raw commit's `tree`, `parent`, and `bolt-*` headers for `fmt`; on failure, still
 /// finishes collecting any valid unknown companion algorithm tokens alongside the first [`ChainError`].
 pub(super) fn parse_commit_detailed(raw: Vec<u8>, fmt: ObjectFormat) -> Result<ParsedCommitOid, (ChainError, Vec<String>)> {
-    let mut first_err: Option<ChainError> = None;
-    let tree_parents = match parse_commit_tree_and_parents_oid(&raw, fmt) {
-        Ok(tp) => Some(tp),
-        Err(e) => {
-            first_err = Some(ChainError::malformed(e));
-            None
-        }
-    };
+    let tree_parents = parse_commit_tree_and_parents_oid(&raw, fmt);
     let (header_bytes, _) = split_header_body(&raw);
     let mut st = BoltHeaderState::default();
+    let mut first_bolt_err: Option<ChainError> = None;
 
     for b in HeaderBlocks::new(header_bytes) {
         if let Some(line) = b.first
             && let Err(e) = parse_bolt_header_line(line, b.raw.len() != line.len(), fmt, &mut st)
         {
-            record_err(&mut first_err, e);
+            first_bolt_err.get_or_insert(e);
         }
     }
 
     let unknown_algorithms: Vec<String> = st.unknown_algos.into_iter().collect();
-    if let Some(err) = first_err {
+    let (tree, parents) = match tree_parents {
+        Ok(tp) => tp,
+        Err(e) => return Err((ChainError::malformed(e), unknown_algorithms)),
+    };
+    if let Some(err) = first_bolt_err {
         return Err((err, unknown_algorithms));
     }
     if st.saw_any_non_tree && !st.saw_any_tree {
         return Err((ChainError::malformed("bolt-parent/bolt-gitlink header(s) without bolt-tree header"), unknown_algorithms));
     }
-    let (tree, parents) = tree_parents.expect("valid tree/parents when first_err is None");
 
     let class = match st.tree_claim {
         None if st.parent_claims.is_empty() && st.gitlinks.is_empty() => {

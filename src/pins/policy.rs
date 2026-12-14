@@ -155,32 +155,19 @@ pub fn parse_policy_file(path: &Path, label: &str) -> Result<PolicyLayer, String
         }
 
         let toks: Vec<&str> = line.split_whitespace().collect();
-        match toks[0] {
-            "signed-tag" => {
-                if toks.len() != 2 && toks.len() != 3 {
-                    return Err(format!("{}:{lineno}: expected `signed-tag <owner/repo> [tree|commit]`", path.display()));
-                }
-                validate_remote_spec(toks[1], true).map_err(|e| format!("{}:{lineno}: {e}", path.display()))?;
-                let repo = normalize_repo_key(toks[1]);
-                let scope = if toks.len() == 3 { PinScope::parse(toks[2]).map_err(|e| format!("{}:{lineno}: {e}", path.display()))? } else { PinScope::Tree };
-                if signed_tags.insert(repo.clone(), scope).is_some() {
-                    return Err(format!("{}:{lineno}: duplicate `signed-tag` rule for {repo:?}", path.display()));
-                }
-            }
-            "pin" => {
-                if toks.len() != 2 && toks.len() != 3 {
-                    return Err(format!("{}:{lineno}: expected `pin <owner/repo> [tree|commit]`", path.display()));
-                }
-                validate_remote_spec(toks[1], true).map_err(|e| format!("{}:{lineno}: {e}", path.display()))?;
-                let repo = normalize_repo_key(toks[1]);
-                let scope = if toks.len() == 3 { PinScope::parse(toks[2]).map_err(|e| format!("{}:{lineno}: {e}", path.display()))? } else { PinScope::Tree };
-                if required_pins.insert(repo.clone(), scope).is_some() {
-                    return Err(format!("{}:{lineno}: duplicate `pin` rule for {repo:?}", path.display()));
-                }
-            }
-            other => {
-                return Err(format!("{}:{lineno}: unknown policy directive {:?}", path.display(), sanitize_for_tty(other)));
-            }
+        let (directive, target) = match toks[0] {
+            "signed-tag" => ("signed-tag", &mut signed_tags),
+            "pin" => ("pin", &mut required_pins),
+            other => return Err(format!("{}:{lineno}: unknown policy directive {:?}", path.display(), sanitize_for_tty(other))),
+        };
+        if toks.len() != 2 && toks.len() != 3 {
+            return Err(format!("{}:{lineno}: expected `{directive} <owner/repo> [tree|commit]`", path.display()));
+        }
+        validate_remote_spec(toks[1], true).map_err(|e| format!("{}:{lineno}: {e}", path.display()))?;
+        let repo = normalize_repo_key(toks[1]);
+        let scope = if toks.len() == 3 { PinScope::parse(toks[2]).map_err(|e| format!("{}:{lineno}: {e}", path.display()))? } else { PinScope::Tree };
+        if target.insert(repo.clone(), scope).is_some() {
+            return Err(format!("{}:{lineno}: duplicate `{directive}` rule for {repo:?}", path.display()));
         }
     }
 
@@ -212,17 +199,13 @@ pub fn parse_lockfile(path: &Path) -> Result<BTreeMap<(String, GitOid), LockEntr
         validate_remote_spec(cols[0], true).map_err(|e| format!("{}:{lineno}: {e}", path.display()))?;
         let repo = normalize_repo_key(cols[0]);
         let oid = GitOid::from_hex_auto(cols[1]).map_err(|e| format!("{}:{lineno}: {e}", path.display()))?;
-        let (scope, hex) = if let Some(h) = cols[2].strip_prefix("tree:blake3:") {
-            (PinScope::Tree, h)
-        } else if let Some(h) = cols[2].strip_prefix("commit:blake3:") {
-            (PinScope::Commit, h)
-        } else {
-            return Err(format!(
+        let (scope, hex) = cols[2].split_once(":blake3:").and_then(|(s, h)| PinScope::parse(s).ok().map(|sc| (sc, h))).ok_or_else(|| {
+            format!(
                 "{}:{lineno}: invalid digest column {:?} (expected `tree:blake3:<64-hex>` or `commit:blake3:<64-hex>`)",
                 path.display(),
                 sanitize_for_tty(cols[2])
-            ));
-        };
+            )
+        })?;
         let digest = decode_lower_hex::<32>(hex).map_err(|e| format!("{}:{lineno}: invalid blake3 digest: {e}", path.display()))?;
         let entry = LockEntry { scope, digest };
         if let Some(&prev) = out.get(&(repo.clone(), oid)) {
@@ -259,53 +242,60 @@ pub fn default_user_policy_path() -> Option<PathBuf> {
 
 // --- Fail-closed GitHub Actions workflow YAML `uses:` scanner (block-scalar & flow-aware) ---
 
-fn strip_yaml_comment_outside_quotes(line: &str) -> &str {
-    let bytes = line.as_bytes();
-    let mut quote: Option<u8> = None;
-    let mut i = 0usize;
+/// Scan a YAML quoted scalar starting at `bytes[start]` (`b'"'` or `b'\''`).
+/// Returns `(end_idx, closed, has_escape)` where `end_idx` is the closing quote
+/// index (or `bytes.len()` if unclosed).
+fn scan_yaml_quoted(bytes: &[u8], start: usize) -> (usize, bool, bool) {
+    let q = bytes[start];
+    let mut i = start + 1;
+    let mut has_escape = false;
     while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if q == b'"' && b == b'\\' {
-                i += 2;
-                continue;
-            }
-            if q == b'\'' && b == b'\'' && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                i += 2;
-                continue;
-            }
-            if b == q {
-                quote = None;
-            }
-        } else if b == b'\'' || b == b'"' {
-            quote = Some(b);
-        } else if b == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
-            return &line[..i];
+        if q == b'"' && bytes[i] == b'\\' {
+            has_escape = true;
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if q == b'\'' && bytes[i] == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == q {
+            return (i, true, has_escape);
         }
         i += 1;
+    }
+    (bytes.len(), false, has_escape)
+}
+
+fn strip_yaml_dash(s: &str) -> &str {
+    s.strip_prefix('-').filter(|r| r.is_empty() || r.starts_with(char::is_whitespace)).map_or(s, str::trim_start)
+}
+
+fn strip_yaml_comment_outside_quotes(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' | b'"' => {
+                let (end, closed, _) = scan_yaml_quoted(bytes, i);
+                if !closed {
+                    break;
+                }
+                i = end + 1;
+            }
+            b'#' if i == 0 || bytes[i - 1].is_ascii_whitespace() => return &line[..i],
+            _ => i += 1,
+        }
     }
     line
 }
 
 fn split_yaml_value(rhs: &str) -> &str {
     let trimmed = rhs.trim_start();
-    if let Some(quote) = trimmed.chars().next().filter(|&c| c == '\'' || c == '"') {
-        let rest = &trimmed[1..];
-        let bytes = rest.as_bytes();
-        let mut i = 0usize;
-        while i < bytes.len() {
-            if quote == '"' && bytes[i] == b'\\' {
-                i += 2;
-                continue;
-            }
-            if quote == '\'' && bytes[i] == b'\'' && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                i += 2;
-                continue;
-            }
-            if bytes[i] == quote as u8 {
-                return &rest[..i];
-            }
-            i += 1;
+    if matches!(trimmed.as_bytes().first(), Some(b'\'' | b'"')) {
+        let (end, closed, _) = scan_yaml_quoted(trimmed.as_bytes(), 0);
+        if closed {
+            return &trimmed[1..end];
         }
     }
     strip_yaml_comment_outside_quotes(trimmed).trim()
@@ -360,52 +350,20 @@ fn contains_flow_uses_key(code: &str) -> bool {
             i += 1;
             continue;
         }
-        if b == b'"' || b == b'\'' {
-            let q = b;
-            let start = i + 1;
-            i += 1;
-            let mut has_escape = false;
-            while i < bytes.len() {
-                if q == b'"' && bytes[i] == b'\\' {
-                    has_escape = true;
-                    i += 2;
-                    continue;
-                }
-                if q == b'\'' && bytes[i] == b'\'' && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == q {
-                    break;
-                }
+        let (tok, is_suspicious_escape) = if b == b'"' || b == b'\'' {
+            let (end, closed, has_escape) = scan_yaml_quoted(bytes, i);
+            let inner = &code[i + 1..end];
+            i = if closed { end + 1 } else { bytes.len() };
+            (inner, b == b'"' && has_escape)
+        } else {
+            let start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() && !matches!(bytes[i], b':' | b',' | b'{' | b'}' | b'[' | b']') {
                 i += 1;
             }
-            let inner = &code[start..i.min(bytes.len())];
-            if i < bytes.len() {
-                i += 1;
-            }
-            let mut j = i;
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            let followed_by_colon = j < bytes.len() && bytes[j] == b':';
-            if expect_key && followed_by_colon && (inner == "uses" || (q == b'"' && has_escape)) {
-                return true;
-            }
-            expect_key = false;
-            continue;
-        }
-        let start = i;
-        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && !matches!(bytes[i], b':' | b',' | b'{' | b'}' | b'[' | b']') {
-            i += 1;
-        }
-        let tok = &code[start..i];
-        let mut j = i;
-        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-            j += 1;
-        }
-        let followed_by_colon = j < bytes.len() && bytes[j] == b':';
-        if expect_key && followed_by_colon && tok == "uses" {
+            (&code[start..i], false)
+        };
+        let followed_by_colon = code[i..].trim_start().starts_with(':');
+        if expect_key && followed_by_colon && (tok == "uses" || is_suspicious_escape) {
             return true;
         }
         expect_key = false;
@@ -416,78 +374,53 @@ fn contains_flow_uses_key(code: &str) -> bool {
 /// Update net flow-collection bracket depth (`{`/`[` vs `}`/`]`) outside quotes on a
 /// comment-stripped line, ignoring `run:` scalar lines.
 fn flow_depth_delta(code: &str) -> isize {
-    let after_dash = code.strip_prefix('-').filter(|r| r.is_empty() || r.starts_with(char::is_whitespace)).map_or(code, str::trim_start);
-    if let Some((k, _)) = after_dash.split_once(':') {
+    if let Some((k, _)) = strip_yaml_dash(code).split_once(':') {
         if k.trim() == "run" {
             return 0;
         }
     }
     let bytes = code.as_bytes();
-    let mut quote: Option<u8> = None;
     let mut delta = 0isize;
     let mut i = 0usize;
     while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if q == b'"' && b == b'\\' {
-                i += 2;
-                continue;
+        match bytes[i] {
+            b'\'' | b'"' => {
+                let (end, closed, _) = scan_yaml_quoted(bytes, i);
+                if !closed {
+                    break;
+                }
+                i = end + 1;
             }
-            if q == b'\'' && b == b'\'' && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                i += 2;
-                continue;
+            b'{' | b'[' => {
+                delta += 1;
+                i += 1;
             }
-            if b == q {
-                quote = None;
+            b'}' | b']' => {
+                delta -= 1;
+                i += 1;
             }
-        } else if b == b'\'' || b == b'"' {
-            quote = Some(b);
-        } else if b == b'{' || b == b'[' {
-            delta += 1;
-        } else if b == b'}' || b == b']' {
-            delta -= 1;
+            _ => i += 1,
         }
-        i += 1;
     }
     delta
 }
 
 fn detect_unsupported_uses_syntax(after_dash: &str, in_flow: bool) -> Option<&'static str> {
-    let starts_quoted_uses =
-        after_dash.strip_prefix("\"uses\"").or_else(|| after_dash.strip_prefix("'uses'")).is_some_and(|rest| rest.trim_start().starts_with(':'));
-    if starts_quoted_uses {
+    if after_dash.strip_prefix("\"uses\"").or_else(|| after_dash.strip_prefix("'uses'")).is_some_and(|rest| rest.trim_start().starts_with(':')) {
         return Some("quoted `uses` key is not supported; use plain `uses: owner/repo@<sha>`");
     }
-    // Escaped double-quoted mapping key (e.g. `"u\x73es": ...`)
     if after_dash.starts_with('"') {
-        let bytes = after_dash.as_bytes();
-        let mut i = 1usize;
-        let mut has_esc = false;
-        while i < bytes.len() {
-            if bytes[i] == b'\\' {
-                has_esc = true;
-                i += 2;
-                continue;
-            }
-            if bytes[i] == b'"' {
-                if has_esc && after_dash[i + 1..].trim_start().starts_with(':') {
-                    return Some("escaped quoted YAML mapping key is not supported; use plain `uses: owner/repo@<sha>`");
-                }
-                break;
-            }
-            i += 1;
+        let (end, closed, has_esc) = scan_yaml_quoted(after_dash.as_bytes(), 0);
+        if closed && has_esc && after_dash[end + 1..].trim_start().starts_with(':') {
+            return Some("escaped quoted YAML mapping key is not supported; use plain `uses: owner/repo@<sha>`");
         }
     }
-    // Explicit YAML mapping key (`? uses`, `? "uses"`, `? 'uses'`)
-    if let Some(rest) = after_dash.strip_prefix('?') {
-        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-            let k = rest.trim();
-            if matches!(k, "uses" | "\"uses\"" | "'uses'") || (k.starts_with('"') && k.contains('\\')) {
-                return Some("explicit YAML `? uses` key is not supported; use plain `uses: owner/repo@<sha>`");
-            }
+    if let Some(rest) = after_dash.strip_prefix('?').filter(|r| r.is_empty() || r.starts_with(char::is_whitespace)) {
+        let k = rest.trim();
+        if matches!(k, "uses" | "\"uses\"" | "'uses'") || (k.starts_with('"') && k.contains('\\')) {
+            return Some("explicit YAML `? uses` key is not supported; use plain `uses: owner/repo@<sha>`");
         }
     }
-    // Anchored or tagged key (`&a uses:`, `!!str uses:`)
     if after_dash.starts_with('&') || after_dash.starts_with('!') {
         if let Some((_, rest)) = after_dash.split_once(char::is_whitespace) {
             let t = rest.trim_start();
@@ -500,16 +433,10 @@ fn detect_unsupported_uses_syntax(after_dash: &str, in_flow: bool) -> Option<&'s
             }
         }
     }
-    // Flow collections (`{ uses: ... }`, `steps: [{ uses: ... }]`, multi-line flow mappings)
     let is_flow_line = in_flow
         || after_dash.starts_with('{')
         || after_dash.starts_with('[')
-        || after_dash.split_once(':').is_some_and(|(k, v)| {
-            k.trim() != "run" && {
-                let vt = v.trim_start();
-                vt.starts_with('{') || vt.starts_with('[')
-            }
-        });
+        || after_dash.split_once(':').is_some_and(|(k, v)| k.trim() != "run" && matches!(v.trim_start().as_bytes().first(), Some(b'{' | b'[')));
     if is_flow_line && contains_flow_uses_key(after_dash) {
         return Some("flow-collection `{ uses: ... }` is not supported; use standard block `uses: owner/repo@<sha>`");
     }
@@ -544,23 +471,13 @@ impl YamlBlockState {
         let code = strip_yaml_comment_outside_quotes(trimmed);
         // Measure the actual mapping-key column so `- name: |` followed by sibling `uses:`
         // at column `indent + 2` exits the block scalar cleanly instead of skipping `uses:`.
-        let (key_indent, after_dash) = if let Some(rest) = code.strip_prefix('-') {
-            if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-                let trimmed_rest = rest.trim_start();
-                let offset = code.len() - trimmed_rest.len();
-                (indent + offset, trimmed_rest)
-            } else {
-                (indent, code)
-            }
-        } else {
-            (indent, code)
-        };
+        let after_dash = strip_yaml_dash(code);
+        let key_indent = indent + (code.len() - after_dash.len());
         if let Some((key, rhs)) = after_dash.split_once(':') {
             if key.trim() == "uses" {
                 return;
             }
-            let r = rhs.trim();
-            if is_yaml_block_scalar_header(r) {
+            if is_yaml_block_scalar_header(rhs.trim()) {
                 self.block_indent = Some(key_indent);
                 return;
             }
@@ -575,11 +492,9 @@ fn parse_workflow_uses_line_with_flow(source: &Path, line_no: usize, line: &str,
     if trimmed.is_empty() || trimmed.starts_with('#') {
         return Ok(None);
     }
-    let code_part = strip_yaml_comment_outside_quotes(trimmed);
-    let after_dash_code = code_part.strip_prefix('-').filter(|r| r.is_empty() || r.starts_with(char::is_whitespace)).map_or(code_part, str::trim_start);
-    let after_dash = trimmed.strip_prefix('-').filter(|r| r.is_empty() || r.starts_with(char::is_whitespace)).map_or(trimmed, str::trim_start);
+    let after_dash = strip_yaml_dash(strip_yaml_comment_outside_quotes(trimmed));
     let Some(rhs) = (!in_flow).then(|| after_dash.strip_prefix("uses").and_then(|s| s.trim_start().strip_prefix(':'))).flatten() else {
-        if let Some(reason) = detect_unsupported_uses_syntax(after_dash_code, in_flow) {
+        if let Some(reason) = detect_unsupported_uses_syntax(after_dash, in_flow) {
             return Err(format!("{}:{line_no}: {reason}", source.display()));
         }
         return Ok(None);

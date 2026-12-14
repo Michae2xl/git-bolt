@@ -221,10 +221,25 @@ pub fn resolve_real_git_with(env_override: &str, avoid_exe: Option<&Path>) -> Re
     let avoid_canon = avoid_exe.map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
     let explicit = env::var(env_override).ok().filter(|s| !s.is_empty()).map(PathBuf::from).into_iter();
     let git_name = format!("git{}", env::consts::EXE_SUFFIX);
-    let on_path = env::var_os("PATH").into_iter().flat_map(|p| env::split_paths(&p).map(|d| d.join(&git_name)).collect::<Vec<_>>());
+    // When invoked as `git bolt ...`, Git prepends `GIT_EXEC_PATH` (`.../libexec/git-core`)
+    // to `PATH`. Prefer user-facing `bin/git` entries ahead of internal `git-core` copies so
+    // `git bolt doctor` recommends `~/.local/bin/git` rather than `~/.local/libexec/git-core/git`.
+    let mut normal_path = Vec::new();
+    let mut git_core_path = Vec::new();
+    if let Some(p) = env::var_os("PATH") {
+        for d in env::split_paths(&p) {
+            let cand = d.join(&git_name);
+            if d.file_name() == Some(OsStr::new("git-core")) {
+                git_core_path.push(cand);
+            } else {
+                normal_path.push(cand);
+            }
+        }
+    }
     let fallbacks = ["/opt/homebrew/bin/git", "/usr/local/bin/git", "/usr/bin/git"].into_iter().map(PathBuf::from);
     explicit
-        .chain(on_path)
+        .chain(normal_path)
+        .chain(git_core_path)
         .chain(fallbacks)
         .filter(|p| is_executable_file(p))
         .map(|p| fs::canonicalize(&p).unwrap_or(p))
@@ -391,10 +406,14 @@ impl GitRepo {
                         continue;
                     }
                     let oid = GitOid::from_hex(s, object_format).map_err(|e| format!("malformed entry in {}: {e}", shallow_file.display()))?;
-                    if let GitOid::Sha1(b) = oid {
-                        shallow.insert(b);
+                    match oid {
+                        GitOid::Sha1(b) => {
+                            shallow.insert(b);
+                        }
+                        GitOid::Sha256(_) => {
+                            shallow_oids.insert(oid);
+                        }
                     }
-                    shallow_oids.insert(oid);
                 }
             }
         }
@@ -500,14 +519,18 @@ impl GitRepo {
         if self.object_format == ObjectFormat::Sha1 { Ok(()) } else { Err(format!("{api} requires a sha1 repository; use {replacement} for sha256")) }
     }
 
+    fn decode_git_line(bytes: Vec<u8>, what: &str) -> Result<String, String> {
+        let raw = String::from_utf8(bytes).map_err(|_| format!("non-UTF-8 {what}"))?;
+        let trimmed = raw.strip_suffix('\n').unwrap_or(&raw);
+        Ok(trimmed.strip_suffix('\r').unwrap_or(trimmed).to_owned())
+    }
+
     /// Resolve `HEAD` as a symbolic ref name (`Some("refs/heads/...")`) or `None` if detached.
     /// Decodes UTF-8 strictly and strips only the trailing Git line terminator (`\r`/`\n`).
     pub(crate) fn head_symref(&self) -> Result<Option<String>, String> {
         let out = self.run_output(["symbolic-ref", "-q", "HEAD"])?;
         match out.status.code() {
-            Some(0) => {
-                Ok(Some(String::from_utf8(out.stdout).map_err(|_| "non-UTF-8 symbolic-ref HEAD".to_string())?.trim_end_matches(['\r', '\n']).to_owned()))
-            }
+            Some(0) => Ok(Some(Self::decode_git_line(out.stdout, "symbolic-ref HEAD")?)),
             Some(1) => Ok(None),
             _ => Err(format!("git symbolic-ref HEAD failed: {}", String::from_utf8_lossy(&out.stderr).trim())),
         }
@@ -520,10 +543,7 @@ impl GitRepo {
     pub fn config_get_checked(&self, key: &str) -> Result<Option<String>, String> {
         let out = self.run_output(["config", "--get", "--", key])?;
         if out.status.success() {
-            let raw = String::from_utf8(out.stdout).map_err(|_| format!("non-UTF-8 git config value for {key}"))?;
-            let val = raw.strip_suffix('\n').unwrap_or(&raw);
-            let val = val.strip_suffix('\r').unwrap_or(val);
-            return Ok(Some(val.to_owned()));
+            return Ok(Some(Self::decode_git_line(out.stdout, &format!("git config value for {key}"))?));
         }
         if out.status.code() == Some(1) {
             return Ok(None);
@@ -556,16 +576,14 @@ impl GitRepo {
         if !out.status.success() {
             return Ok(None);
         }
-        let s = String::from_utf8(out.stdout).map_err(|_| "non-UTF-8 refname".to_string())?;
-        let trimmed = s.strip_suffix('\n').unwrap_or(&s);
-        let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
+        let trimmed = Self::decode_git_line(out.stdout, "refname")?;
         if trimmed.is_empty() {
             return Ok(None);
         }
         if trimmed.contains('\n') {
             return Err(format!("revision {:?} resolved to multiple refs", sanitize_for_tty(rev)));
         }
-        Ok(Some(trimmed.to_owned()))
+        Ok(Some(trimmed))
     }
 
     pub fn for_each_ref_oid(&self, pattern: Option<&str>) -> Result<Vec<(String, GitOid)>, String> {
@@ -686,45 +704,22 @@ impl GitRepo {
         consumer: impl FnOnce(u64, &mut dyn Read) -> Result<T, E>,
     ) -> Result<T, E> {
         let mut proc = self.take_batch().map_err(&map_store)?;
-        let (kind, size) = match proc.send_cmd("contents", oid) {
-            Ok(hdr) => hdr,
-            Err(e) => {
-                self.finish_batch(proc, e.kind == StoreErrorKind::Missing);
-                return Err(map_store(self.annotate_missing(e)));
+        let res: Result<T, (bool, E)> = (|| {
+            let (kind, size) = proc.send_cmd("contents", oid).map_err(|e| (e.kind == StoreErrorKind::Missing, map_store(self.annotate_missing(e))))?;
+            if kind != expected_kind {
+                return Err((false, map_mismatch(kind)));
             }
-        };
-        if kind != expected_kind {
-            self.finish_batch(proc, false);
-            return Err(map_mismatch(kind));
-        }
-        let (out, remaining) = {
-            let stdout = match proc.stdout_mut() {
-                Ok(s) => s,
-                Err(e) => {
-                    self.finish_batch(proc, false);
-                    return Err(map_store(e));
-                }
-            };
+            let stdout = proc.stdout_mut().map_err(|e| (false, map_store(e)))?;
             let mut limited = stdout.take(size);
-            let r = consumer(size, &mut limited);
-            (r, limited.limit())
-        };
-        match out {
-            Ok(val) if remaining == 0 => {
-                let lf = proc.read_trailing_lf();
-                self.finish_batch(proc, lf.is_ok());
-                lf.map_err(&map_store)?;
-                Ok(val)
+            let val = consumer(size, &mut limited).map_err(|e| (false, e))?;
+            if limited.limit() != 0 {
+                return Err((false, map_store(StoreError::failed("cat-file stream left unread bytes"))));
             }
-            Ok(_) => {
-                self.finish_batch(proc, false);
-                Err(map_store(StoreError::failed("cat-file stream left unread bytes")))
-            }
-            Err(e) => {
-                self.finish_batch(proc, false);
-                Err(e)
-            }
-        }
+            proc.read_trailing_lf().map_err(|e| (false, map_store(e)))?;
+            Ok(val)
+        })();
+        self.finish_batch(proc, matches!(&res, Ok(_) | Err((true, _))));
+        res.map_err(|(_, e)| e)
     }
 }
 

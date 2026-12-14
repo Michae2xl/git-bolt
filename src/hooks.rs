@@ -101,46 +101,49 @@ fn supports_native_config_hooks(real_git: &Path) -> bool {
     })
 }
 
+fn configure_hooks(global: bool, active_events: &[&str], enable_notebook: bool) -> Result<(), String> {
+    if !active_events.is_empty() {
+        let real_git = resolve_real_git()?;
+        if !supports_native_config_hooks(&real_git) {
+            return Err("git-bolt enable requires Git 2.56+ native config hooks (`git hook list`); \
+                 on older Git versions use zero-hook `git bolt scan`, `git bolt verify`, or `git bolt fetch`"
+                .into());
+        }
+        let exe = current_exe_str()?;
+        for event in HOOK_EVENTS {
+            if active_events.contains(&event) {
+                run_git_config(global, &["--replace-all", &format!("hook.bolt-{event}.event"), event], &[])?;
+                run_git_config(global, &["--replace-all", &format!("hook.bolt-{event}.command"), &hook_command(&exe, event, global)], &[])?;
+            } else {
+                run_git_config(global, &["--unset-all", &format!("hook.bolt-{event}.event")], &[5])?;
+                run_git_config(global, &["--unset-all", &format!("hook.bolt-{event}.command")], &[5])?;
+            }
+        }
+        if enable_notebook {
+            run_git_config(global, &["--replace-all", "bolt.notebook", "true"], &[])?;
+        }
+    } else {
+        for event in HOOK_EVENTS {
+            run_git_config(global, &["--unset-all", &format!("hook.bolt-{event}.event")], &[5])?;
+            run_git_config(global, &["--unset-all", &format!("hook.bolt-{event}.command")], &[5])?;
+        }
+        run_git_config(global, &["--unset-all", "bolt.notebook"], &[5])?;
+    }
+    Ok(())
+}
+
 /// Install Git 2.56+ native `[hook]` entries for **read-only verification** (v2 default):
 /// installs `hook.bolt-reference-transaction`, enables automatic sharded local Notebook
 /// recording (`bolt.notebook = true`), and removes any commit-rewriting hooks
 /// (`post-commit`, `post-merge`, `post-rewrite`) in that scope so commits are never mutated.
 pub fn enable_bolt_read_only(global: bool) -> Result<(), String> {
-    let real_git = resolve_real_git()?;
-    if !supports_native_config_hooks(&real_git) {
-        return Err("git-bolt enable requires Git 2.56+ native config hooks (`git hook list`); \
-             on older Git versions use zero-hook `git bolt scan`, `git bolt verify`, or `git bolt fetch`"
-            .into());
-    }
-    let exe = current_exe_str()?;
-    for event in ["post-commit", "post-merge", "post-rewrite"] {
-        run_git_config(global, &["--unset-all", &format!("hook.bolt-{event}.event")], &[5])?;
-        run_git_config(global, &["--unset-all", &format!("hook.bolt-{event}.command")], &[5])?;
-    }
-    let event = "reference-transaction";
-    run_git_config(global, &["--replace-all", &format!("hook.bolt-{event}.event"), event], &[])?;
-    run_git_config(global, &["--replace-all", &format!("hook.bolt-{event}.command"), &hook_command(&exe, event, global)], &[])?;
-    run_git_config(global, &["--replace-all", "bolt.notebook", "true"], &[])?;
-    Ok(())
+    configure_hooks(global, &["reference-transaction"], true)
 }
 
 /// Install all four Git 2.56+ native `[hook]` entries (`hook.bolt-*`; leaves `core.hooksPath`
 /// untouched) for advanced per-commit header stamping (`--stamp-commits`).
 pub fn enable_bolt(global: bool) -> Result<(), String> {
-    let real_git = resolve_real_git()?;
-    if !supports_native_config_hooks(&real_git) {
-        return Err("git-bolt enable requires Git 2.56+ native config hooks (`git hook list`); \
-             upgrade Git or wire the four hooks (`__hook-post-commit`, `__hook-post-merge`, \
-             `__hook-post-rewrite`, `__hook-reference-transaction`) in your hook runner"
-            .into());
-    }
-    let exe = current_exe_str()?;
-    for event in HOOK_EVENTS {
-        run_git_config(global, &["--replace-all", &format!("hook.bolt-{event}.event"), event], &[])?;
-        run_git_config(global, &["--replace-all", &format!("hook.bolt-{event}.command"), &hook_command(&exe, event, global)], &[])?;
-    }
-    run_git_config(global, &["--replace-all", "bolt.notebook", "true"], &[])?;
-    Ok(())
+    configure_hooks(global, &HOOK_EVENTS, true)
 }
 
 /// POSIX `sh` snippet stored in `hook.bolt-<event>.command`. Git appends `"$@"` to it, so the final `exec`
@@ -162,12 +165,7 @@ fn hook_command(exe: &str, event: &str, global: bool) -> String {
 
 /// Remove the four `hook.bolt-*` config entries and `bolt.notebook`.
 pub fn disable_bolt(global: bool) -> Result<(), String> {
-    for event in HOOK_EVENTS {
-        run_git_config(global, &["--unset-all", &format!("hook.bolt-{event}.event")], &[5])?;
-        run_git_config(global, &["--unset-all", &format!("hook.bolt-{event}.command")], &[5])?;
-    }
-    run_git_config(global, &["--unset-all", "bolt.notebook"], &[5])?;
-    Ok(())
+    configure_hooks(global, &[], false)
 }
 
 /// Set the missing-header policy (`ignore` | `warn` | `error`) via `bolt.missing`.
@@ -189,17 +187,24 @@ pub fn read_bounded_stdin(limit: usize) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
-fn load_resign_enabled(repo: &GitRepo) -> Result<bool, String> {
-    let out = repo.run_output(["config", "--type=bool", "--get", "--", "bolt.resign"])?;
+fn parse_git_bool_output(key: &str, out: &std::process::Output) -> Result<Option<bool>, String> {
     match out.status.code() {
-        Some(1) => Ok(true),
+        Some(1) => Ok(None),
         Some(0) => match String::from_utf8_lossy(&out.stdout).trim() {
-            "true" => Ok(true),
-            "false" => Ok(false),
-            other => Err(format!("invalid bolt.resign value {other:?} (expected true or false)")),
+            "true" => Ok(Some(true)),
+            "false" => Ok(Some(false)),
+            other => Err(format!("invalid {key} value {:?} (expected true or false)", sanitize_for_tty(other))),
         },
-        _ => Err(format!("invalid bolt.resign value: {}", String::from_utf8_lossy(&out.stderr).trim())),
+        _ => Err(format!("invalid {key} value: {}", sanitize_for_tty(String::from_utf8_lossy(&out.stderr).trim()))),
     }
+}
+
+fn repo_config_bool(repo: &GitRepo, key: &str, default: bool) -> Result<bool, String> {
+    Ok(parse_git_bool_output(key, &repo.run_output(["config", "--type=bool", "--get", "--", key])?)?.unwrap_or(default))
+}
+
+fn load_resign_enabled(repo: &GitRepo) -> Result<bool, String> {
+    repo_config_bool(repo, "bolt.resign", true)
 }
 
 fn hook_disabled() -> bool {
@@ -363,14 +368,7 @@ fn bolt_notebook_enabled(repo: &GitRepo) -> Result<bool, String> {
     if env::var_os("GIT_BOLT_NO_NOTEBOOK").is_some_and(|v| v == "1") {
         return Ok(false);
     }
-    let out = repo.run_output(["config", "--type=bool", "--get", "--", "bolt.notebook"])?;
-    if out.status.success() {
-        return Ok(String::from_utf8_lossy(&out.stdout).trim() == "true");
-    }
-    if out.status.code() == Some(1) {
-        return Ok(false);
-    }
-    Err(format!("invalid boolean value for bolt.notebook: {}", sanitize_for_tty(String::from_utf8_lossy(&out.stderr).trim())))
+    repo_config_bool(repo, "bolt.notebook", false)
 }
 
 /// Read and strictly validate `bolt.missing` (`ignore` | `warn` | `error`, default `ignore`).
@@ -398,6 +396,41 @@ fn is_local_operational_ref(is_bare: bool, refname: &str) -> bool {
         || refname.starts_with("refs/jj/")
 }
 
+pub(crate) fn verify_ref_commit_in_session(
+    repo: &mut GitRepo,
+    ctx: &ContextKeys,
+    safe_ref: &str,
+    commit_oid: &GitOid,
+    pin: Option<&B3Digest>,
+    compute_plain_digest: bool,
+    session: &mut VerifySession,
+) -> Result<VerifyReportOid, String> {
+    let report =
+        verify_commit_chain_in_session_oid(repo, ctx, commit_oid, pin, compute_plain_digest, session).map_err(|e| format!("ref {safe_ref}: {}", e.message))?;
+    if let Some(msg) = report.status.failure_message() {
+        return Err(format!("ref {safe_ref}: {msg}"));
+    }
+    if let Some(expected) = pin
+        && report.digest != Some(*expected)
+    {
+        return Err(format!("ref {safe_ref}: COLLISION / DIGEST MISMATCH (pinned {} could not be verified)", to_hex(expected)));
+    }
+    Ok(report)
+}
+
+pub(crate) fn hash_standalone_object(repo: &mut GitRepo, ctx: &ContextKeys, kind: ObjKind, oid: &GitOid, cache: &mut DigestCache) -> Result<(), String> {
+    match kind {
+        ObjKind::Tree => {
+            let _ = compute_tree_digest_oid(repo, ctx, oid, &BTreeMap::new(), cache).map_err(|e| e.message)?;
+        }
+        ObjKind::Blob => {
+            let _ = hash_blob_streaming_oid(repo, ctx, oid, cache).map_err(|e| e.message)?;
+        }
+        ObjKind::Commit | ObjKind::Tag => {}
+    }
+    Ok(())
+}
+
 fn verify_single_ref_inner(
     repo: &mut GitRepo,
     ctx: &ContextKeys,
@@ -406,7 +439,8 @@ fn verify_single_ref_inner(
     missing_policy: MissingPolicy,
     compute_plain_digest: bool,
     session: &mut VerifySession,
-) -> Result<Option<(bool, GitOid, Option<B3Digest>)>, String> {
+) -> Result<Option<bool>, String> {
+    let safe_ref = sanitize_for_tty(refname);
     let mut b3_pin: Option<B3Digest> = extract_blake3_pin_from_refname(refname)?;
     let mut tree_pin: Option<B3Digest> = None;
     let is_local_ref = is_local_operational_ref(repo.is_bare, refname);
@@ -419,20 +453,11 @@ fn verify_single_ref_inner(
             let parsed = crate::anchor::parse_anchor_tag_object(&raw_tag)?;
             let has_anchor = parsed.tree_digest.is_some() || parsed.commit_digest.is_some();
             if has_anchor && parsed.inner_name != bare_tag {
-                return Err(format!(
-                    "ref {}: tag rename mismatch (signed tag header names {:?})",
-                    sanitize_for_tty(refname),
-                    sanitize_for_tty(&parsed.inner_name)
-                ));
+                return Err(format!("ref {safe_ref}: tag rename mismatch (signed tag header names {:?})", sanitize_for_tty(&parsed.inner_name)));
             }
             tree_pin = parsed.tree_digest;
             b3_pin = agree(b3_pin, parsed.commit_digest, |a, b| {
-                format!(
-                    "ref {}: COLLISION / DIGEST MISMATCH: conflicting +blake3- name ({}) vs Bolt-Commit body ({})",
-                    sanitize_for_tty(refname),
-                    to_hex(a),
-                    to_hex(b)
-                )
+                format!("ref {safe_ref}: COLLISION / DIGEST MISMATCH: conflicting +blake3- name ({}) vs Bolt-Commit body ({})", to_hex(a), to_hex(b))
             })?;
         }
     }
@@ -441,37 +466,23 @@ fn verify_single_ref_inner(
         Ok(c) => c,
         Err(e) if e.kind == ChainErrorKind::NotACommit => {
             if b3_pin.is_some() || tree_pin.is_some() {
-                return Err(format!("ref {} pins a BLAKE3 commit digest but {}", sanitize_for_tty(refname), e.message));
+                return Err(format!("ref {safe_ref} pins a BLAKE3 commit digest but {}", e.message));
             }
             return Ok(None);
         }
-        Err(e) => return Err(format!("ref {}: {}", sanitize_for_tty(refname), e.message)),
+        Err(e) => return Err(format!("ref {safe_ref}: {}", e.message)),
     };
 
     if let Some(exp_tree) = tree_pin {
-        let actual_tree = compute_commit_tree_digest_oid(repo, ctx, &commit_oid).map_err(|e| format!("ref {}: {}", sanitize_for_tty(refname), e.message))?;
+        let actual_tree = compute_commit_tree_digest_oid(repo, ctx, &commit_oid).map_err(|e| format!("ref {safe_ref}: {}", e.message))?;
         if actual_tree != exp_tree {
-            return Err(format!(
-                "ref {}: COLLISION / DIGEST MISMATCH on Bolt-Tree (expected {}, got {})",
-                sanitize_for_tty(refname),
-                to_hex(&exp_tree),
-                to_hex(&actual_tree)
-            ));
+            return Err(format!("ref {safe_ref}: COLLISION / DIGEST MISMATCH on Bolt-Tree (expected {}, got {})", to_hex(&exp_tree), to_hex(&actual_tree)));
         }
     }
 
     // Always verify reachable carrying ancestors even when a local ref's tip is plain
     // under `bolt.missing=ignore`. Previously verified ancestors stay O(1) via DiskCache.
-    let report = verify_commit_chain_in_session_oid(repo, ctx, &commit_oid, b3_pin.as_ref(), compute_plain_digest, session)
-        .map_err(|e| format!("ref {}: {}", sanitize_for_tty(refname), e.message))?;
-    if let Some(msg) = report.status.failure_message() {
-        return Err(format!("ref {}: {msg}", sanitize_for_tty(refname)));
-    }
-    if let Some(pin) = b3_pin {
-        if report.digest != Some(pin) {
-            return Err(format!("ref {}: COLLISION / DIGEST MISMATCH (pinned {} could not be verified)", sanitize_for_tty(refname), to_hex(&pin)));
-        }
-    }
+    let report = verify_ref_commit_in_session(repo, ctx, &safe_ref, &commit_oid, b3_pin.as_ref(), compute_plain_digest, session)?;
 
     if !report.tip_carries_lines
         && !is_local_ref
@@ -479,7 +490,7 @@ fn verify_single_ref_inner(
     {
         eprintln!("git-bolt: warning: {warning}");
     }
-    Ok(Some((report.tip_carries_lines, commit_oid, report.digest)))
+    Ok(Some(report.tip_carries_lines))
 }
 
 /// Verify a single ref pointing to `new_oid`, enforcing optional `+blake3-` / `Bolt-Tree:` /
@@ -494,7 +505,7 @@ pub fn verify_single_ref(
     _skip_local_when_ignore: bool,
     session: &mut VerifySession,
 ) -> Result<Option<bool>, String> {
-    Ok(verify_single_ref_inner(repo, ctx, refname, new_oid, missing_policy, false, session)?.map(|(c, _, _)| c))
+    verify_single_ref_inner(repo, ctx, refname, new_oid, missing_policy, false, session)
 }
 
 fn verify_ref_batch_oid(repo: &mut GitRepo, updates: &[RefUpdateOid]) -> Result<(), String> {
@@ -506,7 +517,6 @@ fn verify_ref_batch_oid(repo: &mut GitRepo, updates: &[RefUpdateOid]) -> Result<
     let record_notebook = bolt_notebook_enabled(repo)?;
     let mut session = VerifySession::new_with_disk_cache(true);
     let mut standalone_cache = DigestCache::memory_only();
-    let mut observed: BTreeMap<(ObjKind, GitOid), B3Digest> = BTreeMap::new();
 
     for u in updates {
         if u.old_target == u.target {
@@ -524,21 +534,8 @@ fn verify_ref_batch_oid(repo: &mut GitRepo, updates: &[RefUpdateOid]) -> Result<
         };
         let res = verify_single_ref_inner(repo, &ctx, &u.refname, &new_oid, missing_policy, record_notebook, &mut session)?;
         if res.is_none() && record_notebook {
-            // Also hash direct non-commit blob/tree refs into the Notebook so collisions on
-            // blob/tree tags are caught on `git fetch` too.
             if let Ok((kind, _)) = repo.object_info_oid(&new_oid) {
-                match kind {
-                    ObjKind::Tree => {
-                        let empty_gl = BTreeMap::new();
-                        let _ = compute_tree_digest_oid(repo, &ctx, &new_oid, &empty_gl, &mut standalone_cache)
-                            .map_err(|e| format!("ref {}: {}", sanitize_for_tty(&u.refname), e.message))?;
-                    }
-                    ObjKind::Blob => {
-                        let _ = hash_blob_streaming_oid(repo, &ctx, &new_oid, &mut standalone_cache)
-                            .map_err(|e| format!("ref {}: {}", sanitize_for_tty(&u.refname), e.message))?;
-                    }
-                    ObjKind::Commit | ObjKind::Tag => {}
-                }
+                hash_standalone_object(repo, &ctx, kind, &new_oid, &mut standalone_cache).map_err(|e| format!("ref {}: {e}", sanitize_for_tty(&u.refname)))?;
             }
         }
     }
@@ -546,28 +543,11 @@ fn verify_ref_batch_oid(repo: &mut GitRepo, updates: &[RefUpdateOid]) -> Result<
     if record_notebook {
         // Record & collision-check EVERY commit, tree, and blob computed during this transaction
         // (not just the tip commit!) BEFORE persisting DiskCache or allowing refs to move.
-        for (kind, oid, dig) in session.iter_session_digests().chain(standalone_cache.iter_computed_digests()) {
-            if kind == ObjKind::Tag {
-                continue;
-            }
-            if let Some(&prev) = observed.get(&(kind, oid)) {
-                if prev != dig {
-                    return Err(format!(
-                        "COLLISION DETECTED: {} {} has conflicting BLAKE3 digests ({} vs {})",
-                        kind.as_str(),
-                        oid.to_hex(),
-                        to_hex(&prev),
-                        to_hex(&dig)
-                    ));
-                }
-            } else {
-                observed.insert((kind, oid), dig);
-            }
-        }
-        if !observed.is_empty() {
+        let obs: Vec<(ObjKind, GitOid, B3Digest)> =
+            session.iter_session_digests().chain(standalone_cache.iter_computed_digests()).filter(|(k, _, _)| *k != ObjKind::Tag).collect();
+        if !obs.is_empty() {
             let nb_path = Notebook::default_path()?;
-            let obs_vec: Vec<(ObjKind, GitOid, B3Digest)> = observed.into_iter().map(|((k, o), d)| (k, o, d)).collect();
-            let _ = Notebook::merge_and_save_locked(&nb_path, &obs_vec, false)?;
+            let _ = Notebook::merge_and_save_locked(&nb_path, &obs, false)?;
         }
     }
 
@@ -1205,25 +1185,22 @@ pub fn doctor_report() -> DoctorReport {
         _ => lines.push("PASS policy: bolt.missing = ignore (default)".into()),
     }
 
-    let resign_out = scrubbed_git_cmd(&real_git, None).args(["config", "--type=bool", "--get", "--", "bolt.resign"]).output();
-    match resign_out {
-        Ok(o) if o.status.success() => {
-            lines.push(format!("PASS policy: bolt.resign = {}", String::from_utf8_lossy(&o.stdout).trim()));
-        }
-        Ok(o) if o.status.code() == Some(1) => {
-            lines.push("PASS policy: bolt.resign = true (default)".into());
-        }
-        Ok(o) => {
-            ok = false;
-            lines.push(format!("FAIL policy: invalid bolt.resign ({})", String::from_utf8_lossy(&o.stderr).trim()));
-        }
+    match scrubbed_git_cmd(&real_git, None).args(["config", "--type=bool", "--get", "--", "bolt.resign"]).output() {
+        Ok(o) => match parse_git_bool_output("bolt.resign", &o) {
+            Ok(Some(b)) => lines.push(format!("PASS policy: bolt.resign = {b}")),
+            Ok(None) => lines.push("PASS policy: bolt.resign = true (default)".into()),
+            Err(e) => {
+                ok = false;
+                lines.push(format!("FAIL policy: {e}"));
+            }
+        },
         Err(e) => lines.push(format!("WARN policy: could not read bolt.resign ({e})")),
     }
 
     // Repository-specific checks (only when run inside a Git repository).
     if let Ok(mut repo) = GitRepo::open(None) {
         let fmt = repo.object_format.as_str();
-        let shallow = repo.common_dir.join("shallow").exists() || repo.git_dir.join("shallow").exists();
+        let shallow = repo.has_shallow_grafts();
         lines.push(format!("PASS repo: objectFormat={fmt}, shallow={shallow}"));
         if shallow {
             lines.push("WARN repo: shallow clone cannot verify plain ancestry past `.git/shallow`".into());
@@ -1233,17 +1210,12 @@ pub fn doctor_report() -> DoctorReport {
                 lines.push("WARN repo: partial clone (`partialclonefilter`) is incompatible with git-bolt".into());
             }
         }
-        if let Ok(oid) = repo.rev_parse_oid("HEAD") {
-            if let Ok(commit_oid) = peel_to_commit_oid(&mut repo, &oid) {
-                if let Ok((ObjKind::Commit, raw)) = repo.read_object_oid(&commit_oid) {
-                    if let Ok(parsed) = parse_commit_oid(raw, repo.object_format) {
-                        if matches!(parsed.class, CommitClassOid::Carrying { .. }) {
-                            lines.push(format!("PASS head: {} carries BLAKE3 headers", &commit_oid.to_hex()[..7]));
-                        } else {
-                            lines.push(format!("INFO head: {} is plain (no BLAKE3 headers yet)", &commit_oid.to_hex()[..7]));
-                        }
-                    }
-                }
+        if let HeadState::Commit { oid, carrying } = inspect_head_state(&mut repo) {
+            let short = &oid.to_hex()[..7];
+            if carrying {
+                lines.push(format!("PASS head: {short} carries BLAKE3 headers"));
+            } else {
+                lines.push(format!("INFO head: {short} is plain (no BLAKE3 headers yet)"));
             }
         }
     } else {
@@ -1253,16 +1225,55 @@ pub fn doctor_report() -> DoctorReport {
     DoctorReport { lines, ok }
 }
 
+enum HeadState {
+    Unborn,
+    Unavailable,
+    Commit { oid: GitOid, carrying: bool },
+    Invalid(String),
+}
+
+fn inspect_head_state(repo: &mut GitRepo) -> HeadState {
+    let head_oid = match repo.rev_parse_oid("HEAD") {
+        Ok(o) => o,
+        Err(_) => {
+            return if repo.head_symref().ok().flatten().is_some() { HeadState::Unborn } else { HeadState::Unavailable };
+        }
+    };
+    let commit_oid = match peel_to_commit_oid(repo, &head_oid) {
+        Ok(c) => c,
+        Err(e) => return HeadState::Invalid(e.message),
+    };
+    match repo.read_object_oid(&commit_oid) {
+        Ok((ObjKind::Commit, raw)) => match parse_commit_oid(raw, repo.object_format) {
+            Ok(p) => HeadState::Commit { oid: commit_oid, carrying: matches!(p.class, CommitClassOid::Carrying { .. }) },
+            Err(e) => HeadState::Invalid(format!("{} (unreadable: {})", &commit_oid.to_hex()[..7], e.message)),
+        },
+        Ok((kind, _)) => HeadState::Invalid(format!("{} (expected commit, got {})", &commit_oid.to_hex()[..7], kind.as_str())),
+        Err(e) => HeadState::Invalid(format!("{} (unreadable: {})", &commit_oid.to_hex()[..7], e.message)),
+    }
+}
+
+fn format_optional_file<T>(path: &Path, parse: impl FnOnce(&Path) -> Result<T, String>, fmt_ok: impl FnOnce(T) -> String) -> String {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => "none".to_owned(),
+        Err(e) => format!("{} (invalid: {e})", path.display()),
+        Ok(_) => match parse(path) {
+            Ok(v) => format!("{} ({})", path.display(), fmt_ok(v)),
+            Err(e) => format!("{} (invalid: {e})", path.display()),
+        },
+    }
+}
+
 /// Concise 5-line status summary for `git bolt status`.
 pub fn status_report() -> Result<String, String> {
     let real_git = resolve_real_git()?;
-    let mut configured: Vec<&str> = Vec::new();
-    for event in HOOK_EVENTS {
-        let key = format!("hook.bolt-{event}.command");
-        if scrubbed_git_cmd(&real_git, None).args(["config", "--get", &key]).output().is_ok_and(|o| o.status.success()) {
-            configured.push(event);
-        }
-    }
+    let configured: Vec<&str> = HOOK_EVENTS
+        .iter()
+        .copied()
+        .filter(|event| {
+            scrubbed_git_cmd(&real_git, None).args(["config", "--get", &format!("hook.bolt-{event}.command")]).output().is_ok_and(|o| o.status.success())
+        })
+        .collect();
     let hooks_line = if configured.is_empty() {
         "none (zero-hook mode; run `git bolt enable` for automatic fetch verification)".to_owned()
     } else if configured == ["reference-transaction"] {
@@ -1281,60 +1292,32 @@ pub fn status_report() -> Result<String, String> {
 
     let mut opened_repo = GitRepo::open(None).ok();
     let root = opened_repo.as_ref().and_then(|r| r.work_tree()).unwrap_or_else(|| Path::new(".").to_path_buf());
-    let policy_path = root.join(crate::pins::DEFAULT_POLICY_REL);
-    let policy_line = match fs::symlink_metadata(&policy_path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "none".to_owned(),
-        Err(e) => format!("{} (invalid: {e})", policy_path.display()),
-        Ok(_) => match crate::pins::parse_policy_file(&policy_path, "repo") {
-            Ok(p) => format!(
-                "{} ({} signed-tag, {} pin; unlisted={})",
-                policy_path.display(),
+    let policy_line = format_optional_file(
+        &root.join(crate::pins::DEFAULT_POLICY_REL),
+        |p| crate::pins::parse_policy_file(p, "repo"),
+        |p| {
+            format!(
+                "{} signed-tag, {} pin; unlisted={}",
                 p.signed_tags.len(),
                 p.required_pins.len(),
                 match p.unlisted {
                     crate::pins::UnlistedPolicy::Error => "error",
                     crate::pins::UnlistedPolicy::Ignore => "ignore",
                 }
-            ),
-            Err(e) => format!("{} (invalid: {e})", policy_path.display()),
+            )
         },
-    };
-
-    let lock_path = root.join(crate::pins::DEFAULT_LOCKFILE_REL);
-    let lock_line = match fs::symlink_metadata(&lock_path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "none".to_owned(),
-        Err(e) => format!("{} (invalid: {e})", lock_path.display()),
-        Ok(_) => match crate::pins::parse_lockfile(&lock_path) {
-            Ok(m) => format!("{} ({} entries)", lock_path.display(), m.len()),
-            Err(e) => format!("{} (invalid: {e})", lock_path.display()),
-        },
-    };
+    );
+    let lock_line = format_optional_file(&root.join(crate::pins::DEFAULT_LOCKFILE_REL), crate::pins::parse_lockfile, |m| format!("{} entries", m.len()));
 
     let repo_line = if let Some(ref mut repo) = opened_repo {
         let fmt = repo.object_format.as_str();
-        let head_desc = match repo.run_output(["rev-parse", "--verify", "--quiet", "HEAD"]) {
-            Ok(o) if !o.status.success() => {
-                if repo.run_output(["symbolic-ref", "--quiet", "HEAD"]).is_ok_and(|s| s.status.success()) {
-                    "unborn HEAD".to_owned()
-                } else {
-                    "HEAD unavailable".to_owned()
-                }
+        let head_desc = match inspect_head_state(repo) {
+            HeadState::Unborn => "unborn HEAD".to_owned(),
+            HeadState::Unavailable => "HEAD unavailable".to_owned(),
+            HeadState::Commit { oid, carrying } => {
+                format!("HEAD {} ({})", &oid.to_hex()[..7], if carrying { "carrying" } else { "plain" })
             }
-            Ok(_) => match repo.rev_parse_oid("HEAD").and_then(|o| peel_to_commit_oid(repo, &o).map_err(|e| e.message)) {
-                Ok(c) => match repo
-                    .read_object_oid(&c)
-                    .map_err(|e| format!("{e:?}"))
-                    .and_then(|(_, raw)| parse_commit_oid(raw, repo.object_format).map_err(|e| e.message))
-                {
-                    Ok(p) => {
-                        let kind = if matches!(p.class, CommitClassOid::Carrying { .. }) { "carrying" } else { "plain" };
-                        format!("HEAD {} ({kind})", &c.to_hex()[..7])
-                    }
-                    Err(e) => format!("HEAD {} (unreadable: {e})", &c.to_hex()[..7]),
-                },
-                Err(e) => format!("HEAD invalid ({e})"),
-            },
-            Err(e) => format!("HEAD error ({e})"),
+            HeadState::Invalid(e) => format!("HEAD invalid ({e})"),
         };
         format!("{fmt}, {head_desc}")
     } else {

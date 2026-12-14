@@ -488,3 +488,65 @@ fn p3_p4_continuation_headers_companion_preservation_uppercase_loose_and_tty_san
     let nasty = "a\u{061C}b\u{200B}c\u{2028}d\u{2029}e\u{FEFF}f";
     assert_eq!(sanitize_for_tty(nasty), "a?b?c?d?e?f");
 }
+
+#[test]
+fn ux_polish_doctor_prefers_bin_git_over_git_core_and_tag_errors_preserve_readability() {
+    let dir = temp_dir("ux-polish");
+    let home = dir.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let repo = dir.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    git_ok(&repo, &home, &["init", "--quiet", "-b", "main"]);
+    fs::write(repo.join("a.txt"), "hello\n").unwrap();
+    git_ok(&repo, &home, &["add", "."]);
+    git_ok(&repo, &home, &["commit", "--quiet", "-m", "init"]);
+
+    // 1. When invoked as `git bolt ...`, Git prepends `.../libexec/git-core` to PATH.
+    //    `git bolt doctor` must still prefer user-facing `bin/git` over `libexec/git-core/git`.
+    #[cfg(unix)]
+    {
+        let real_git = resolve_real_git().unwrap();
+        let fake_core = dir.join("libexec/git-core");
+        let fake_bin = dir.join("bin");
+        fs::create_dir_all(&fake_core).unwrap();
+        fs::create_dir_all(&fake_bin).unwrap();
+        // Copy or symlink a distinct file inside `libexec/git-core/git` and `bin/git`.
+        let core_git = fake_core.join("git");
+        let bin_git = fake_bin.join("git");
+        let script = format!("#!/bin/sh\nexec '{}' \"$@\"\n", real_git.display());
+        fs::write(&core_git, &script).unwrap();
+        fs::write(&bin_git, &script).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&core_git, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&bin_git, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let combined_path = format!("{}:{}:{}", fake_core.display(), fake_bin.display(), std::env::var("PATH").unwrap_or_default());
+        let out = Command::new(env!("CARGO_BIN_EXE_git-bolt"))
+            .current_dir(&repo)
+            .env("HOME", &home)
+            .env("PATH", &combined_path)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["doctor"])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains(&bin_git.file_name().unwrap().to_string_lossy().as_ref()), "stdout={stdout}");
+        assert!(!stdout.contains("libexec/git-core/git"), "doctor must not recommend internal git-core path:\n{stdout}");
+    }
+
+    // 2. Multi-line `git tag -s` signing failure must join lines with ` | ` (no `?` newline garble)
+    //    and include a helpful `--unsigned` hint.
+    let tag_fail = Command::new(env!("CARGO_BIN_EXE_git-bolt"))
+        .current_dir(&repo)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("GNUPGHOME", home.join(".gnupg"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["tag", "v1.0.0"])
+        .output()
+        .unwrap();
+    assert!(!tag_fail.status.success());
+    let stderr = String::from_utf8_lossy(&tag_fail.stderr);
+    assert!(!stderr.contains("??"), "multi-line git stderr must not be garbled with ??: {stderr}");
+    assert!(stderr.contains("--unsigned"), "signed tag failure should mention --unsigned hint: {stderr}");
+}

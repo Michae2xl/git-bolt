@@ -23,7 +23,7 @@ The hook is global and read-only. No commit changes. No signature breaks. Nobody
 git bolt scan
 ```
 
-That records what you have today. From now on, type `git bolt fetch` where you used to type `git fetch`. It runs ordinary `git fetch`, checks what arrived, and puts your refs back where they were if verification fails. No hooks required.
+That records what you have today. From now on, type `git bolt fetch` where you used to type `git fetch`. It runs ordinary `git fetch`, checks what arrived, and puts your refs back where they were if verification fails. No hooks required. Because IDEs and coding agents still call plain `git fetch`, pair `git bolt verify` in CI with periodic local `git bolt scan`.
 
 No Rust toolchain? [GitHub Releases](https://github.com/servil-software-factory/git-bolt/releases) publishes reproducible builds for Linux, macOS, and Windows.
 
@@ -163,7 +163,13 @@ Pass `--full-history` to check `Bolt-Commit` across all actions, or `--personal`
 
 ### When Dependabot opens a pull request
 
-Dependabot's new SHA has no lock entry yet, so `git bolt verify pins` exits `1`. Run `git bolt lock`, review the new line, and commit it.
+Dependabot's new SHA has no lock entry yet, so `git bolt verify pins` exits `1`. Check out the branch, lock the new SHA, review the diff, and push:
+
+```sh
+gh pr checkout <pr> && git bolt lock && git diff .bolt/pins.lock
+```
+
+If the change looks right, commit `.bolt/pins.lock` and push.
 
 Exit `2` is a different matter: a SHA you already locked now has different contents.
 

@@ -13,8 +13,8 @@ CONTROLS = [
     (
         "skip_bolt_tree_compare",
         "src/chain/verify.rs",
-        "if actual_tree != *expected_tree {",
-        "if false && actual_tree != *expected_tree {",
+        "if actual_tree != expected_tree {",
+        "if false && actual_tree != expected_tree {",
     ),
     (
         "skip_bolt_parent_compare",
@@ -53,22 +53,22 @@ CONTROLS = [
         "if false && compute_cache_checksum(body).as_slice() != stored_checksum {",
     ),
     (
-        "skip_ssh_pubkey_match",
+        "skip_signer_identity_match",
         "src/sign.rs",
-        "if orig_pk != new_pk {",
-        "if false && orig_pk != new_pk {",
+        "if orig_id != new_id {",
+        "if false && orig_id != new_id {",
     ),
     (
-        "skip_gpg_like_signer_match",
+        "skip_gpg_like_wire_validate",
         "src/sign.rs",
-        "if orig_fpr != new_fpr {",
-        "if false && orig_fpr != new_fpr {",
+        "validate_openpgp_wire(armor)?;",
+        "let _ = armor;",
     ),
     (
-        "skip_orig_ssh_sig_verify",
+        "skip_orig_sig_verify",
         "src/sign.rs",
-        'verify_ssh_sig(&program, &tmp_dir, "orig", &stripped.unsigned_raw, &stripped.orig_armor)',
-        'Ok::<(), String>(())',
+        'verify_sig_identity(fmt, &program, &tmp_dir, "orig", &stripped.unsigned_raw, &stripped.orig_armor)',
+        'Ok::<Vec<u8>, String>(Vec::new())',
     ),
     (
         "skip_tip_digest_compare",
@@ -121,14 +121,14 @@ CONTROLS = [
     (
         "skip_pin_mismatch_reject",
         "src/pins/mod.rs",
-        "if observed != expected {",
-        "if false && observed != expected {",
+        "if lock_fetch.digest != lock_ent.digest {",
+        "if false && lock_fetch.digest != lock_ent.digest {",
     ),
     (
         "skip_signed_tag_pin_verify",
         "src/pins/mod.rs",
-        "if need_signed_tag && self.verified_tag.is_none() {",
-        "if false && need_signed_tag && self.verified_tag.is_none() {",
+        "if !task.signed_layers.is_empty() {",
+        "if false && !task.signed_layers.is_empty() {",
     ),
 ]
 

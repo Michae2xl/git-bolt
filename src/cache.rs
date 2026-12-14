@@ -288,7 +288,6 @@ impl PackInfo {
 struct ObjectIndex {
     format: ObjectFormat,
     packs: Vec<PackInfo>,
-    pack_by_hash: HashMap<GitOid, u32>,
     loose: HashMap<GitOid, FileFingerprint>,
     /// Wall-clock second at scan start (racy-git smudge boundary for loose files).
     scan_started_sec: i64,
@@ -386,10 +385,6 @@ impl ObjectIndex {
         // Sort ascending by object count so pairwise disjointness probes the smallest packs
         // against the largest packs (microseconds when a small fetch pack joins a large base pack).
         packs.sort_by(|a, b| a.object_count().cmp(&b.object_count()).then_with(|| a.pack_hash.cmp(&b.pack_hash)));
-        let mut pack_by_hash = HashMap::with_capacity(packs.len());
-        for (idx, p) in packs.iter().enumerate() {
-            pack_by_hash.insert(p.pack_hash, u32::try_from(idx).ok()?);
-        }
 
         // 2. Scan loose fanout directories `objects/[0-9a-f]{2}/[0-9a-f]{38|62}`.
         let loose_rest_len = format.hex_len() - 2;
@@ -442,7 +437,7 @@ impl ObjectIndex {
 
         // 3. Prove whole-store disjointness (zero OIDs duplicated across packs or loose+pack).
         let store_is_disjoint = Self::check_disjoint(format, &packs, &loose);
-        Some(Self { format, packs, pack_by_hash, loose, scan_started_sec, store_is_disjoint })
+        Some(Self { format, packs, loose, scan_started_sec, store_is_disjoint })
     }
 
     fn check_disjoint(format: ObjectFormat, packs: &[PackInfo], loose: &HashMap<GitOid, FileFingerprint>) -> bool {
@@ -654,9 +649,10 @@ impl DiskCache {
         let mut dropped_any = false;
         for _ in 0..pack_count {
             let (pack_hash, pack_fp, idx_fp) = (r.oid(fmt)?, FileFingerprint::decode(&mut r)?, FileFingerprint::decode(&mut r)?);
-            let mapped = self.index.pack_by_hash.get(&pack_hash).copied().filter(|&live_idx| {
-                usize::try_from(live_idx).ok().and_then(|i| self.index.packs.get(i)).is_some_and(|live| live.pack_fp == pack_fp && live.idx_fp == idx_fp)
-            });
+            let mapped = (0u32..)
+                .zip(&self.index.packs)
+                .find(|(_, live)| live.pack_hash == pack_hash && live.pack_fp == pack_fp && live.idx_fp == idx_fp)
+                .map(|(idx, _)| idx);
             dropped_any |= mapped.is_none();
             old_to_new.push(mapped);
         }
