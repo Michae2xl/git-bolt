@@ -114,6 +114,15 @@ impl GitOid {
         }
     }
 
+    /// Parse a 40-hex SHA-1 or 64-hex SHA-256 Git OID, rejecting any other length.
+    pub fn from_hex_auto(s: &str) -> Result<Self, String> {
+        match s.len() {
+            40 => decode_lower_hex::<20>(s).map(Self::Sha1),
+            64 => decode_lower_hex::<32>(s).map(Self::Sha256),
+            n => Err(format!("invalid git oid length {n} (expected 40 or 64)")),
+        }
+    }
+
     pub fn from_bytes(bytes: &[u8], fmt: ObjectFormat) -> Result<Self, String> {
         match fmt {
             ObjectFormat::Sha1 => bytes.try_into().map(Self::Sha1).map_err(|_| format!("expected 20-byte sha1 oid, got {} bytes", bytes.len())),

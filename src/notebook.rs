@@ -8,11 +8,11 @@
 
 use crate::canonical::{B3Digest, ContextKeys};
 use crate::chain::{DigestCache, VerifySession, compute_tree_digest_oid, hash_blob_streaming_oid, verify_commit_chain_in_session_oid};
-use crate::git::{GitOid, GitRepo, MAX_METADATA_OBJECT_BYTES, ObjKind, ObjectFormat, parse_tag_target_oid};
+use crate::git::{GitOid, GitRepo, MAX_METADATA_OBJECT_BYTES, ObjKind, parse_tag_target_oid};
 use crate::hex::{decode_lower_hex, to_hex};
 use std::collections::BTreeMap;
 use std::env;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,17 +22,78 @@ const HEADER: &str = "# git-bolt-notebook-v1";
 const MAX_TAG_PEEL_DEPTH: usize = 64;
 static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Create `dir` (and parents) and restrict permissions to `0700` on Unix.
+pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| format!("create dir {}: {e}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+/// Refuse to read or overwrite a symlinked path.
+pub(crate) fn refuse_symlink(path: &Path) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing to read or overwrite symlinked path {}", path.display()));
+        }
+    }
+    Ok(())
+}
+
+/// Atomically write `path` via a unique `create_new` sibling temp file + `sync_all` + rename,
+/// refusing symlink targets. When `private_mode` is true, creates the parent dir as `0700`
+/// and the file as `0600` on Unix.
+pub(crate) fn atomic_write_new_file<F>(path: &Path, private_mode: bool, write_fn: F) -> Result<(), String>
+where
+    F: FnOnce(&mut BufWriter<File>) -> Result<(), String>,
+{
+    refuse_symlink(path)?;
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    if private_mode {
+        ensure_private_dir(parent)?;
+    }
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+    let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.bolt.tmp.{}.{seq}", std::process::id()));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    if private_mode {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(&tmp_path).map_err(|e| format!("open temp file {}: {e}", tmp_path.display()))?;
+    let mut w = BufWriter::new(file);
+    if let Err(e) = write_fn(&mut w) {
+        drop(w);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    let file = w.into_inner().map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("flush temp file {}: {}", tmp_path.display(), e.error())
+    })?;
+    if let Err(e) = file.sync_all() {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("sync temp file {}: {e}", tmp_path.display()));
+    }
+    drop(file);
+    fs::rename(&tmp_path, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("rename {} -> {}: {e}", tmp_path.display(), path.display())
+    })
+}
+
 struct NotebookLock(PathBuf);
 
 impl NotebookLock {
     fn acquire(notebook_path: &Path) -> Result<Self, String> {
         let parent = notebook_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent).map_err(|e| format!("create notebook dir {}: {e}", parent.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-        }
+        ensure_private_dir(parent)?;
         let fname = notebook_path.file_name().and_then(|n| n.to_str()).unwrap_or("notebook.tsv");
         let lock_path = parent.join(format!(".{fname}.lock"));
         for _ in 0..100 {
@@ -62,15 +123,6 @@ impl Drop for NotebookLock {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.0);
     }
-}
-
-fn refuse_symlink(path: &Path) -> Result<(), String> {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err(format!("refusing to read or overwrite symlinked notebook path {}", path.display()));
-        }
-    }
-    Ok(())
 }
 
 /// Outcome of recording a single `(ObjKind, GitOid) -> B3Digest` observation.
@@ -197,11 +249,7 @@ impl Notebook {
                 "commit" => ObjKind::Commit,
                 other => return Err(format!("line {lineno}: unsupported object kind {other:?}")),
             };
-            let oid = match oid_s.len() {
-                40 => GitOid::from_hex(oid_s, ObjectFormat::Sha1).map_err(|e| format!("line {lineno}: invalid sha1 oid: {e}"))?,
-                64 => GitOid::from_hex(oid_s, ObjectFormat::Sha256).map_err(|e| format!("line {lineno}: invalid sha256 oid: {e}"))?,
-                n => return Err(format!("line {lineno}: invalid git oid length {n} (expected 40 or 64)")),
-            };
+            let oid = GitOid::from_hex_auto(oid_s).map_err(|e| format!("line {lineno}: {e}"))?;
             let b3 = decode_lower_hex::<32>(b3_s).map_err(|e| format!("line {lineno}: invalid blake3 digest: {e}"))?;
             if let Err(col) = nb.check_and_record(kind, oid, b3) {
                 return Err(format!("line {lineno}: internal notebook conflict: {col}"));
@@ -223,39 +271,13 @@ impl Notebook {
 
     /// Atomically persist the notebook to `path` (`0600` on Unix), refusing symlinks.
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        refuse_symlink(path)?;
-        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent).map_err(|e| format!("create notebook dir {}: {e}", parent.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-        }
-
-        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("notebook.tsv");
-        let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let file = opts.open(&tmp_path).map_err(|e| format!("open temp notebook {}: {e}", tmp_path.display()))?;
-        let mut w = BufWriter::new(file);
-        writeln!(w, "{HEADER}").map_err(|e| format!("write notebook header: {e}"))?;
-        for (&(kind, oid), b3) in &self.entries {
-            writeln!(w, "{}\t{}\t{}", kind.as_str(), oid.to_hex(), to_hex(b3)).map_err(|e| format!("write notebook entry: {e}"))?;
-        }
-        let file = w.into_inner().map_err(|e| format!("flush notebook buffer: {}", e.error()))?;
-        file.sync_all().map_err(|e| format!("sync notebook {}: {e}", tmp_path.display()))?;
-        drop(file);
-        fs::rename(&tmp_path, path).map_err(|e| {
-            let _ = fs::remove_file(&tmp_path);
-            format!("rename notebook {} -> {}: {e}", tmp_path.display(), path.display())
-        })?;
-        Ok(())
+        atomic_write_new_file(path, true, |w| {
+            writeln!(w, "{HEADER}").map_err(|e| format!("write notebook header: {e}"))?;
+            for (&(kind, oid), b3) in &self.entries {
+                writeln!(w, "{}\t{}\t{}", kind.as_str(), oid.to_hex(), to_hex(b3)).map_err(|e| format!("write notebook entry: {e}"))?;
+            }
+            Ok(())
+        })
     }
 
     /// Verify every entry in `observed` atomically against `self`; on any collision
@@ -344,7 +366,29 @@ fn peel_tag_chain(repo: &mut GitRepo, start: &GitOid) -> Result<(ObjKind, GitOid
     Err(format!("tag chain exceeded depth {MAX_TAG_PEEL_DEPTH}"))
 }
 
-fn collect_repo_digests(repo: &mut GitRepo, allow_shallow: bool) -> Result<(usize, Vec<(ObjKind, GitOid, B3Digest)>), String> {
+struct CollectedDigests {
+    refs_checked: usize,
+    commits: usize,
+    trees: usize,
+    blobs: usize,
+    observed: Vec<(ObjKind, GitOid, B3Digest)>,
+}
+
+impl CollectedDigests {
+    fn into_report(self, added: usize, matched: usize, total_entries: usize) -> ScanReport {
+        ScanReport {
+            refs_checked: self.refs_checked,
+            commits_checked: self.commits,
+            trees_checked: self.trees,
+            blobs_checked: self.blobs,
+            added,
+            matched,
+            total_entries,
+        }
+    }
+}
+
+fn collect_repo_digests(repo: &mut GitRepo, allow_shallow: bool) -> Result<CollectedDigests, String> {
     if !allow_shallow && repo.git_dir.join("shallow").exists() {
         return Err("repository is a shallow clone (pass without --no-shallow or unshallow first)".into());
     }
@@ -394,6 +438,7 @@ fn collect_repo_digests(repo: &mut GitRepo, allow_shallow: bool) -> Result<(usiz
     }
 
     let mut dedup: BTreeMap<(ObjKind, GitOid), B3Digest> = BTreeMap::new();
+    let (mut commits, mut trees, mut blobs) = (0usize, 0usize, 0usize);
     for (kind, oid, dig) in session.into_cache().iter_computed_digests().chain(standalone_cache.iter_computed_digests()) {
         if kind == ObjKind::Tag {
             continue;
@@ -403,24 +448,17 @@ fn collect_repo_digests(repo: &mut GitRepo, allow_shallow: bool) -> Result<(usiz
                 return Err(Collision { kind, oid, recorded: prev, observed: dig }.to_string());
             }
         } else {
+            match kind {
+                ObjKind::Commit => commits += 1,
+                ObjKind::Tree => trees += 1,
+                ObjKind::Blob => blobs += 1,
+                ObjKind::Tag => {}
+            }
             dedup.insert((kind, oid), dig);
         }
     }
     let observed = dedup.into_iter().map(|((k, o), d)| (k, o, d)).collect();
-    Ok((refs_checked, observed))
-}
-
-fn count_kinds(observed: &[(ObjKind, GitOid, B3Digest)]) -> (usize, usize, usize) {
-    let (mut commits, mut trees, mut blobs) = (0usize, 0usize, 0usize);
-    for &(kind, _, _) in observed {
-        match kind {
-            ObjKind::Commit => commits += 1,
-            ObjKind::Tree => trees += 1,
-            ObjKind::Blob => blobs += 1,
-            ObjKind::Tag => {}
-        }
-    }
-    (commits, trees, blobs)
+    Ok(CollectedDigests { refs_checked, commits, trees, blobs, observed })
 }
 
 /// Scan every reachable commit, tree, and blob in `repo` (including `FETCH_HEAD` and
@@ -430,10 +468,9 @@ fn count_kinds(observed: &[(ObjKind, GitOid, B3Digest)]) -> (usize, usize, usize
 /// On any collision, returns `Err` listing all colliding objects and leaves
 /// `notebook` untouched (no conflicting or partial entries are added).
 pub fn scan_repo(repo: &mut GitRepo, notebook: &mut Notebook, allow_shallow: bool) -> Result<ScanReport, String> {
-    let (refs_checked, observed) = collect_repo_digests(repo, allow_shallow)?;
-    let (commits_checked, trees_checked, blobs_checked) = count_kinds(&observed);
-    let (added, matched) = notebook.merge_observations(&observed)?;
-    Ok(ScanReport { refs_checked, commits_checked, trees_checked, blobs_checked, added, matched, total_entries: notebook.len() })
+    let collected = collect_repo_digests(repo, allow_shallow)?;
+    let (added, matched) = notebook.merge_observations(&collected.observed)?;
+    Ok(collected.into_report(added, matched, notebook.len()))
 }
 
 /// Concurrency-safe scan + locked merge-and-persist against `notebook_path`.
@@ -441,10 +478,9 @@ pub fn scan_repo(repo: &mut GitRepo, notebook: &mut Notebook, allow_shallow: boo
 /// concurrent `git bolt watch` / `fetch` / `scan` processes can never lose updates
 /// or miss a collision race.
 pub fn scan_repo_to_path(repo: &mut GitRepo, notebook_path: &Path, allow_shallow: bool, read_only: bool) -> Result<ScanReport, String> {
-    let (refs_checked, observed) = collect_repo_digests(repo, allow_shallow)?;
-    let (commits_checked, trees_checked, blobs_checked) = count_kinds(&observed);
-    let (added, matched, total_entries) = Notebook::merge_and_save_locked(notebook_path, &observed, read_only)?;
-    Ok(ScanReport { refs_checked, commits_checked, trees_checked, blobs_checked, added, matched, total_entries })
+    let collected = collect_repo_digests(repo, allow_shallow)?;
+    let (added, matched, total_entries) = Notebook::merge_and_save_locked(notebook_path, &collected.observed, read_only)?;
+    Ok(collected.into_report(added, matched, total_entries))
 }
 
 #[cfg(test)]

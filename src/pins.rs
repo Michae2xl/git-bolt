@@ -10,9 +10,10 @@ use crate::canonical::{B3Digest, ContextKeys, sanitize_for_tty};
 use crate::chain::{peel_to_commit_oid, verify_commit_chain_oid};
 use crate::git::{GitOid, GitRepo, ObjectFormat, resolve_real_git, scrubbed_git_cmd};
 use crate::hex::{agree, decode_lower_hex, to_hex};
+use crate::notebook::{atomic_write_new_file, ensure_private_dir};
 use std::collections::{BTreeMap, HashMap};
-use std::fs::{self, OpenOptions};
-use std::io::{BufWriter, Write};
+use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -32,12 +33,7 @@ impl TempDirGuard {
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!("git-bolt-pins-{label}-{}-{seq}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).map_err(|e| format!("create temp dir {}: {e}", dir.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
-        }
+        ensure_private_dir(&dir)?;
         Ok(Self(dir))
     }
 
@@ -73,12 +69,12 @@ pub struct PinOptions {
     /// Allow non-HTTPS schemes (`file://`, `http://`, `ssh://`) inside `.bolt.lock`
     /// (default `false` to prevent SSRF / local-file fetches from untrusted PR lockfiles;
     /// operator-supplied `--map` entries always remain allowed).
-    pub allow_unsafe_remotes: bool,
+    pub allow_non_https_remotes: bool,
 }
 
 impl Default for PinOptions {
     fn default() -> Self {
-        Self { github_base: DEFAULT_GITHUB_BASE.to_owned(), remote_map: BTreeMap::new(), allow_unpinned: false, allow_unsafe_remotes: false }
+        Self { github_base: DEFAULT_GITHUB_BASE.to_owned(), remote_map: BTreeMap::new(), allow_unpinned: false, allow_non_https_remotes: false }
     }
 }
 
@@ -96,7 +92,7 @@ pub fn is_valid_repo_segment(seg: &str) -> bool {
     !seg.is_empty() && seg != "." && seg != ".." && !seg.starts_with('-') && seg.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
-fn validate_remote_spec(spec: &str, allow_unsafe_remotes: bool) -> Result<(), String> {
+fn validate_remote_spec(spec: &str, allow_non_https_remotes: bool) -> Result<(), String> {
     if spec.is_empty() || spec.starts_with('-') || spec.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace()) {
         return Err(format!("invalid remote repository specifier {:?}", sanitize_for_tty(spec)));
     }
@@ -104,24 +100,16 @@ fn validate_remote_spec(spec: &str, allow_unsafe_remotes: bool) -> Result<(), St
         return Ok(());
     }
     if spec.starts_with("http://") || spec.starts_with("file://") || spec.starts_with("ssh://") {
-        if allow_unsafe_remotes {
+        if allow_non_https_remotes {
             return Ok(());
         }
-        return Err(format!("refusing non-HTTPS remote specifier {:?} (pass --allow-local-remotes or --map to opt in)", sanitize_for_tty(spec)));
+        return Err(format!("refusing non-HTTPS remote specifier {:?} (pass --allow-non-https-remotes or --map to opt in)", sanitize_for_tty(spec)));
     }
     let parts: Vec<&str> = spec.split('/').collect();
     if parts.len() == 2 && is_valid_repo_segment(parts[0]) && is_valid_repo_segment(parts[1]) {
         return Ok(());
     }
     Err(format!("unsupported remote repository specifier {:?} (expected `owner/repo` or `https://...`)", sanitize_for_tty(spec)))
-}
-
-fn parse_oid_auto(raw: &str) -> Option<GitOid> {
-    match raw.len() {
-        40 => GitOid::from_hex(raw, ObjectFormat::Sha1).ok(),
-        64 => GitOid::from_hex(raw, ObjectFormat::Sha256).ok(),
-        _ => None,
-    }
 }
 
 fn parse_comment_blake3(comment: &str) -> Result<Option<B3Digest>, String> {
@@ -229,7 +217,7 @@ pub fn parse_workflow_uses_line(source: &Path, line_no: usize, line: &str) -> Re
         repo: format!("{owner}/{repo_name}"),
         subpath,
         git_ref: git_ref.to_owned(),
-        git_oid: parse_oid_auto(git_ref),
+        git_oid: GitOid::from_hex_auto(git_ref).ok(),
         expected_blake3,
     }))
 }
@@ -271,8 +259,8 @@ pub fn parse_lockfile(path: &Path) -> Result<Vec<PinSpec>, String> {
             return Err(format!("{}:{lineno}: unexpected extra column", path.display()));
         }
         validate_remote_spec(repo, true).map_err(|e| format!("{}:{lineno}: {e}", path.display()))?;
-        let oid = parse_oid_auto(oid_s)
-            .ok_or_else(|| format!("{}:{lineno}: invalid git commit oid {:?} (expected 40-hex sha1 or 64-hex sha256)", path.display(), oid_s))?;
+        let oid = GitOid::from_hex_auto(oid_s)
+            .map_err(|_| format!("{}:{lineno}: invalid git commit oid {:?} (expected 40-hex sha1 or 64-hex sha256)", path.display(), oid_s))?;
         let b3 = decode_lower_hex::<32>(b3_s).map_err(|e| format!("{}:{lineno}: invalid blake3 digest: {e}", path.display()))?;
         if let Some(&prev) = seen.get(&(repo.to_owned(), oid)) {
             if prev != b3 {
@@ -305,12 +293,21 @@ fn resolve_remote_url(repo: &str, opts: &PinOptions) -> Result<String, String> {
     if let Some(mapped) = opts.remote_map.get(repo) {
         return Ok(mapped.clone());
     }
-    validate_remote_spec(repo, opts.allow_unsafe_remotes)?;
+    validate_remote_spec(repo, opts.allow_non_https_remotes)?;
     if repo.contains("://") {
         return Ok(repo.to_owned());
     }
     let base = opts.github_base.trim_end_matches('/');
     Ok(format!("{base}/{repo}.git"))
+}
+
+fn get_or_fetch_digest(computed: &mut HashMap<(String, GitOid), B3Digest>, url: &str, oid: GitOid) -> Result<B3Digest, String> {
+    if let Some(&d) = computed.get(&(url.to_owned(), oid)) {
+        return Ok(d);
+    }
+    let d = fetch_and_compute_commit_blake3(url, oid)?;
+    computed.insert((url.to_owned(), oid), d);
+    Ok(d)
 }
 
 fn fetch_and_compute_commit_blake3(remote_url: &str, oid: GitOid) -> Result<B3Digest, String> {
@@ -436,14 +433,7 @@ pub fn check_pins(workflow_files: &[PathBuf], lockfile: Option<&Path>, opts: &Pi
     let mut computed: HashMap<(String, GitOid), B3Digest> = HashMap::new();
     let mut verified = 0usize;
     for (idx, url, oid, expected) in to_fetch {
-        let observed = match computed.get(&(url.clone(), oid)) {
-            Some(&d) => d,
-            None => {
-                let d = fetch_and_compute_commit_blake3(&url, oid)?;
-                computed.insert((url.clone(), oid), d);
-                d
-            }
-        };
+        let observed = get_or_fetch_digest(&mut computed, &url, oid)?;
         if observed != expected {
             let pin = &all_pins[idx];
             errors.push(format!(
@@ -511,14 +501,7 @@ pub fn pin_workflow_files(workflow_files: &[PathBuf], write: bool, allow_update:
             };
             total_pins += 1;
             let url = resolve_remote_url(&pin.repo, opts)?;
-            let observed = match computed.get(&(url.clone(), oid)) {
-                Some(&d) => d,
-                None => {
-                    let d = fetch_and_compute_commit_blake3(&url, oid)?;
-                    computed.insert((url.clone(), oid), d);
-                    d
-                }
-            };
+            let observed = get_or_fetch_digest(&mut computed, &url, oid)?;
             let (new_line, changed) =
                 rewrite_uses_line_with_blake3(line, pin.expected_blake3, observed, allow_update).map_err(|e| format!("{}:{lineno}: {e}", wf.display()))?;
             if changed {
@@ -529,29 +512,11 @@ pub fn pin_workflow_files(workflow_files: &[PathBuf], write: bool, allow_update:
         }
 
         if write && file_changed {
-            if let Ok(meta) = fs::symlink_metadata(wf) {
-                if meta.file_type().is_symlink() {
-                    return Err(format!("refusing to overwrite symlinked workflow file {}", wf.display()));
-                }
-            }
             let mut new_content = out_lines.join("\n");
             if had_trailing_nl {
                 new_content.push('\n');
             }
-            let parent = wf.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-            let fname = wf.file_name().and_then(|n| n.to_str()).unwrap_or("workflow.yml");
-            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let tmp = parent.join(format!(".{fname}.bolt.tmp.{}.{seq}", std::process::id()));
-            let file = OpenOptions::new().write(true).create_new(true).open(&tmp).map_err(|e| format!("open temp workflow {}: {e}", tmp.display()))?;
-            let mut w = BufWriter::new(file);
-            w.write_all(new_content.as_bytes()).map_err(|e| format!("write temp workflow {}: {e}", tmp.display()))?;
-            let file = w.into_inner().map_err(|e| format!("flush temp workflow: {}", e.error()))?;
-            file.sync_all().map_err(|e| format!("sync temp workflow {}: {e}", tmp.display()))?;
-            drop(file);
-            fs::rename(&tmp, wf).map_err(|e| {
-                let _ = fs::remove_file(&tmp);
-                format!("rename {} -> {}: {e}", tmp.display(), wf.display())
-            })?;
+            atomic_write_new_file(wf, false, |w| w.write_all(new_content.as_bytes()).map_err(|e| format!("write workflow {}: {e}", wf.display())))?;
         }
     }
 

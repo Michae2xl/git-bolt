@@ -149,17 +149,17 @@ fn check_pins_verifies_bolt_lockfile_for_sha1_and_sha256_remotes() {
 
     // By default `.bolt.lock` rejects non-HTTPS (`file://`) URLs to prevent PR SSRF.
     let refused = bolt(&consumer, &home, &["check-pins"]);
-    assert!(!refused.status.success(), "file:// in .bolt.lock must be refused without --allow-local-remotes");
+    assert!(!refused.status.success(), "file:// in .bolt.lock must be refused without --allow-non-https-remotes");
     assert!(String::from_utf8_lossy(&refused.stderr).contains("refusing non-HTTPS remote specifier"));
 
-    // With explicit `--allow-local-remotes`, both SHA-1 and SHA-256 local lockfile entries verify.
-    let ok = bolt(&consumer, &home, &["check-pins", "--allow-local-remotes"]);
+    // With explicit `--allow-non-https-remotes`, both SHA-1 and SHA-256 local lockfile entries verify.
+    let ok = bolt(&consumer, &home, &["check-pins", "--allow-non-https-remotes"]);
     assert!(ok.status.success(), "lockfile check-pins failed: {}", String::from_utf8_lossy(&ok.stderr));
     assert!(String::from_utf8_lossy(&ok.stdout).contains("2 pin(s) verified"));
 
     // Flip one digest in .bolt.lock -> fails closed!
     fs::write(&lock, format!("{LOCKFILE_HEADER}\n{}\t{sha1}\t{}\n", file_url(&bare1), "f".repeat(64))).unwrap();
-    assert!(!bolt(&consumer, &home, &["check-pins", "--allow-local-remotes"]).status.success());
+    assert!(!bolt(&consumer, &home, &["check-pins", "--allow-non-https-remotes"]).status.success());
 
     // Unsupported YAML evasion forms (`{ uses: ... }`, `"uses": ...`, `uses: |`) must fail closed!
     let wf_dir = consumer.join(".github").join("workflows");

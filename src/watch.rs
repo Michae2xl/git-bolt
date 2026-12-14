@@ -9,7 +9,7 @@
 
 use crate::anchor::verify_all_anchor_tags;
 use crate::git::GitRepo;
-use crate::notebook::{Notebook, scan_repo_to_path};
+use crate::notebook::{Notebook, ensure_private_dir, scan_repo_to_path};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, OpenOptions};
@@ -35,7 +35,7 @@ fn file_stamp(path: &Path) -> Option<(u64, u128)> {
     Some((meta.len(), mtime))
 }
 
-fn walk_refs_stamps(base: &Path, dir: &Path, depth: usize, out: &mut BTreeMap<String, (u64, u128)>) {
+fn walk_refs_stamps(base: &Path, dir: &Path, depth: usize, prefix: &str, out: &mut BTreeMap<String, (u64, u128)>) {
     if depth > MAX_REFS_DEPTH {
         return;
     }
@@ -51,11 +51,11 @@ fn walk_refs_stamps(base: &Path, dir: &Path, depth: usize, out: &mut BTreeMap<St
             continue;
         }
         if meta.file_type().is_dir() {
-            walk_refs_stamps(base, &p, depth + 1, out);
+            walk_refs_stamps(base, &p, depth + 1, prefix, out);
         } else if meta.file_type().is_file() {
-            let rel = p.strip_prefix(base).unwrap_or(&p).to_string_lossy().into_owned();
+            let rel = p.strip_prefix(base).unwrap_or(&p).to_string_lossy();
             let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
-            out.insert(rel, (meta.len(), mtime));
+            out.insert(format!("{prefix}{rel}"), (meta.len(), mtime));
         }
     }
 }
@@ -70,18 +70,14 @@ pub fn ref_state_fingerprint(git_dir: &Path, common_dir: &Path) -> BTreeMap<Stri
             out.insert(format!("git:{top}"), st);
         }
     }
-    walk_refs_stamps(git_dir, &git_dir.join("refs"), 0, &mut out);
+    walk_refs_stamps(git_dir, &git_dir.join("refs"), 0, "", &mut out);
     if common_dir != git_dir {
         for top in ["packed-refs", "FETCH_HEAD"] {
             if let Some(st) = file_stamp(&common_dir.join(top)) {
                 out.insert(format!("common:{top}"), st);
             }
         }
-        let mut common_refs = BTreeMap::new();
-        walk_refs_stamps(common_dir, &common_dir.join("refs"), 0, &mut common_refs);
-        for (k, v) in common_refs {
-            out.insert(format!("common:{k}"), v);
-        }
+        walk_refs_stamps(common_dir, &common_dir.join("refs"), 0, "common:", &mut out);
     }
     out
 }
@@ -89,12 +85,7 @@ pub fn ref_state_fingerprint(git_dir: &Path, common_dir: &Path) -> BTreeMap<Stri
 /// Append a timestamped alert entry to `alert_log` (`0600` on Unix).
 pub fn append_alert_log(alert_log: &Path, repo_path: &Path, message: &str) -> Result<(), String> {
     let parent = alert_log.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent).map_err(|e| format!("create alert log dir {}: {e}", parent.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-    }
+    ensure_private_dir(parent)?;
     let mut opts = OpenOptions::new();
     opts.create(true).append(true);
     #[cfg(unix)]

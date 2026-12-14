@@ -20,70 +20,131 @@ const USAGE: &str = "\
 git-bolt — transparent BLAKE3 integrity overlay for Git
 
 Commands (v2.0 default: zero commit editing, zero Git 2.56 required):
-  git bolt audit [--notebook <path>] [--read-only] [--verify-sig] [--skip-pins] [--allow-unpinned]  run all read-only checks (notebook + anchor tags + pins)
-  git bolt scan [--notebook <path>] [--no-shallow] [--read-only]       read-only scan & verify against local BLAKE3 notebook
-  git bolt tag [-s|--sign|--anchor] <name> [<rev>] [-m <msg>] [--digest-name]  create a signed/annotated BLAKE3 anchor tag
-  git bolt tag --verify <tag> [--verify-sig] [--strict]                verify a BLAKE3 anchor or digest-bound tag
-  git bolt tag --verify-all [--only-digest-bound] [--verify-sig] [--strict]  verify all BLAKE3 tags in the repository
-  git bolt check-pins [<path>...] [--lockfile <path>] [--allow-unpinned] [--github-base <url>] [--map <slug>=<url>]  verify `# blake3:` workflow & `.bolt.lock` pins
-  git bolt pin-workflows [<path>...] [--write] [--update] [--github-base <url>] [--map <slug>=<url>]  compute/write `# blake3:` pins in workflows
-  git bolt fetch [--notebook <path>] [--read-only] [--verify-sig] [--] [<git-fetch-args>...]  safe zero-hook `git fetch` + read-only verification
-  git bolt watch [<repo>...] [--interval <secs>] [--once] [--notebook <path>] [--alert-log <path>]  read-only background ref watcher
-  git bolt id [<rev>]                                                  print a commit's canonical 64-hex BLAKE3 ID
-  git bolt check|verify [<rev>] [--expect <64-hex>] [--no-shallow] [--strict] [--verify-submodules] [--json]  verify a revision's BLAKE3 chain
-  git bolt fsck [--no-shallow]                                         verify all refs in the repository
-  git bolt doctor                                                      check Git version, hook setup, policy, and repo compatibility
-  git bolt version
+  git bolt audit [options]            run all read-only checks (notebook + anchor tags + pins)
+  git bolt scan [options]             read-only scan & verify against local BLAKE3 notebook
+  git bolt tag [options]              create, sign, format, or verify BLAKE3 anchor tags
+  git bolt check-pins [options]       verify `# blake3:` workflow & `.bolt.lock` pins
+  git bolt pin-workflows [options]    compute/write `# blake3:` pins in GitHub Actions workflows
+  git bolt fetch [options] [-- ...]   safe zero-hook `git fetch` + read-only verification
+  git bolt watch [options] [<repo>..] read-only background ref watcher
+  git bolt id [<rev>]                 print a commit's canonical 64-hex BLAKE3 ID
+  git bolt check|verify [options]     verify a revision's BLAKE3 chain
+  git bolt fsck [--no-shallow]        verify all refs in the repository
+  git bolt doctor                     check Git version, hook setup, policy, and repo compatibility
+  git bolt version                    print the git-bolt version
 
 Hooks (optional; Git 2.56+ native `[hook]` entries):
-  git bolt enable [--global | --local] [--stamp-commits]               install read-only fetch hook (default), or per-commit stamping with `--stamp-commits`
-  git bolt disable [--global | --local]                                remove git-bolt hooks (default: --global)
-  git bolt coverage [--verbose]                                        report how many ref tips carry BLAKE3 headers
-  git bolt policy --missing ignore|warn|error [--global | --local]     set missing-header policy (default: --local)
+  git bolt enable [--global|--local] [--stamp-commits]  install read-only `reference-transaction` hook (or per-commit stamping with `--stamp-commits`)
+  git bolt disable [--global|--local]                   remove git-bolt hooks (default: --global)
+  git bolt coverage [-v|--verbose]                      report how many ref tips carry BLAKE3 headers
+  git bolt policy --missing ignore|warn|error [...]     set missing-header policy (default: --local)
+
+Run `git bolt <command> --help` for full options.
 ";
 
-fn subcommand_help(cmd: &str) -> Option<&'static str> {
-    match cmd {
-        "enable" => Some(
-            "usage: git bolt enable [--global | --local] [--stamp-commits]\n\nInstall Git 2.56+ read-only `reference-transaction` verification hook by default (commits are never rewritten). Pass `--stamp-commits` for advanced per-commit `bolt-*` header stamping (default scope: --global; leaves `core.hooksPath` untouched).\n",
-        ),
-        "disable" => Some("usage: git bolt disable [--global | --local]\n\nRemove `hook.bolt-*` entries from Git config (default: --global).\n"),
-        "policy" => Some(
-            "usage: git bolt policy --missing ignore|warn|error [--global | --local]\n\nSet `bolt.missing` behavior for commits without BLAKE3 headers (default: --local).\n",
-        ),
-        "coverage" => Some("usage: git bolt coverage [-v | --verbose]\n\nReport how many ref tips in the repository carry BLAKE3 headers.\n"),
-        "id" => Some("usage: git bolt id [<rev>]\n\nVerify and print a commit's canonical 64-hex BLAKE3 ID (default: HEAD).\n"),
-        "tag" => Some(
-            "usage:\n  git bolt tag [-s|--sign|--anchor] <name> [<rev>] [-m <msg>] [--digest-name]\n  git bolt tag <prefix> [<rev>] [-m <msg> | --lightweight] [--format]\n  git bolt tag --verify <tag> [--verify-sig] [--strict]\n  git bolt tag --verify-all [--only-digest-bound] [--verify-sig] [--strict]\n\nCreate, sign, format, or cryptographically verify BLAKE3 anchor tags (`Bolt-Commit: blake3:<64-hex>` and/or `<prefix>+blake3-<64-hex>`).\n",
-        ),
-        "check" | "verify" => Some(
-            "usage: git bolt check [<rev>] [--expect <64-hex>] [--no-shallow] [--strict] [--verify-submodules] [--json]\n\nVerify a revision's BLAKE3 tree and parent chain (default: HEAD).\n",
-        ),
-        "fsck" => Some("usage: git bolt fsck [--no-shallow]\n\nVerify BLAKE3 chains across all refs in the repository (memory-only, ignores disk cache).\n"),
-        "scan" => Some(
-            "usage: git bolt scan [--notebook <path>] [--no-shallow] [--read-only]\n\nRead-only scan of every reachable commit, tree, and blob against your local append-only BLAKE3 notebook (never edits Git objects or config).\n",
-        ),
-        "check-pins" => Some(
-            "usage: git bolt check-pins [<path>...] [--lockfile <path>] [--allow-unpinned] [--allow-local-remotes] [--github-base <url>] [--map <slug>=<url>]\n\nRead-only verification of `# blake3:<64-hex>` pins in `.github/workflows/*.yml` and `.bolt.lock` against fetched canonical BLAKE3 digests.\n",
-        ),
-        "pin-workflows" => Some(
-            "usage: git bolt pin-workflows [<path>...] [--write] [--update] [--github-base <url>] [--map <slug>=<url>]\n\nCompute canonical BLAKE3 digests for SHA-pinned `uses:` lines in GitHub Actions workflows and optionally write `# blake3:<64-hex>` comments in place.\n",
-        ),
-        "audit" => Some(
-            "usage: git bolt audit [--notebook <path>] [--no-shallow] [--read-only] [--verify-sig] [--skip-pins] [--allow-unpinned] [--allow-local-remotes] [--github-base <url>] [--map <slug>=<url>]\n\nRun all zero-mutation v2.0 checks in one pass: local notebook scan + BLAKE3-anchored tags + workflow/`.bolt.lock` pins.\n",
-        ),
-        "fetch" => Some(
-            "usage: git bolt fetch [--notebook <path>] [--read-only] [--verify-sig] [--] [<git-fetch-args>...]\n\nRun stock `git fetch` (works on any Git version, zero hooks) and immediately verify fetched refs against your notebook and anchored tags.\n",
-        ),
-        "watch" => Some(
-            "usage: git bolt watch [<repo>...] [--interval <secs>] [--once] [--read-only] [--verify-sig] [--notebook <path>] [--alert-log <path>]\n\nRead-only background watcher monitoring `.git/HEAD` and `.git/refs/` across one or more repositories and logging collision/tamper alarms.\n",
-        ),
-        "doctor" => {
-            Some("usage: git bolt doctor\n\nRead-only check of Git 2.56+ availability, hook binary paths, bolt policy, and current repo compatibility.\n")
+const TAG_USAGE: &str = "\
+usage:
+  git bolt tag [-s|--sign|--anchor] <name> [<rev>] [-m <msg>] [--digest-name]
+  git bolt tag <prefix> [<rev>] [-m <msg> | --lightweight] [--format]
+  git bolt tag --verify <tag> [--verify-sig] [--strict]
+  git bolt tag --verify-all [--only-digest-bound] [--verify-sig] [--strict]";
+
+fn subcommand_help(cmd: &str) -> Option<String> {
+    let text = match cmd {
+        "enable" => {
+            "usage: git bolt enable [--global | --local] [--stamp-commits]\n\nInstall Git 2.56+ read-only `reference-transaction` verification hook by default (commits are never rewritten). Pass `--stamp-commits` for advanced per-commit `bolt-*` header stamping (default scope: --global; leaves `core.hooksPath` untouched).\n"
         }
-        "version" => Some("usage: git bolt version\n\nPrint the git-bolt version.\n"),
-        _ => None,
+        "disable" => "usage: git bolt disable [--global | --local]\n\nRemove `hook.bolt-*` entries from Git config (default: --global).\n",
+        "policy" => {
+            "usage: git bolt policy --missing ignore|warn|error [--global | --local]\n\nSet `bolt.missing` behavior for commits without BLAKE3 headers (default: --local).\n"
+        }
+        "coverage" => "usage: git bolt coverage [-v | --verbose]\n\nReport how many ref tips in the repository carry BLAKE3 headers.\n",
+        "id" => "usage: git bolt id [<rev>]\n\nVerify and print a commit's canonical 64-hex BLAKE3 ID (default: HEAD).\n",
+        "tag" => {
+            return Some(format!(
+                "{TAG_USAGE}\n\nCreate, sign, format, or cryptographically verify BLAKE3 anchor tags (`Bolt-Commit: blake3:<64-hex>` and/or `<prefix>+blake3-<64-hex>`).\n"
+            ));
+        }
+        "check" | "verify" => {
+            "usage: git bolt check [<rev>] [--expect <64-hex>] [--no-shallow] [--strict] [--verify-submodules] [--json]\n\nVerify a revision's BLAKE3 tree and parent chain (default: HEAD).\n"
+        }
+        "fsck" => "usage: git bolt fsck [--no-shallow]\n\nVerify BLAKE3 chains across all refs in the repository (memory-only, ignores disk cache).\n",
+        "scan" => {
+            "usage: git bolt scan [--notebook <path>] [--no-shallow] [--read-only]\n\nRead-only scan of every reachable commit, tree, and blob against your local append-only BLAKE3 notebook (never edits Git objects or config).\n"
+        }
+        "check-pins" => {
+            "usage: git bolt check-pins [<path>...] [--lockfile <path>] [--allow-unpinned] [--allow-non-https-remotes] [--github-base <url>] [--map <slug>=<url>]\n\nRead-only verification of `# blake3:<64-hex>` pins in `.github/workflows/*.yml` and `.bolt.lock` against fetched canonical BLAKE3 digests.\n"
+        }
+        "pin-workflows" => {
+            "usage: git bolt pin-workflows [<path>...] [--write] [--update] [--allow-non-https-remotes] [--github-base <url>] [--map <slug>=<url>]\n\nCompute canonical BLAKE3 digests for SHA-pinned `uses:` lines in GitHub Actions workflows and optionally write `# blake3:<64-hex>` comments in place.\n"
+        }
+        "audit" => {
+            "usage: git bolt audit [--notebook <path>] [--no-shallow] [--read-only] [--verify-sig] [--skip-pins] [--allow-unpinned] [--allow-non-https-remotes] [--github-base <url>] [--map <slug>=<url>]\n\nRun all zero-mutation v2.0 checks in one pass: local notebook scan + BLAKE3-anchored tags + workflow/`.bolt.lock` pins.\n"
+        }
+        "fetch" => {
+            "usage: git bolt fetch [--notebook <path>] [--read-only] [--verify-sig] [--] [<git-fetch-args>...]\n\nRun stock `git fetch` (works on any Git version, zero hooks) and immediately verify fetched refs against your notebook and anchored tags.\n"
+        }
+        "watch" => {
+            "usage: git bolt watch [<repo>...] [--interval <secs>] [--once] [--read-only] [--verify-sig] [--notebook <path>] [--alert-log <path>]\n\nRead-only background watcher monitoring `.git/HEAD` and `.git/refs/` across one or more repositories and logging collision/tamper alarms.\n"
+        }
+        "doctor" => "usage: git bolt doctor\n\nRead-only check of Git 2.56+ availability, hook binary paths, bolt policy, and current repo compatibility.\n",
+        "version" => "usage: git bolt version\n\nPrint the git-bolt version.\n",
+        _ => return None,
+    };
+    Some(text.to_owned())
+}
+
+fn resolve_notebook_path(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
+    match explicit {
+        Some(p) => Ok(p),
+        None => Notebook::default_path(),
     }
+}
+
+fn parse_pin_option(arg: &str, it: &mut std::slice::Iter<'_, String>, opts: &mut PinOptions, accept_allow_unpinned: bool) -> Result<bool, String> {
+    match arg {
+        "--allow-unpinned" if accept_allow_unpinned => {
+            opts.allow_unpinned = true;
+            Ok(true)
+        }
+        "--allow-non-https-remotes" => {
+            opts.allow_non_https_remotes = true;
+            Ok(true)
+        }
+        "--github-base" => {
+            opts.github_base = it.next().ok_or("--github-base requires a URL")?.clone();
+            Ok(true)
+        }
+        "--map" => {
+            let (k, v) = parse_remote_map_arg(it.next().ok_or("--map requires `<slug>=<url>`")?)?;
+            opts.remote_map.insert(k, v);
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn discover_pin_inputs(
+    explicit_paths: &[PathBuf],
+    explicit_lockfile: Option<PathBuf>,
+    include_default_lockfile: bool,
+) -> Result<(Vec<PathBuf>, Option<PathBuf>), String> {
+    let mut paths = explicit_paths.to_vec();
+    if paths.is_empty() {
+        let def_wf = PathBuf::from(".github").join("workflows");
+        if def_wf.is_dir() {
+            paths.push(def_wf);
+        }
+    }
+    let lockfile = if explicit_lockfile.is_some() {
+        explicit_lockfile
+    } else if include_default_lockfile {
+        let def_lock = PathBuf::from(".bolt.lock");
+        def_lock.is_file().then_some(def_lock)
+    } else {
+        None
+    };
+    Ok((collect_workflow_files(&paths)?, lockfile))
 }
 
 fn main() -> ExitCode {
@@ -359,10 +420,7 @@ fn cmd_scan(args: &[String]) -> Result<(), String> {
             other => return Err(format!("unknown option for scan: {other}")),
         }
     }
-    let path = match notebook_path {
-        Some(p) => p,
-        None => Notebook::default_path()?,
-    };
+    let path = resolve_notebook_path(notebook_path)?;
     let mut repo = GitRepo::open(None)?;
     let report = scan_repo_to_path(&mut repo, &path, !no_shallow, read_only)?;
     let mode = if read_only { " (read-only)" } else { "" };
@@ -401,38 +459,13 @@ fn cmd_check_pins(args: &[String]) -> Result<(), String> {
                 print!("{}", subcommand_help("check-pins").unwrap());
                 return Ok(());
             }
-            "--lockfile" => {
-                let p = it.next().ok_or("--lockfile requires a file path")?;
-                lockfile = Some(PathBuf::from(p));
-            }
-            "--allow-unpinned" => opts.allow_unpinned = true,
-            "--allow-local-remotes" => opts.allow_unsafe_remotes = true,
-            "--github-base" => {
-                let u = it.next().ok_or("--github-base requires a URL")?;
-                opts.github_base = u.clone();
-            }
-            "--map" => {
-                let m = it.next().ok_or("--map requires `<slug>=<url>`")?;
-                let (k, v) = parse_remote_map_arg(m)?;
-                opts.remote_map.insert(k, v);
-            }
+            "--lockfile" => lockfile = Some(PathBuf::from(it.next().ok_or("--lockfile requires a file path")?)),
+            other if parse_pin_option(other, &mut it, &mut opts, true)? => {}
             other if other.starts_with('-') => return Err(format!("unknown option for check-pins: {other}")),
             other => paths.push(PathBuf::from(other)),
         }
     }
-    if paths.is_empty() {
-        let def_wf = PathBuf::from(".github").join("workflows");
-        if def_wf.is_dir() {
-            paths.push(def_wf);
-        }
-    }
-    if lockfile.is_none() {
-        let def_lock = PathBuf::from(".bolt.lock");
-        if def_lock.is_file() {
-            lockfile = Some(def_lock);
-        }
-    }
-    let wf_files = collect_workflow_files(&paths)?;
+    let (wf_files, lockfile) = discover_pin_inputs(&paths, lockfile, true)?;
     if wf_files.is_empty() && lockfile.is_none() {
         return Err("no workflow files or `.bolt.lock` found (pass workflow path(s) or `--lockfile <path>`)".into());
     }
@@ -458,26 +491,12 @@ fn cmd_pin_workflows(args: &[String]) -> Result<(), String> {
             }
             "--write" => write = true,
             "--update" => update = true,
-            "--github-base" => {
-                let u = it.next().ok_or("--github-base requires a URL")?;
-                opts.github_base = u.clone();
-            }
-            "--map" => {
-                let m = it.next().ok_or("--map requires `<slug>=<url>`")?;
-                let (k, v) = parse_remote_map_arg(m)?;
-                opts.remote_map.insert(k, v);
-            }
+            other if parse_pin_option(other, &mut it, &mut opts, false)? => {}
             other if other.starts_with('-') => return Err(format!("unknown option for pin-workflows: {other}")),
             other => paths.push(PathBuf::from(other)),
         }
     }
-    if paths.is_empty() {
-        let def_wf = PathBuf::from(".github").join("workflows");
-        if def_wf.is_dir() {
-            paths.push(def_wf);
-        }
-    }
-    let wf_files = collect_workflow_files(&paths)?;
+    let (wf_files, _) = discover_pin_inputs(&paths, None, false)?;
     if wf_files.is_empty() {
         return Err("no workflow files found (pass path(s) or run inside a repo with `.github/workflows`)".into());
     }
@@ -506,20 +525,11 @@ fn cmd_audit(args: &[String]) -> Result<(), String> {
             "--read-only" => read_only = true,
             "--verify-sig" => verify_sig = true,
             "--skip-pins" => skip_pins = true,
-            "--allow-unpinned" => pin_opts.allow_unpinned = true,
-            "--allow-local-remotes" => pin_opts.allow_unsafe_remotes = true,
-            "--github-base" => pin_opts.github_base = it.next().ok_or("--github-base requires a URL")?.clone(),
-            "--map" => {
-                let (k, v) = parse_remote_map_arg(it.next().ok_or("--map requires `<slug>=<url>`")?)?;
-                pin_opts.remote_map.insert(k, v);
-            }
+            other if parse_pin_option(other, &mut it, &mut pin_opts, true)? => {}
             other => return Err(format!("unknown option for audit: {other}")),
         }
     }
-    let path = match nb_path {
-        Some(p) => p,
-        None => Notebook::default_path()?,
-    };
+    let path = resolve_notebook_path(nb_path)?;
     let mut repo = GitRepo::open(None)?;
     let scan = scan_repo_to_path(&mut repo, &path, !no_shallow, read_only)?;
     let tags = verify_all_anchor_tags(&mut repo, true, verify_sig, false, !no_shallow)?;
@@ -527,14 +537,7 @@ fn cmd_audit(args: &[String]) -> Result<(), String> {
     let pin_summary = if skip_pins {
         "pins skipped".to_owned()
     } else {
-        let mut wf_paths = Vec::new();
-        let def_wf = PathBuf::from(".github").join("workflows");
-        if def_wf.is_dir() {
-            wf_paths.push(def_wf);
-        }
-        let def_lock = PathBuf::from(".bolt.lock");
-        let lockfile = def_lock.is_file().then_some(def_lock);
-        let wf_files = collect_workflow_files(&wf_paths)?;
+        let (wf_files, lockfile) = discover_pin_inputs(&[], None, true)?;
         if wf_files.is_empty() && lockfile.is_none() {
             "0 pin files".to_owned()
         } else {
@@ -596,10 +599,7 @@ fn cmd_fetch(args: &[String]) -> Result<(), String> {
     if !status.success() {
         return Err(format!("git fetch failed with exit status {:?}", status.code()));
     }
-    let path = match nb_path {
-        Some(p) => p,
-        None => Notebook::default_path()?,
-    };
+    let path = resolve_notebook_path(nb_path)?;
     match check_repo_once(&cwd, &path, read_only, true, verify_sig) {
         Ok(summary) => {
             println!("git-bolt fetch: OK ({summary})");
@@ -643,10 +643,7 @@ fn cmd_watch(args: &[String]) -> Result<(), String> {
     if repos.is_empty() {
         repos.push(env::current_dir().map_err(|e| format!("current_dir: {e}"))?);
     }
-    let nb = match nb_path {
-        Some(p) => p,
-        None => Notebook::default_path()?,
-    };
+    let nb = resolve_notebook_path(nb_path)?;
     let al = resolve_alert_log_path(alert_log)?;
     watch_repos(&repos, &nb, &al, Duration::from_secs(interval_secs), once, read_only, verify_sig)
 }
@@ -668,14 +665,15 @@ fn cmd_doctor(args: &[String]) -> Result<(), String> {
     if report.ok { Ok(()) } else { Err("doctor found one or more problems above".into()) }
 }
 
-fn cmd_tag(args: &[String]) -> Result<(), String> {
-    const TAG_USAGE: &str = "\
-usage:
-  git bolt tag [-s|--sign|--anchor] <name> [<rev>] [-m <msg>] [--digest-name]
-  git bolt tag <prefix> [<rev>] [-m <msg> | --lightweight] [--format]
-  git bolt tag --verify <tag> [--verify-sig] [--strict]
-  git bolt tag --verify-all [--only-digest-bound] [--verify-sig] [--strict]";
+enum TagAction {
+    VerifyOne { tag: String, verify_sig: bool, strict: bool },
+    VerifyAll { only_digest_bound: bool, verify_sig: bool, strict: bool },
+    Format { prefix: String, rev: String },
+    CreateAnchor { name: String, rev: String, opts: AnchorTagOptions },
+    CreateLegacy { prefix: String, rev: String, message: Option<String>, lightweight: bool },
+}
 
+fn parse_tag_action(args: &[String]) -> Result<Option<TagAction>, String> {
     let mut verify_one: Option<String> = None;
     let mut verify_all = false;
     let mut only_digest_bound = false;
@@ -692,16 +690,12 @@ usage:
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
-            "-h" | "--help" => {
-                print!("{}", subcommand_help("tag").unwrap());
-                return Ok(());
-            }
+            "-h" | "--help" => return Ok(None),
             "--verify" => {
                 if verify_one.is_some() {
                     return Err("--verify specified more than once".into());
                 }
-                let t = it.next().ok_or("--verify requires a tag name")?;
-                verify_one = Some(t.clone());
+                verify_one = Some(it.next().ok_or("--verify requires a tag name")?.clone());
             }
             "--verify-all" => verify_all = true,
             "--only-digest-bound" => only_digest_bound = true,
@@ -719,8 +713,7 @@ usage:
                 if message.is_some() {
                     return Err("-m/--message specified more than once".into());
                 }
-                let m = it.next().ok_or("-m/--message requires a tag message")?;
-                message = Some(m.clone());
+                message = Some(it.next().ok_or("-m/--message requires a tag message")?.clone());
             }
             other if other.starts_with('-') => return Err(format!("unknown option for tag: {other}\n{TAG_USAGE}")),
             other => positionals.push(other.to_owned()),
@@ -738,58 +731,75 @@ usage:
         return Err(format!("--verify-sig and --strict are only valid with --verify or --verify-all\n{TAG_USAGE}"));
     }
 
-    let mut repo = GitRepo::open(None)?;
-
+    let has_create_flags = lightweight || sign || anchor || digest_name || message.is_some();
     if let Some(tag) = verify_one {
-        if !positionals.is_empty() || lightweight || sign || anchor || digest_name || message.is_some() {
+        if !positionals.is_empty() || has_create_flags {
             return Err(format!("unexpected arguments with --verify\n{TAG_USAGE}"));
         }
-        let v = verify_anchor_tag(&mut repo, &tag, verify_sig, strict, false)?;
-        let sig_note = if v.signature_verified { ", sig verified" } else { "" };
-        println!("OK {} ({}{sig_note})", v.tag, to_hex(&v.digest));
-        return Ok(());
+        return Ok(Some(TagAction::VerifyOne { tag, verify_sig, strict }));
     }
-
     if verify_all {
-        if !positionals.is_empty() || lightweight || sign || anchor || digest_name || message.is_some() {
+        if !positionals.is_empty() || has_create_flags {
             return Err(format!("unexpected arguments with --verify-all\n{TAG_USAGE}"));
         }
-        let count = verify_all_anchor_tags(&mut repo, only_digest_bound, verify_sig, strict, false)?;
-        println!("OK: verified {count} digest-bound tag(s).");
-        return Ok(());
+        return Ok(Some(TagAction::VerifyAll { only_digest_bound, verify_sig, strict }));
     }
 
     if positionals.is_empty() || positionals.len() > 2 {
         return Err(TAG_USAGE.into());
     }
-    let prefix = &positionals[0];
-    let rev = positionals.get(1).map_or("HEAD", String::as_str);
+    let name = positionals[0].clone();
+    let rev = positionals.get(1).cloned().unwrap_or_else(|| "HEAD".to_owned());
 
     if format_only {
-        if lightweight || sign || anchor || digest_name || message.is_some() {
+        if has_create_flags {
             return Err(format!("cannot combine --format with -m/--message, --lightweight, -s, or --anchor\n{TAG_USAGE}"));
         }
-        let (tag, _, _) = format_bolt_tag(&mut repo, prefix, rev)?;
-        println!("{tag}");
-        return Ok(());
+        return Ok(Some(TagAction::Format { prefix: name, rev }));
     }
-
     if anchor {
         if lightweight {
             return Err(format!("cannot combine --lightweight with -s/--sign or --anchor\n{TAG_USAGE}"));
         }
-        let tag = create_anchor_tag(&mut repo, prefix, rev, &AnchorTagOptions { sign, digest_name, message, allow_shallow: false })?;
-        println!("{tag}");
-        return Ok(());
+        return Ok(Some(TagAction::CreateAnchor { name, rev, opts: AnchorTagOptions { sign, digest_name, message, allow_shallow: false } }));
     }
-
     if digest_name {
         return Err(format!("--digest-name is only valid with -s/--sign or --anchor\n{TAG_USAGE}"));
     }
     if lightweight && message.is_some() {
         return Err(format!("cannot combine --lightweight with -m/--message\n{TAG_USAGE}"));
     }
-    let tag = create_bolt_tag(&mut repo, prefix, rev, message.as_deref(), lightweight)?;
-    println!("{tag}");
+    Ok(Some(TagAction::CreateLegacy { prefix: name, rev, message, lightweight }))
+}
+
+fn cmd_tag(args: &[String]) -> Result<(), String> {
+    let Some(action) = parse_tag_action(args)? else {
+        print!("{}", subcommand_help("tag").unwrap());
+        return Ok(());
+    };
+    let mut repo = GitRepo::open(None)?;
+    match action {
+        TagAction::VerifyOne { tag, verify_sig, strict } => {
+            let v = verify_anchor_tag(&mut repo, &tag, verify_sig, strict, false)?;
+            let sig_note = if v.signature_verified { ", sig verified" } else { "" };
+            println!("OK {} ({}{sig_note})", v.tag, to_hex(&v.digest));
+        }
+        TagAction::VerifyAll { only_digest_bound, verify_sig, strict } => {
+            let count = verify_all_anchor_tags(&mut repo, only_digest_bound, verify_sig, strict, false)?;
+            println!("OK: verified {count} digest-bound tag(s).");
+        }
+        TagAction::Format { prefix, rev } => {
+            let (tag, _, _) = format_bolt_tag(&mut repo, &prefix, &rev)?;
+            println!("{tag}");
+        }
+        TagAction::CreateAnchor { name, rev, opts } => {
+            let tag = create_anchor_tag(&mut repo, &name, &rev, &opts)?;
+            println!("{tag}");
+        }
+        TagAction::CreateLegacy { prefix, rev, message, lightweight } => {
+            let tag = create_bolt_tag(&mut repo, &prefix, &rev, message.as_deref(), lightweight)?;
+            println!("{tag}");
+        }
+    }
     Ok(())
 }
