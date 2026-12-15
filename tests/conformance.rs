@@ -327,7 +327,7 @@ fn conformance_vectors_v1_match_profile_and_reject_invalid() {
 
     // Negative / reject vectors MUST fail closed!
     let rejects = doc.get("reject_vectors").as_arr();
-    assert!(rejects.len() >= 6, "expected reject vectors incl. C9 cases");
+    assert!(rejects.len() >= 11, "expected reject vectors incl. C9 and commit header validation cases");
     for rv in rejects {
         let id = rv.get("id").as_str();
         let raw = decode_hex_bytes(rv.get("raw_hex").as_str());

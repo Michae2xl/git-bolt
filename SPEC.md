@@ -98,6 +98,15 @@ When writing `bolt-gitlink` headers for locally checked-out submodules, a writer
 
 A raw Git commit splits at the first `\n\n` into `header_bytes` and optional `body_bytes` (everything after `\n\n`). If `\n\n` is absent, `header_bytes` is the entire object and `body_bytes` is absent.
 
+Header validation rules (applied before canonicalization):
+
+- The first line of `header_bytes` MUST be `tree <git_oid>`. An empty `header_bytes`, a continuation line (beginning with ASCII space, `0x20`) before the `tree` line, or any other header before the `tree` line MUST be rejected.
+- `header_bytes` MUST NOT contain a second line beginning with `tree `.
+- Every `parent <git_oid>` line MUST directly follow the `tree` line or another `parent` line. A `parent ` line after any other line (for example, after `author` or `committer`) MUST be rejected: stock Git does not record such a line as a parent, so binding it into `b3_commit` would commit to a parent that Git does not see.
+- `<git_oid>` in `tree` and `parent` lines is the repository's native lowercase hexadecimal Git object ID (40 hex characters in SHA-1 repositories; 64 hex characters in SHA-256 repositories).
+
+A commit that fails these rules has no `b3_commit`: implementations MUST apply them before building a `CanonicalCommit`, and verifiers MUST reject such a commit as `malformed` (§3.1).
+
 A `CanonicalCommit` is constructed from `(b3_tree, ordered parent b3_commit list, raw_commit)` as follows:
 
 1. Emit `tree <64-hex b3_tree>\n`.
@@ -110,7 +119,7 @@ A `CanonicalCommit` is constructed from `(b3_tree, ordered parent b3_commit list
    - `bolt-gitlink `
    - `signet-tree ` and `signet-parent ` (headers written by the sibling `git-signet` tool)
    - `gpgsig ` and `gpgsig-sha256 `
-   Along with each stripped header, strip all immediately following continuation lines beginning with ASCII space (`0x20`). A continuation line appearing before any header line (impossible in well-formed Git objects, possible in crafted ones) is not attached to any header and is copied unchanged, as is an otherwise empty header line; canonicalization is defined over raw bytes and does not require semantic header validity beyond object type.
+   Along with each stripped header, strip all immediately following continuation lines beginning with ASCII space (`0x20`). As a byte transform, steps 3–5 are defined for any input: a continuation line appearing before any header line is not attached to any header and is copied unchanged, as is an otherwise empty header line. The transform itself checks no header semantics, which is why the header validation rules above come first; a commit that passed them starts with its `tree` line, so it never has a continuation line before its first header.
 4. Copy every remaining header line (such as `author`, `committer`, `encoding`, `mergetag`, and any other custom headers) and its continuation lines unchanged, each followed by `\n`. Note: `mergetag` headers are not stripped; if a commit embeds a signed SHA-1 merge tag, that raw `mergetag` block remains part of the canonical commit bytes.
 5. Body and trailing newline:
    - If `body_bytes` is present (including empty `body_bytes = ""`), emit `\n` followed by `body_bytes` verbatim (preserving whether `body_bytes` ends with `\n` or not).
