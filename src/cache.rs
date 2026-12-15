@@ -25,7 +25,7 @@
 use crate::canonical::{B3Digest, hash_with_context_key};
 use crate::git::{GitOid, ObjectFormat};
 use crate::hex::is_lower_hex;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::io::Write;
@@ -158,13 +158,17 @@ impl PackDeps {
         Self(vec![pack_idx])
     }
 
+    fn normalize(&mut self) {
+        self.0.sort_unstable();
+        self.0.dedup();
+    }
+
     pub fn merge_in(&mut self, other: &Self) {
         if other.0.is_empty() {
             return;
         }
         self.0.extend_from_slice(&other.0);
-        self.0.sort_unstable();
-        self.0.dedup();
+        self.normalize();
     }
 }
 
@@ -175,53 +179,98 @@ pub fn merge_pack_deps(a: Option<PackDeps>, b: Option<&PackDeps>) -> Option<Pack
     Some(out)
 }
 
-#[derive(Debug)]
-struct PackInfo {
-    format: ObjectFormat,
-    pack_hash: GitOid,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PackIdentity {
+    hash: GitOid,
     pack_fp: FileFingerprint,
     idx_fp: FileFingerprint,
+}
+
+impl PackIdentity {
+    fn encode(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(self.hash.as_bytes());
+        self.pack_fp.encode(out);
+        self.idx_fp.encode(out);
+    }
+
+    fn decode(r: &mut Reader<'_>, fmt: ObjectFormat) -> Option<Self> {
+        Some(Self { hash: r.oid(fmt)?, pack_fp: FileFingerprint::decode(r)?, idx_fp: FileFingerprint::decode(r)? })
+    }
+}
+
+#[derive(Debug)]
+enum PackOids {
+    Sha1(Vec<[u8; 20]>),
+    Sha256(Vec<[u8; 32]>),
+}
+
+impl PackOids {
+    fn len(&self) -> usize {
+        match self {
+            Self::Sha1(v) => v.len(),
+            Self::Sha256(v) => v.len(),
+        }
+    }
+
+    fn all_oids(&self, mut f: impl FnMut(GitOid) -> bool) -> bool {
+        match self {
+            Self::Sha1(v) => v.iter().all(|&b| f(GitOid::Sha1(b))),
+            Self::Sha256(v) => v.iter().all(|&b| f(GitOid::Sha256(b))),
+        }
+    }
+}
+
+fn parse_sorted_oids<const N: usize>(fanout: &[u32; 256], oid_slice: &[u8]) -> Option<Vec<[u8; N]>> {
+    let (chunks, rem) = oid_slice.as_chunks::<N>();
+    if !rem.is_empty() || !chunks.is_sorted_by(|a, b| a < b) {
+        return None;
+    }
+    let mut start = 0usize;
+    for (b, &end_u32) in (0u8..=255).zip(fanout) {
+        let end = usize::try_from(end_u32).ok()?;
+        if end > start && (chunks[start][0] != b || chunks[end - 1][0] != b) {
+            return None;
+        }
+        start = end;
+    }
+    Some(chunks.to_vec())
+}
+
+fn bucket_contains<const N: usize>(fanout: &[u32; 256], oids: &[[u8; N]], target: &[u8; N]) -> bool {
+    let b = usize::from(target[0]);
+    let lo = if b == 0 { 0 } else { usize::try_from(fanout[b - 1]).unwrap_or(0) };
+    let hi = usize::try_from(fanout[b]).unwrap_or(0);
+    oids.get(lo..hi).is_some_and(|bucket| bucket.binary_search(target).is_ok())
+}
+
+#[derive(Debug)]
+struct PackInfo {
+    id: PackIdentity,
     fanout: [u32; 256],
-    /// Contiguous sorted table of `object_count * format.oid_len()` object IDs.
-    oids: Vec<u8>,
+    oids: PackOids,
 }
 
 impl PackInfo {
     fn object_count(&self) -> usize {
-        self.oids.len() / self.format.oid_len()
+        self.oids.len()
     }
 
-    fn contains_raw<const N: usize>(&self, target: &[u8; N]) -> bool {
-        let (chunks, rem) = self.oids.as_chunks::<N>();
-        if !rem.is_empty() {
-            return false;
-        }
-        let b = usize::from(target[0]);
-        let lo = if b == 0 { 0 } else { usize::try_from(self.fanout[b - 1]).unwrap_or(0) };
-        let hi = usize::try_from(self.fanout[b]).unwrap_or(0);
-        chunks.get(lo..hi).is_some_and(|bucket| bucket.binary_search(target).is_ok())
-    }
-
-    fn contains_bytes(&self, target: &[u8]) -> bool {
-        match (self.format, target.len()) {
-            (ObjectFormat::Sha1, 20) => <&[u8; 20]>::try_from(target).is_ok_and(|t| self.contains_raw(t)),
-            (ObjectFormat::Sha256, 32) => <&[u8; 32]>::try_from(target).is_ok_and(|t| self.contains_raw(t)),
+    fn contains(&self, oid: &GitOid) -> bool {
+        match (&self.oids, oid) {
+            (PackOids::Sha1(v), GitOid::Sha1(t)) => bucket_contains(&self.fanout, v, t),
+            (PackOids::Sha256(v), GitOid::Sha256(t)) => bucket_contains(&self.fanout, v, t),
             _ => false,
         }
     }
 
-    fn contains(&self, oid: &GitOid) -> bool {
-        oid.format() == self.format && self.contains_bytes(oid.as_bytes())
-    }
-
     /// Strictly parse a Git pack `.idx` v2 file (SHA-1 or SHA-256) and verify its header,
     /// fanout table, sorted OID table, bucket prefixes, size alignment, and trailing pack checksum.
-    fn parse_v2(format: ObjectFormat, pack_hash: GitOid, pack_fp: FileFingerprint, idx_path: &Path) -> Option<Self> {
+    fn parse_v2(id: PackIdentity, idx_path: &Path) -> Option<Self> {
+        let format = id.hash.format();
         let oid_len = format.oid_len();
         let trailer_len = oid_len * 2;
         let base_min_len = 1032usize + trailer_len;
-        let idx_fp = FileFingerprint::from_regular_file(idx_path)?;
-        let len = usize::try_from(idx_fp.size).ok()?;
+        let len = usize::try_from(id.idx_fp.size).ok()?;
         if !(base_min_len..=MAX_IDX_FILE_BYTES).contains(&len) {
             return None;
         }
@@ -233,15 +282,11 @@ impl PackInfo {
             return None;
         }
         let mut fanout = [0u32; 256];
-        let mut prev_count = 0u32;
-        for (i, slot) in fanout.iter_mut().enumerate() {
-            let off = 8 + i * 4;
-            let val = u32::from_be_bytes(bytes[off..off + 4].try_into().ok()?);
-            if val < prev_count {
-                return None;
-            }
-            *slot = val;
-            prev_count = val;
+        for (slot, be) in fanout.iter_mut().zip(bytes[8..1032].as_chunks::<4>().0) {
+            *slot = u32::from_be_bytes(*be);
+        }
+        if !fanout.is_sorted() {
+            return None;
         }
         let n = usize::try_from(fanout[255]).ok()?;
         let oid_bytes_len = n.checked_mul(oid_len)?;
@@ -251,35 +296,17 @@ impl PackInfo {
         }
         // Trailing `2 * oid_len` bytes: pack checksum + idx checksum.
         let idx_pack_checksum = &bytes[len - trailer_len..len - oid_len];
-        if idx_pack_checksum != pack_hash.as_bytes() {
+        if idx_pack_checksum != id.hash.as_bytes() {
             return None;
         }
         let oid_slice = &bytes[1032..1032 + oid_bytes_len];
-        // Verify every fanout bucket's first byte and strict ascending OID order so binary
-        // search is guaranteed sound even on a malformed `.idx`.
-        let mut start = 0usize;
-        for (b, &end_u32) in fanout.iter().enumerate() {
-            let end = usize::try_from(end_u32).ok()?;
-            let b_u8 = u8::try_from(b).ok()?;
-            if end < start || end > n {
-                return None;
-            }
-            let mut prev: Option<&[u8]> = None;
-            for idx in start..end {
-                let cur = &oid_slice[idx * oid_len..(idx + 1) * oid_len];
-                if cur[0] != b_u8 {
-                    return None;
-                }
-                if let Some(p) = prev
-                    && p >= cur
-                {
-                    return None;
-                }
-                prev = Some(cur);
-            }
-            start = end;
-        }
-        Some(Self { format, pack_hash, pack_fp, idx_fp, fanout, oids: oid_slice.to_vec() })
+        // Global strict ascending order + matching first bytes at both ends of every non-empty
+        // bucket proves every bucket is sorted, duplicate-free, and homogeneous in its first byte.
+        let oids = match format {
+            ObjectFormat::Sha1 => PackOids::Sha1(parse_sorted_oids::<20>(&fanout, oid_slice)?),
+            ObjectFormat::Sha256 => PackOids::Sha256(parse_sorted_oids::<32>(&fanout, oid_slice)?),
+        };
+        Some(Self { id, fanout, oids })
     }
 }
 
@@ -323,16 +350,27 @@ fn parse_pack_stem(name: &str, suffix: &str, format: ObjectFormat) -> Option<Git
     GitOid::from_hex(stem, format).ok()
 }
 
+/// Classify a loose-object directory or filename of exact expected hex length:
+/// - `Some(true)`: canonical lowercase hex
+/// - `Some(false)`: unrelated name (skip)
+/// - `None`: non-canonical uppercase/mixed hex that can shadow lowercase objects on APFS/NTFS (fail closed)
+fn canonical_hex_name(s: &str, expected_len: usize) -> Option<bool> {
+    if s.len() != expected_len {
+        return Some(false);
+    }
+    if is_lower_hex(s) {
+        Some(true)
+    } else if s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        None
+    } else {
+        Some(false)
+    }
+}
+
 impl ObjectIndex {
     fn scan(common_dir: &Path, format: ObjectFormat) -> Option<Self> {
-        if env::var("GIT_BOLT_NO_CACHE").as_deref() == Ok("1") {
-            return None;
-        }
-        if env::var_os("GIT_OBJECT_DIRECTORY").is_some_and(|v| !v.is_empty())
-            || env::var_os("GIT_ALTERNATE_OBJECT_DIRECTORIES").is_some_and(|v| !v.is_empty())
-            || env::var_os("GIT_GRAFT_FILE").is_some_and(|v| !v.is_empty())
-            || env::var_os("GIT_SHALLOW_FILE").is_some_and(|v| !v.is_empty())
-        {
+        const STORE_REDIRECT_VARS: [&str; 4] = ["GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_GRAFT_FILE", "GIT_SHALLOW_FILE"];
+        if env::var("GIT_BOLT_NO_CACHE").as_deref() == Ok("1") || STORE_REDIRECT_VARS.iter().any(|k| env::var_os(k).is_some_and(|v| !v.is_empty())) {
             return None;
         }
         let scan_started_sec = SystemTime::now().duration_since(UNIX_EPOCH).ok().and_then(|d| i64::try_from(d.as_secs()).ok())?;
@@ -345,24 +383,21 @@ impl ObjectIndex {
         }
 
         // 1. Scan `objects/pack/`: every `.pack` and `.idx` must pair 1-to-1 and parse as v2.
-        let mut pack_paths: BTreeMap<GitOid, PathBuf> = BTreeMap::new();
-        let mut idx_paths: BTreeMap<GitOid, PathBuf> = BTreeMap::new();
+        let mut pack_paths: HashMap<GitOid, PathBuf> = HashMap::new();
+        let mut idx_paths: HashMap<GitOid, PathBuf> = HashMap::new();
         let pack_dir = objects_dir.join("pack");
         if pack_dir.exists() {
             if !is_real_dir(&pack_dir) {
                 return None;
             }
-            let entries = fs::read_dir(&pack_dir).ok()?;
-            for entry in entries {
+            for entry in fs::read_dir(&pack_dir).ok()? {
                 let entry = entry.ok()?;
                 let fname = entry.file_name();
                 let name = fname.to_str()?;
                 if name.ends_with(".pack") {
-                    let hash = parse_pack_stem(name, ".pack", format)?;
-                    pack_paths.insert(hash, entry.path());
+                    pack_paths.insert(parse_pack_stem(name, ".pack", format)?, entry.path());
                 } else if name.ends_with(".idx") {
-                    let hash = parse_pack_stem(name, ".idx", format)?;
-                    idx_paths.insert(hash, entry.path());
+                    idx_paths.insert(parse_pack_stem(name, ".idx", format)?, entry.path());
                 }
             }
         }
@@ -373,102 +408,70 @@ impl ObjectIndex {
         let mut total_idx_bytes = 0usize;
         for (hash, pack_path) in pack_paths {
             let idx_path = idx_paths.get(&hash)?;
-            let pack_fp = FileFingerprint::from_regular_file(&pack_path)?;
-            let idx_meta = FileFingerprint::from_regular_file(idx_path)?;
-            let idx_size = usize::try_from(idx_meta.size).ok()?;
+            let id = PackIdentity { hash, pack_fp: FileFingerprint::from_regular_file(&pack_path)?, idx_fp: FileFingerprint::from_regular_file(idx_path)? };
+            let idx_size = usize::try_from(id.idx_fp.size).ok()?;
             total_idx_bytes = total_idx_bytes.checked_add(idx_size)?;
             if total_idx_bytes > MAX_TOTAL_IDX_BYTES {
                 return None;
             }
-            let info = PackInfo::parse_v2(format, hash, pack_fp, idx_path)?;
-            packs.push(info);
+            packs.push(PackInfo::parse_v2(id, idx_path)?);
         }
         // Sort ascending by object count so pairwise disjointness probes the smallest packs
         // against the largest packs (microseconds when a small fetch pack joins a large base pack).
-        packs.sort_by(|a, b| a.object_count().cmp(&b.object_count()).then_with(|| a.pack_hash.cmp(&b.pack_hash)));
+        packs.sort_by(|a, b| a.object_count().cmp(&b.object_count()).then_with(|| a.id.hash.cmp(&b.id.hash)));
 
         // 2. Scan loose fanout directories `objects/[0-9a-f]{2}/[0-9a-f]{38|62}`.
-        let loose_rest_len = format.hex_len() - 2;
+        let hex_len = format.hex_len();
+        let loose_rest_len = hex_len - 2;
         let mut loose = HashMap::new();
-        let obj_entries = fs::read_dir(&objects_dir).ok()?;
-        for dir_ent in obj_entries {
+        let mut hex_buf = [0u8; 64];
+        for dir_ent in fs::read_dir(&objects_dir).ok()? {
             let dir_ent = dir_ent.ok()?;
             let dname = dir_ent.file_name();
             let Some(dstr) = dname.to_str() else {
                 continue;
             };
-            if dstr.len() != 2 {
-                continue;
-            }
-            if !is_lower_hex(dstr) {
-                // Fail closed on uppercase hex fanout dirs (`AA`) which shadow lowercase loose
-                // objects on case-insensitive filesystems (macOS APFS, Windows NTFS).
-                if dstr.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    return None;
-                }
+            if !canonical_hex_name(dstr, 2)? {
                 continue;
             }
             let dpath = dir_ent.path();
             if !is_real_dir(&dpath) {
                 return None;
             }
-            let sub_entries = fs::read_dir(&dpath).ok()?;
-            for file_ent in sub_entries {
+            hex_buf[..2].copy_from_slice(dstr.as_bytes());
+            for file_ent in fs::read_dir(&dpath).ok()? {
                 let file_ent = file_ent.ok()?;
                 let fname = file_ent.file_name();
                 let fstr = fname.to_str()?;
-                if fstr.starts_with("tmp_obj_") || fstr.len() != loose_rest_len {
-                    continue;
-                }
-                if !is_lower_hex(fstr) {
-                    if fstr.bytes().all(|b| b.is_ascii_hexdigit()) {
-                        return None;
-                    }
+                if fstr.starts_with("tmp_obj_") || !canonical_hex_name(fstr, loose_rest_len)? {
                     continue;
                 }
                 if loose.len() >= MAX_LOOSE_SCAN {
                     return None;
                 }
-                let full_hex = format!("{dstr}{fstr}");
-                let oid = GitOid::from_hex(&full_hex, format).ok()?;
+                hex_buf[2..hex_len].copy_from_slice(fstr.as_bytes());
+                let full_hex = std::str::from_utf8(&hex_buf[..hex_len]).ok()?;
+                let oid = GitOid::from_hex(full_hex, format).ok()?;
                 let fp = FileFingerprint::from_regular_file(&file_ent.path())?;
                 loose.insert(oid, fp);
             }
         }
 
         // 3. Prove whole-store disjointness (zero OIDs duplicated across packs or loose+pack).
-        let store_is_disjoint = Self::check_disjoint(format, &packs, &loose);
+        let store_is_disjoint = Self::check_disjoint(&packs, &loose);
         Some(Self { format, packs, loose, scan_started_sec, store_is_disjoint })
     }
 
-    fn check_disjoint(format: ObjectFormat, packs: &[PackInfo], loose: &HashMap<GitOid, FileFingerprint>) -> bool {
+    fn check_disjoint(packs: &[PackInfo], loose: &HashMap<GitOid, FileFingerprint>) -> bool {
         let mut probes = 0usize;
-        let mut probe_disjoint = |p: &PackInfo, raw: &[u8]| -> bool {
-            probes += 1;
-            probes <= MAX_OVERLAP_PROBES && !p.contains_bytes(raw)
+        let mut disjoint_from = |oid: &GitOid, candidates: &[PackInfo]| -> bool {
+            candidates.iter().all(|p| {
+                probes += 1;
+                probes <= MAX_OVERLAP_PROBES && !p.contains(oid)
+            })
         };
-        for oid in loose.keys() {
-            if packs.iter().any(|p| !probe_disjoint(p, oid.as_bytes())) {
-                return false;
-            }
-        }
-        let width = format.oid_len();
-        for (i, pi) in packs.iter().enumerate() {
-            let later = &packs[i + 1..];
-            if later.is_empty() {
-                break;
-            }
-            let chunks = pi.oids.chunks_exact(width);
-            if !chunks.remainder().is_empty() {
-                return false;
-            }
-            for raw in chunks {
-                if later.iter().any(|pj| !probe_disjoint(pj, raw)) {
-                    return false;
-                }
-            }
-        }
-        true
+        loose.keys().all(|oid| disjoint_from(oid, packs))
+            && packs.iter().enumerate().all(|(i, pi)| pi.oids.all_oids(|oid| disjoint_from(&oid, &packs[i + 1..])))
     }
 
     fn locate(&self, oid: &GitOid) -> ObjectLocation {
@@ -503,10 +506,17 @@ struct CommitEntry {
     legacy_gl: usize,
 }
 
+fn upsert<V: PartialEq>(map: &mut HashMap<GitOid, V>, dirty: &mut bool, oid: GitOid, val: V) {
+    if map.get(&oid) != Some(&val) {
+        map.insert(oid, val);
+        *dirty = true;
+    }
+}
+
 /// Validated pack- and loose-bound persistent local digest cache (`<common_dir>/bolt-cache`).
 #[derive(Debug)]
 pub struct DiskCache {
-    cache_path: PathBuf,
+    common_dir: PathBuf,
     index: ObjectIndex,
     blobs_pack: HashMap<GitOid, (u32, B3Digest)>,
     blobs_loose: HashMap<GitOid, (FileFingerprint, B3Digest)>,
@@ -520,9 +530,8 @@ impl DiskCache {
     /// Returns `None` if caching is disabled or the object store layout cannot be safely indexed.
     pub fn open(common_dir: &Path, format: ObjectFormat) -> Option<Self> {
         let index = ObjectIndex::scan(common_dir, format)?;
-        let cache_path = common_dir.join("bolt-cache");
         let mut cache = Self {
-            cache_path,
+            common_dir: common_dir.to_path_buf(),
             index,
             blobs_pack: HashMap::new(),
             blobs_loose: HashMap::new(),
@@ -532,6 +541,10 @@ impl DiskCache {
         };
         let _ = cache.try_load_existing();
         Some(cache)
+    }
+
+    fn cache_path(&self) -> PathBuf {
+        self.common_dir.join("bolt-cache")
     }
 
     pub fn locate(&self, oid: &GitOid) -> ObjectLocation {
@@ -548,35 +561,23 @@ impl DiskCache {
         None
     }
 
-    fn fp_is_racily_clean(&self, fp: &FileFingerprint) -> bool {
-        fp.mtime_sec < self.index.scan_started_sec && fp.ctime_sec < self.index.scan_started_sec
-    }
-
-    /// Loose-object disk caching relies on kernel-enforced inode change time (`ctime`)
-    /// so in-place edits with restored `mtime` cannot false-hit. Windows `MetadataExt`
-    /// only exposes `creation_time` (not NTFS `ChangeTime`), so Windows restricts disk
-    /// caching to content-addressed packfiles (`blobs_pack`, `trees_pack`, `verified_commits`).
-    #[inline]
-    fn supports_loose_disk_cache() -> bool {
-        !cfg!(windows)
+    /// Loose-object disk caching relies on kernel-enforced inode change time (`ctime`) and the
+    /// classic racy-git smudge rule (both `mtime` and `ctime` strictly precede scan start) so
+    /// in-place edits or sub-tick inode reuse cannot false-hit. Windows `MetadataExt` does not
+    /// expose NTFS `ChangeTime`, so Windows restricts disk caching to content-addressed packfiles.
+    fn loose_cacheable(&self, fp: &FileFingerprint) -> bool {
+        !cfg!(windows) && fp.mtime_sec < self.index.scan_started_sec && fp.ctime_sec < self.index.scan_started_sec
     }
 
     pub fn put_blob(&mut self, oid: GitOid, dig: B3Digest) -> Option<PackDeps> {
         match self.index.locate(&oid) {
             ObjectLocation::UniquePack(pack_idx) => {
-                if self.blobs_pack.get(&oid).is_none_or(|&(p, d)| p != pack_idx || d != dig) {
-                    self.blobs_pack.insert(oid, (pack_idx, dig));
-                    self.dirty = true;
-                }
+                upsert(&mut self.blobs_pack, &mut self.dirty, oid, (pack_idx, dig));
                 Some(PackDeps::single(pack_idx))
             }
             ObjectLocation::UniqueLoose(fp) => {
-                // Classic racy-git smudge rule: only cache loose files whose mtime and ctime
-                // strictly precede the wall-clock second of this scan so sub-tick inode reuse
-                // on coarse-timer filesystems cannot alias a freshly replaced loose object.
-                if Self::supports_loose_disk_cache() && self.fp_is_racily_clean(&fp) && self.blobs_loose.get(&oid).is_none_or(|&(f, d)| f != fp || d != dig) {
-                    self.blobs_loose.insert(oid, (fp, dig));
-                    self.dirty = true;
+                if self.loose_cacheable(&fp) {
+                    upsert(&mut self.blobs_loose, &mut self.dirty, oid, (fp, dig));
                 }
                 None
             }
@@ -602,11 +603,7 @@ impl DiskCache {
         let Some(deps) = deps.filter(|d| self.is_valid_pack_composite(&oid, d)) else {
             return;
         };
-        let entry = TreeEntry { deps: deps.clone(), dig, height, legacy_gl };
-        if self.trees_pack.get(&oid) != Some(&entry) {
-            self.trees_pack.insert(oid, entry);
-            self.dirty = true;
-        }
+        upsert(&mut self.trees_pack, &mut self.dirty, oid, TreeEntry { deps: deps.clone(), dig, height, legacy_gl });
     }
 
     /// Iterate all load-time-validated pack-only verified carrying commits (empty whenever
@@ -619,22 +616,19 @@ impl DiskCache {
         let Some(deps) = deps.filter(|d| self.is_valid_pack_composite(&oid, d)) else {
             return;
         };
-        let entry = CommitEntry { deps: deps.clone(), dig, legacy_gl };
-        if self.verified_commits.get(&oid) != Some(&entry) {
-            self.verified_commits.insert(oid, entry);
-            self.dirty = true;
-        }
+        upsert(&mut self.verified_commits, &mut self.dirty, oid, CommitEntry { deps: deps.clone(), dig, legacy_gl });
     }
 
     fn try_load_existing(&mut self) -> Option<()> {
         let fmt = self.index.format;
         let magic = cache_magic_for(fmt);
-        let meta = fs::symlink_metadata(&self.cache_path).ok()?;
+        let cache_path = self.cache_path();
+        let meta = fs::symlink_metadata(&cache_path).ok()?;
         let file_len = usize::try_from(meta.len()).ok()?;
         if !meta.file_type().is_file() || file_len > MAX_CACHE_FILE_BYTES {
             return None;
         }
-        let bytes = fs::read(&self.cache_path).ok()?;
+        let bytes = fs::read(&cache_path).ok()?;
         if bytes.len() < magic.len() + 32 || &bytes[..magic.len()] != magic {
             return None;
         }
@@ -649,11 +643,8 @@ impl DiskCache {
         let mut old_to_new: Vec<Option<u32>> = Vec::with_capacity(pack_count);
         let mut dropped_any = false;
         for _ in 0..pack_count {
-            let (pack_hash, pack_fp, idx_fp) = (r.oid(fmt)?, FileFingerprint::decode(&mut r)?, FileFingerprint::decode(&mut r)?);
-            let mapped = (0u32..)
-                .zip(&self.index.packs)
-                .find(|(_, live)| live.pack_hash == pack_hash && live.pack_fp == pack_fp && live.idx_fp == idx_fp)
-                .map(|(idx, _)| idx);
+            let id = PackIdentity::decode(&mut r, fmt)?;
+            let mapped = self.index.packs.iter().position(|live| live.id == id).and_then(|idx| u32::try_from(idx).ok());
             dropped_any |= mapped.is_none();
             old_to_new.push(mapped);
         }
@@ -674,7 +665,7 @@ impl DiskCache {
         // 3. Loose blobs
         let blobs_loose = read_section(&mut r, MAX_CACHE_ENTRIES, &mut dropped_any, |r| {
             let (oid, fp, dig) = (r.oid(fmt)?, FileFingerprint::decode(r)?, r.arr::<32>()?);
-            let live = Self::supports_loose_disk_cache() && self.index.locate(&oid) == ObjectLocation::UniqueLoose(fp) && self.fp_is_racily_clean(&fp);
+            let live = self.loose_cacheable(&fp) && self.index.locate(&oid) == ObjectLocation::UniqueLoose(fp);
             Some(live.then_some((oid, (fp, dig))))
         })?;
 
@@ -692,9 +683,7 @@ impl DiskCache {
         self.blobs_loose = blobs_loose;
         self.trees_pack = trees_pack;
         self.verified_commits = verified_commits;
-        if dropped_any {
-            self.dirty = true;
-        }
+        self.dirty |= dropped_any;
         Some(())
     }
 
@@ -703,9 +692,7 @@ impl DiskCache {
         out.extend_from_slice(cache_magic_for(self.index.format));
         put_u32_count(&mut out, self.index.packs.len())?;
         for p in &self.index.packs {
-            out.extend_from_slice(p.pack_hash.as_bytes());
-            p.pack_fp.encode(&mut out);
-            p.idx_fp.encode(&mut out);
+            p.id.encode(&mut out);
         }
 
         // Reserve 32 bytes for trailing BLAKE3 checksum + 4 section u32 headers (16 bytes).
@@ -747,15 +734,10 @@ impl DiskCache {
         if !self.dirty {
             return;
         }
-        let Some(common_dir) = self.cache_path.parent() else {
+        let Some(fresh) = ObjectIndex::scan(&self.common_dir, self.index.format) else {
             return;
         };
-        let Some(fresh) = ObjectIndex::scan(common_dir, self.index.format) else {
-            return;
-        };
-        let packs_unchanged = fresh.store_is_disjoint
-            && fresh.packs.len() == self.index.packs.len()
-            && fresh.packs.iter().zip(&self.index.packs).all(|(a, b)| a.pack_hash == b.pack_hash && a.pack_fp == b.pack_fp && a.idx_fp == b.idx_fp);
+        let packs_unchanged = fresh.store_is_disjoint && fresh.packs.iter().map(|p| p.id).eq(self.index.packs.iter().map(|p| p.id));
         if !packs_unchanged {
             return;
         }
@@ -763,14 +745,14 @@ impl DiskCache {
             return;
         };
 
+        let cache_path = self.cache_path();
         let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp_name = format!("bolt-cache.tmp.{}.{}", std::process::id(), seq);
-        let tmp_path = self.cache_path.with_file_name(tmp_name);
+        let tmp_path = self.common_dir.join(format!("bolt-cache.tmp.{}.{}", std::process::id(), seq));
         let write_ok = fs::OpenOptions::new().write(true).create_new(true).open(&tmp_path).and_then(|mut f| {
             f.write_all(&out)?;
             f.flush()
         });
-        if write_ok.is_ok() && fs::rename(&tmp_path, &self.cache_path).is_ok() {
+        if write_ok.is_ok() && fs::rename(&tmp_path, &cache_path).is_ok() {
             self.dirty = false;
             return;
         }
@@ -849,24 +831,21 @@ fn decode_mapped_deps(r: &mut Reader<'_>, old_to_new: &[Option<u32>]) -> Option<
     if count == 0 || count > MAX_PACK_DEPS_PER_ENTRY {
         return None;
     }
-    let mut set = BTreeSet::new();
+    let mut deps = Vec::with_capacity(count);
     let mut all_live = true;
     for _ in 0..count {
         let old_idx = usize::try_from(r.u32()?).ok()?;
-        match old_to_new.get(old_idx) {
-            Some(&Some(live_idx)) => {
-                set.insert(live_idx);
-            }
-            Some(&None) => {
-                all_live = false;
-            }
-            None => return None,
+        match *old_to_new.get(old_idx)? {
+            Some(live_idx) => deps.push(live_idx),
+            None => all_live = false,
         }
     }
     if !all_live {
         return Some(None);
     }
-    Some(Some(PackDeps(set.into_iter().collect())))
+    let mut pd = PackDeps(deps);
+    pd.normalize();
+    Some(Some(pd))
 }
 
 /// Deduplicated pack-dependency helper used during tree/commit traversal.

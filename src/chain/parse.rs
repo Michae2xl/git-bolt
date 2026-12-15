@@ -102,7 +102,7 @@ fn validate_unknown_algo_token(rest: &[u8], header_name: &str, unknown: &mut BTr
     if token.is_empty() || !token.iter().all(|&b| b.is_ascii_graphic()) {
         return Err(ChainError::malformed(format!("malformed {header_name} algorithm token")));
     }
-    let tok_str = std::str::from_utf8(token).map_err(|_| ChainError::malformed(format!("non-ASCII {header_name} algorithm token")))?;
+    let tok_str = std::str::from_utf8(token).expect("ASCII graphic bytes are valid UTF-8");
     unknown.insert(tok_str.to_owned());
     Ok(())
 }
@@ -124,6 +124,26 @@ pub(super) enum BoltHeaderKind {
     Gitlink,
 }
 
+impl BoltHeaderKind {
+    const ALL: [Self; 3] = [Self::Tree, Self::Parent, Self::Gitlink];
+
+    const fn prefix(self) -> &'static [u8] {
+        match self {
+            Self::Tree => HEADER_TREE_PREFIX,
+            Self::Parent => HEADER_PARENT_PREFIX,
+            Self::Gitlink => HEADER_GITLINK_PREFIX,
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Tree => "bolt-tree",
+            Self::Parent => "bolt-parent",
+            Self::Gitlink => "bolt-gitlink",
+        }
+    }
+}
+
 pub(super) enum BoltHeaderAlgo<'a> {
     /// `None` = bare `blake3` missing args; `Some(args)` = `blake3 <args>`.
     Blake3(Option<&'a [u8]>),
@@ -131,15 +151,7 @@ pub(super) enum BoltHeaderAlgo<'a> {
 }
 
 pub(super) fn split_bolt_header(line: &[u8]) -> Option<(BoltHeaderKind, BoltHeaderAlgo<'_>)> {
-    let (kind, rest) = if let Some(r) = line.strip_prefix(HEADER_TREE_PREFIX) {
-        (BoltHeaderKind::Tree, r)
-    } else if let Some(r) = line.strip_prefix(HEADER_PARENT_PREFIX) {
-        (BoltHeaderKind::Parent, r)
-    } else if let Some(r) = line.strip_prefix(HEADER_GITLINK_PREFIX) {
-        (BoltHeaderKind::Gitlink, r)
-    } else {
-        return None;
-    };
+    let (kind, rest) = BoltHeaderKind::ALL.into_iter().find_map(|k| Some((k, line.strip_prefix(k.prefix())?)))?;
     let tok = HEADER_ALGO_TOKEN.as_bytes();
     let algo = match rest.strip_prefix(tok) {
         Some(b"") => BoltHeaderAlgo::Blake3(None),
@@ -161,18 +173,19 @@ fn parse_bolt_header_line(line: &[u8], has_continuation: bool, fmt: ObjectFormat
     let Some((kind, algo)) = split_bolt_header(line) else {
         return Ok(());
     };
-    let (header_name, missing_msg) = match kind {
+    let header_name = kind.name();
+    let missing_msg = match kind {
         BoltHeaderKind::Tree => {
             st.saw_any_tree = true;
-            ("bolt-tree", "missing arguments")
+            "missing arguments"
         }
         BoltHeaderKind::Parent => {
             st.saw_any_non_tree = true;
-            ("bolt-parent", "missing digest")
+            "missing digest"
         }
         BoltHeaderKind::Gitlink => {
             st.saw_any_non_tree = true;
-            ("bolt-gitlink", "missing arguments")
+            "missing arguments"
         }
     };
 
@@ -216,6 +229,46 @@ fn parse_bolt_header_line(line: &[u8], has_continuation: bool, fmt: ObjectFormat
     Ok(())
 }
 
+fn classify_parsed_commit(
+    tree_parents: Result<(GitOid, Vec<GitOid>), String>,
+    first_bolt_err: Option<ChainError>,
+    st: BoltHeaderState,
+    has_unknown_algos: bool,
+) -> Result<(GitOid, Vec<GitOid>, CommitClassOid), ChainError> {
+    let (tree, parents) = tree_parents.map_err(ChainError::malformed)?;
+    if let Some(err) = first_bolt_err {
+        return Err(err);
+    }
+    if st.saw_any_non_tree && !st.saw_any_tree {
+        return Err(ChainError::malformed("bolt-parent/bolt-gitlink header(s) without bolt-tree header"));
+    }
+    let class = match st.tree_claim {
+        None if st.parent_claims.is_empty() && st.gitlinks.is_empty() => {
+            if has_unknown_algos {
+                CommitClassOid::Unsupported
+            } else {
+                CommitClassOid::Plain
+            }
+        }
+        None => return Err(ChainError::malformed("bolt-parent/bolt-gitlink blake3 header(s) without bolt-tree header")),
+        Some((claim_tree, claim_dig)) => {
+            if st.parent_claims.len() != parents.len() {
+                return Err(ChainError::malformed(format!(
+                    "bolt-parent count ({}) does not match commit parent count ({})",
+                    st.parent_claims.len(),
+                    parents.len()
+                )));
+            }
+            if claim_tree != tree {
+                CommitClassOid::Stale
+            } else {
+                CommitClassOid::Carrying { expected_tree: claim_dig, expected_parents: st.parent_claims, gitlinks: st.gitlinks }
+            }
+        }
+    };
+    Ok((tree, parents, class))
+}
+
 /// Parse a raw commit's `tree`, `parent`, and `bolt-*` headers for `fmt`; on failure, still
 /// finishes collecting any valid unknown companion algorithm tokens alongside the first [`ChainError`].
 pub(super) fn parse_commit_detailed(raw: Vec<u8>, fmt: ObjectFormat) -> Result<ParsedCommitOid, (ChainError, Vec<String>)> {
@@ -232,43 +285,11 @@ pub(super) fn parse_commit_detailed(raw: Vec<u8>, fmt: ObjectFormat) -> Result<P
         }
     }
 
-    let unknown_algorithms: Vec<String> = st.unknown_algos.into_iter().collect();
-    let (tree, parents) = match tree_parents {
-        Ok(tp) => tp,
-        Err(e) => return Err((ChainError::malformed(e), unknown_algorithms)),
-    };
-    if let Some(err) = first_bolt_err {
-        return Err((err, unknown_algorithms));
+    let unknown_algorithms: Vec<String> = std::mem::take(&mut st.unknown_algos).into_iter().collect();
+    match classify_parsed_commit(tree_parents, first_bolt_err, st, !unknown_algorithms.is_empty()) {
+        Ok((tree, parents, class)) => Ok(ParsedCommitOid { raw, tree, parents, class, unknown_algorithms }),
+        Err(e) => Err((e, unknown_algorithms)),
     }
-    if st.saw_any_non_tree && !st.saw_any_tree {
-        return Err((ChainError::malformed("bolt-parent/bolt-gitlink header(s) without bolt-tree header"), unknown_algorithms));
-    }
-
-    let class = match st.tree_claim {
-        None if st.parent_claims.is_empty() && st.gitlinks.is_empty() => {
-            if unknown_algorithms.is_empty() {
-                CommitClassOid::Plain
-            } else {
-                CommitClassOid::Unsupported
-            }
-        }
-        None => return Err((ChainError::malformed("bolt-parent/bolt-gitlink blake3 header(s) without bolt-tree header"), unknown_algorithms)),
-        Some((claim_tree, claim_dig)) => {
-            if st.parent_claims.len() != parents.len() {
-                return Err((
-                    ChainError::malformed(format!("bolt-parent count ({}) does not match commit parent count ({})", st.parent_claims.len(), parents.len())),
-                    unknown_algorithms,
-                ));
-            }
-            if claim_tree != tree {
-                CommitClassOid::Stale
-            } else {
-                CommitClassOid::Carrying { expected_tree: claim_dig, expected_parents: st.parent_claims, gitlinks: st.gitlinks }
-            }
-        }
-    };
-
-    Ok(ParsedCommitOid { raw, tree, parents, class, unknown_algorithms })
 }
 
 /// Format-aware commit header parser (`ObjectFormat::Sha1` or `ObjectFormat::Sha256`).

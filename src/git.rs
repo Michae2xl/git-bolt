@@ -55,6 +55,14 @@ impl ObjectFormat {
         }
     }
 
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "sha1" => Some(Self::Sha1),
+            "sha256" => Some(Self::Sha256),
+            _ => None,
+        }
+    }
+
     pub const fn sig_header_prefix(self) -> &'static [u8] {
         match self {
             Self::Sha1 => b"gpgsig ",
@@ -116,17 +124,19 @@ impl GitOid {
 
     /// Parse a 40-hex SHA-1 or 64-hex SHA-256 Git OID, rejecting any other length.
     pub fn from_hex_auto(s: &str) -> Result<Self, String> {
-        match s.len() {
-            40 => decode_lower_hex::<20>(s).map(Self::Sha1),
-            64 => decode_lower_hex::<32>(s).map(Self::Sha256),
-            n => Err(format!("invalid git oid length {n} (expected 40 or 64)")),
-        }
+        let fmt = match s.len() {
+            40 => ObjectFormat::Sha1,
+            64 => ObjectFormat::Sha256,
+            n => return Err(format!("invalid git oid length {n} (expected 40 or 64)")),
+        };
+        Self::from_hex(s, fmt)
     }
 
     pub fn from_bytes(bytes: &[u8], fmt: ObjectFormat) -> Result<Self, String> {
+        let bad = |_| format!("expected {}-byte {} oid, got {} bytes", fmt.oid_len(), fmt.as_str(), bytes.len());
         match fmt {
-            ObjectFormat::Sha1 => bytes.try_into().map(Self::Sha1).map_err(|_| format!("expected 20-byte sha1 oid, got {} bytes", bytes.len())),
-            ObjectFormat::Sha256 => bytes.try_into().map(Self::Sha256).map_err(|_| format!("expected 32-byte sha256 oid, got {} bytes", bytes.len())),
+            ObjectFormat::Sha1 => bytes.try_into().map(Self::Sha1).map_err(bad),
+            ObjectFormat::Sha256 => bytes.try_into().map(Self::Sha256).map_err(bad),
         }
     }
 
@@ -219,13 +229,13 @@ pub fn resolve_real_git() -> Result<PathBuf, String> {
 /// recursion for `git` wrapper shims such as `jj-bolt-git`).
 pub fn resolve_real_git_with(env_override: &str, avoid_exe: Option<&Path>) -> Result<PathBuf, String> {
     let avoid_canon = avoid_exe.map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+    let is_avoided = |p: &Path| avoid_canon.as_deref().is_some_and(|a| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()) == a);
     if let Some(explicit_raw) = env::var_os(env_override).filter(|s| !s.is_empty()) {
         let p = PathBuf::from(explicit_raw);
         if !is_executable_file(&p) {
             return Err(format!("{env_override}={} is not an executable file", p.display()));
         }
-        let canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
-        if avoid_canon.as_deref() == Some(canon.as_path()) {
+        if is_avoided(&p) {
             return Err(format!("{env_override}={} points to the wrapper executable itself", p.display()));
         }
         return Ok(p);
@@ -255,11 +265,7 @@ pub fn resolve_real_git_with(env_override: &str, avoid_exe: Option<&Path>) -> Re
         .into_iter()
         .chain(git_core_path)
         .chain(fallbacks)
-        .filter(|p| is_executable_file(p))
-        .find(|p| {
-            let canon = fs::canonicalize(p).unwrap_or_else(|_| p.clone());
-            avoid_canon.as_deref() != Some(canon.as_path())
-        })
+        .find(|p| is_executable_file(p) && !is_avoided(p))
         .ok_or_else(|| format!("could not locate `git` executable on PATH (set {env_override} to override)"))
 }
 
@@ -278,16 +284,23 @@ pub(crate) fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+fn chomp_eol(b: &[u8]) -> &[u8] {
+    let b = b.strip_suffix(b"\n").unwrap_or(b);
+    b.strip_suffix(b"\r").unwrap_or(b)
+}
+
+fn git_failure(what: impl std::fmt::Display, out: &Output) -> String {
+    format!("{what}: {}", String::from_utf8_lossy(&out.stderr).trim())
+}
+
 struct BatchProc {
     child: Child,
-    stdin: Option<BufWriter<ChildStdin>>,
-    stdout: Option<BufReader<ChildStdout>>,
+    stdin: BufWriter<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
 }
 
 impl Drop for BatchProc {
     fn drop(&mut self) {
-        drop(self.stdin.take());
-        drop(self.stdout.take());
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -298,34 +311,25 @@ impl BatchProc {
         let mut cmd = scrubbed_git_cmd(real_git, Some(git_dir));
         cmd.args(["cat-file", "--batch-command"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         let mut child = cmd.spawn().map_err(|e| StoreError::failed(format!("spawn git cat-file --batch-command: {e}")))?;
-        let stdin = Some(BufWriter::new(child.stdin.take().ok_or_else(|| StoreError::failed("no cat-file stdin"))?));
-        let stdout = Some(BufReader::with_capacity(64 * 1024, child.stdout.take().ok_or_else(|| StoreError::failed("no cat-file stdout"))?));
+        let stdin = BufWriter::new(child.stdin.take().ok_or_else(|| StoreError::failed("no cat-file stdin"))?);
+        let stdout = BufReader::with_capacity(64 * 1024, child.stdout.take().ok_or_else(|| StoreError::failed("no cat-file stdout"))?);
         Ok(Self { child, stdin, stdout })
-    }
-
-    fn stdout_mut(&mut self) -> Result<&mut BufReader<ChildStdout>, StoreError> {
-        self.stdout.as_mut().ok_or_else(|| StoreError::failed("cat-file stdout closed"))
     }
 
     fn send_cmd(&mut self, verb: &str, oid: &GitOid) -> Result<(ObjKind, u64), StoreError> {
         let hex = oid.to_hex();
-        let stdin = self.stdin.as_mut().ok_or_else(|| StoreError::failed("cat-file stdin closed"))?;
-        writeln!(stdin, "{verb} {hex}").and_then(|()| stdin.flush()).map_err(|e| StoreError::failed(format!("cat-file write/flush: {e}")))?;
-        let line = read_bounded_batch_line(self.stdout_mut()?)?;
+        writeln!(self.stdin, "{verb} {hex}").and_then(|()| self.stdin.flush()).map_err(|e| StoreError::failed(format!("cat-file write/flush: {e}")))?;
+        let line = read_bounded_batch_line(&mut self.stdout)?;
         parse_batch_header(&line, oid, &hex)
     }
 
     fn read_trailing_lf(&mut self) -> Result<(), StoreError> {
         let mut nl = [0u8; 1];
-        self.stdout_mut()?.read_exact(&mut nl).map_err(|e| StoreError::failed(format!("cat-file trailing newline: {e}")))?;
+        self.stdout.read_exact(&mut nl).map_err(|e| StoreError::failed(format!("cat-file trailing newline: {e}")))?;
         if nl[0] != b'\n' {
             return Err(StoreError::failed("cat-file framing error: expected trailing newline"));
         }
         Ok(())
-    }
-
-    fn shutdown(self) {
-        drop(self);
     }
 }
 
@@ -337,7 +341,7 @@ pub struct GitRepo {
     pub object_format: ObjectFormat,
     work_tree_path: Option<PathBuf>,
     pub shallow: HashSet<Oid>,
-    pub(crate) shallow_oids: HashSet<GitOid>,
+    shallow_sha256: HashSet<[u8; 32]>,
     batch: Option<BatchProc>,
 }
 
@@ -391,7 +395,7 @@ impl GitRepo {
         cmd.args(["rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir", "--is-bare-repository", "--show-object-format"]);
         let out = cmd.output().map_err(|e| format!("failed to run git rev-parse: {e}"))?;
         if !out.status.success() {
-            return Err(format!("not a git repository: {}", String::from_utf8_lossy(&out.stderr).trim()));
+            return Err(git_failure("not a git repository", &out));
         }
         let stdout = out.stdout.strip_suffix(b"\n").unwrap_or(&out.stdout);
         let raw_lines: Vec<&[u8]> = stdout.split(|&b| b == b'\n').map(|l| l.strip_suffix(b"\r").unwrap_or(l)).collect();
@@ -410,14 +414,11 @@ impl GitRepo {
         let common_dir = path_from_bytes(raw_lines[1])?;
         let is_bare = raw_lines[2] == b"true";
         let fmt_str = std::str::from_utf8(raw_lines[3]).map_err(|_| "non-UTF-8 git object format".to_string())?;
-        let object_format = match fmt_str {
-            "sha1" => ObjectFormat::Sha1,
-            "sha256" => ObjectFormat::Sha256,
-            other => return Err(format!("unsupported git object format {other:?}; git-bolt supports sha1 and sha256")),
-        };
+        let object_format =
+            ObjectFormat::from_name(fmt_str).ok_or_else(|| format!("unsupported git object format {fmt_str:?}; git-bolt supports sha1 and sha256"))?;
 
         let mut shallow = HashSet::new();
-        let mut shallow_oids = HashSet::new();
+        let mut shallow_sha256 = HashSet::new();
         let shallow_file = common_dir.join("shallow");
         match fs::symlink_metadata(&shallow_file) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -432,13 +433,12 @@ impl GitRepo {
                     if s.is_empty() {
                         continue;
                     }
-                    let oid = GitOid::from_hex(s, object_format).map_err(|e| format!("malformed entry in {}: {e}", shallow_file.display()))?;
-                    match oid {
+                    match GitOid::from_hex(s, object_format).map_err(|e| format!("malformed entry in {}: {e}", shallow_file.display()))? {
                         GitOid::Sha1(b) => {
                             shallow.insert(b);
                         }
-                        GitOid::Sha256(_) => {
-                            shallow_oids.insert(oid);
+                        GitOid::Sha256(b) => {
+                            shallow_sha256.insert(b);
                         }
                     }
                 }
@@ -449,22 +449,21 @@ impl GitRepo {
         let work_tree_path = if is_bare || explicit_git_dir.is_some() {
             None
         } else {
-            let mut wt_cmd = scrubbed_git_cmd(&real_git, explicit_git_dir);
+            let mut wt_cmd = scrubbed_git_cmd(&real_git, None);
             if let Some(d) = dir {
                 wt_cmd.arg("-C").arg(d);
             }
             wt_cmd.args(["rev-parse", "--show-toplevel"]);
             match wt_cmd.output() {
                 Ok(o) if o.status.success() => {
-                    let raw = o.stdout.strip_suffix(b"\n").unwrap_or(&o.stdout);
-                    let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+                    let raw = chomp_eol(&o.stdout);
                     if raw.is_empty() { fallback_wt() } else { Some(path_from_bytes(raw)?) }
                 }
                 _ => fallback_wt(),
             }
         };
 
-        Ok(Self { real_git, git_dir, common_dir, is_bare, object_format, work_tree_path, shallow, shallow_oids, batch: None })
+        Ok(Self { real_git, git_dir, common_dir, is_bare, object_format, work_tree_path, shallow, shallow_sha256, batch: None })
     }
 
     /// Whether `oid` is an active shallow graft in this repository.
@@ -473,7 +472,7 @@ impl GitRepo {
     pub(crate) fn is_shallow_graft(&self, oid: &GitOid) -> bool {
         match (self.object_format, *oid) {
             (ObjectFormat::Sha1, GitOid::Sha1(b)) => self.shallow.contains(&b),
-            (ObjectFormat::Sha256, GitOid::Sha256(_)) => self.shallow_oids.contains(oid),
+            (ObjectFormat::Sha256, GitOid::Sha256(b)) => self.shallow_sha256.contains(&b),
             _ => false,
         }
     }
@@ -482,7 +481,7 @@ impl GitRepo {
     pub(crate) fn has_shallow_grafts(&self) -> bool {
         match self.object_format {
             ObjectFormat::Sha1 => !self.shallow.is_empty(),
-            ObjectFormat::Sha256 => !self.shallow_oids.is_empty(),
+            ObjectFormat::Sha256 => !self.shallow_sha256.is_empty(),
         }
     }
 
@@ -490,7 +489,7 @@ impl GitRepo {
     pub(crate) fn effective_shallow_oids(&self) -> HashSet<GitOid> {
         match self.object_format {
             ObjectFormat::Sha1 => self.shallow.iter().copied().map(GitOid::Sha1).collect(),
-            ObjectFormat::Sha256 => self.shallow_oids.clone(),
+            ObjectFormat::Sha256 => self.shallow_sha256.iter().copied().map(GitOid::Sha256).collect(),
         }
     }
 
@@ -532,7 +531,7 @@ impl GitRepo {
     pub fn rev_parse_oid(&self, rev: &str) -> Result<GitOid, String> {
         let out = self.run_output(["rev-parse", "--verify", "--end-of-options", rev])?;
         if !out.status.success() {
-            return Err(format!("cannot resolve revision {rev:?}: {}", String::from_utf8_lossy(&out.stderr).trim()));
+            return Err(git_failure(format_args!("cannot resolve revision {rev:?}"), &out));
         }
         let s = String::from_utf8_lossy(&out.stdout);
         GitOid::from_hex(s.trim(), self.object_format).map_err(|e| format!("bad oid for {rev:?}: {e}"))
@@ -546,10 +545,8 @@ impl GitRepo {
         if self.object_format == ObjectFormat::Sha1 { Ok(()) } else { Err(format!("{api} requires a sha1 repository; use {replacement} for sha256")) }
     }
 
-    fn decode_git_line(bytes: Vec<u8>, what: &str) -> Result<String, String> {
-        let raw = String::from_utf8(bytes).map_err(|_| format!("non-UTF-8 {what}"))?;
-        let trimmed = raw.strip_suffix('\n').unwrap_or(&raw);
-        Ok(trimmed.strip_suffix('\r').unwrap_or(trimmed).to_owned())
+    fn decode_git_line(bytes: &[u8], what: &str) -> Result<String, String> {
+        std::str::from_utf8(chomp_eol(bytes)).map(str::to_owned).map_err(|_| format!("non-UTF-8 {what}"))
     }
 
     /// Resolve `HEAD` as a symbolic ref name (`Some("refs/heads/...")`) or `None` if detached.
@@ -557,9 +554,9 @@ impl GitRepo {
     pub(crate) fn head_symref(&self) -> Result<Option<String>, String> {
         let out = self.run_output(["symbolic-ref", "-q", "HEAD"])?;
         match out.status.code() {
-            Some(0) => Ok(Some(Self::decode_git_line(out.stdout, "symbolic-ref HEAD")?)),
+            Some(0) => Ok(Some(Self::decode_git_line(&out.stdout, "symbolic-ref HEAD")?)),
             Some(1) => Ok(None),
-            _ => Err(format!("git symbolic-ref HEAD failed: {}", String::from_utf8_lossy(&out.stderr).trim())),
+            _ => Err(git_failure("git symbolic-ref HEAD failed", &out)),
         }
     }
 
@@ -569,21 +566,21 @@ impl GitRepo {
 
     pub fn config_get_checked(&self, key: &str) -> Result<Option<String>, String> {
         let out = self.run_output(["config", "--null", "--get", "--", key])?;
-        if out.status.success() {
-            let raw = out.stdout.strip_suffix(b"\0").ok_or_else(|| format!("unterminated git config value for {key}"))?;
-            let val = std::str::from_utf8(raw).map_err(|_| format!("non-UTF-8 git config value for {key}"))?;
-            return Ok(Some(val.to_owned()));
+        match out.status.code() {
+            Some(0) => {
+                let raw = out.stdout.strip_suffix(b"\0").ok_or_else(|| format!("unterminated git config value for {key}"))?;
+                let val = std::str::from_utf8(raw).map_err(|_| format!("non-UTF-8 git config value for {key}"))?;
+                Ok(Some(val.to_owned()))
+            }
+            Some(1) => Ok(None),
+            _ => Err(git_failure(format_args!("git config --get {key} failed"), &out)),
         }
-        if out.status.code() == Some(1) {
-            return Ok(None);
-        }
-        Err(format!("git config --get {key} failed: {}", String::from_utf8_lossy(&out.stderr).trim()))
     }
 
     pub fn hash_object_write_oid(&self, kind: ObjKind, bytes: &[u8]) -> Result<GitOid, String> {
         let out = self.run_output_with_input(["hash-object", "-w", "-t", kind.as_str(), "--stdin"], bytes)?;
         if !out.status.success() {
-            return Err(format!("git hash-object failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+            return Err(git_failure("git hash-object failed", &out));
         }
         GitOid::from_hex(String::from_utf8_lossy(&out.stdout).trim(), self.object_format)
     }
@@ -605,7 +602,7 @@ impl GitRepo {
         if !out.status.success() {
             return Ok(None);
         }
-        let trimmed = Self::decode_git_line(out.stdout, "refname")?;
+        let trimmed = Self::decode_git_line(&out.stdout, "refname")?;
         if trimmed.is_empty() {
             if String::from_utf8_lossy(&out.stderr).contains("is ambiguous") {
                 return Err(format!("revision {:?} is ambiguous (matches multiple refs)", sanitize_for_tty(rev)));
@@ -637,7 +634,7 @@ impl GitRepo {
         }
         let out = self.run_output(args)?;
         if !out.status.success() {
-            return Err(format!("git for-each-ref failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+            return Err(git_failure("git for-each-ref failed", &out));
         }
         let mut refs = Vec::new();
         for raw_line in out.stdout.split(|&b| b == b'\n') {
@@ -664,21 +661,6 @@ impl GitRepo {
         self.for_each_ref_oid(pattern)?.into_iter().map(|(r, o)| Ok((r, o.as_sha1()?))).collect()
     }
 
-    fn take_batch(&mut self) -> Result<BatchProc, StoreError> {
-        match self.batch.take() {
-            Some(p) => Ok(p),
-            None => BatchProc::spawn(&self.real_git, &self.git_dir),
-        }
-    }
-
-    fn finish_batch(&mut self, proc: BatchProc, keep: bool) {
-        if keep {
-            self.batch = Some(proc);
-        } else {
-            proc.shutdown();
-        }
-    }
-
     fn is_partial_clone(&self) -> bool {
         if self.config_get_checked("extensions.partialclone").ok().flatten().is_some() {
             return true;
@@ -697,20 +679,30 @@ impl GitRepo {
         e
     }
 
-    fn with_batch<T>(&mut self, f: impl FnOnce(&mut BatchProc) -> Result<T, StoreError>) -> Result<T, StoreError> {
-        let mut proc = self.take_batch()?;
-        let res = f(&mut proc);
-        let keep = match &res {
-            Ok(_) => true,
-            Err(e) => e.kind == StoreErrorKind::Missing,
+    /// Send one `cat-file --batch-command` verb and return the child session owned.
+    /// Callers re-park `self.batch = Some(proc)` ONLY after the entire reply is consumed;
+    /// any early return drops `proc` -> kill + reap so streams can never desynchronize.
+    fn begin_batch(&mut self, verb: &str, oid: &GitOid) -> Result<(BatchProc, ObjKind, u64), StoreError> {
+        let mut proc = match self.batch.take() {
+            Some(p) => p,
+            None => BatchProc::spawn(&self.real_git, &self.git_dir)?,
         };
-        self.finish_batch(proc, keep);
-        res.map_err(|e| self.annotate_missing(e))
+        match proc.send_cmd(verb, oid) {
+            Ok((kind, size)) => Ok((proc, kind, size)),
+            Err(e) => {
+                if e.kind == StoreErrorKind::Missing {
+                    self.batch = Some(proc);
+                }
+                Err(self.annotate_missing(e))
+            }
+        }
     }
 
     /// Query `(ObjKind, byte_len)` for `oid` via `info <oid>` without transferring object contents.
     pub fn object_info_oid(&mut self, oid: &GitOid) -> Result<(ObjKind, u64), StoreError> {
-        self.with_batch(|proc| proc.send_cmd("info", oid))
+        let (proc, kind, size) = self.begin_batch("info", oid)?;
+        self.batch = Some(proc);
+        Ok((kind, size))
     }
 
     pub fn object_info(&mut self, oid: &Oid) -> Result<(ObjKind, u64), StoreError> {
@@ -720,17 +712,16 @@ impl GitRepo {
     /// Read a complete metadata object (`Commit`, `Tree`, `Tag`, or bounded small `Blob`),
     /// checking `size <= MAX_METADATA_OBJECT_BYTES` BEFORE allocating.
     pub fn read_object_oid(&mut self, oid: &GitOid) -> Result<(ObjKind, Vec<u8>), StoreError> {
-        self.with_batch(|proc| {
-            let (kind, size) = proc.send_cmd("contents", oid)?;
-            let len = usize::try_from(size).map_err(|_| StoreError::failed("object size exceeds usize"))?;
-            if len > MAX_METADATA_OBJECT_BYTES {
-                return Err(StoreError::failed(format!("{} object {} exceeds 64 MiB limit ({len} bytes)", kind.as_str(), oid.to_hex())));
-            }
-            let mut buf = vec![0u8; len];
-            proc.stdout_mut()?.read_exact(&mut buf).map_err(|e| StoreError::failed(format!("cat-file body read: {e}")))?;
-            proc.read_trailing_lf()?;
-            Ok((kind, buf))
-        })
+        let (mut proc, kind, size) = self.begin_batch("contents", oid)?;
+        let len = usize::try_from(size).map_err(|_| StoreError::failed("object size exceeds usize"))?;
+        if len > MAX_METADATA_OBJECT_BYTES {
+            return Err(StoreError::failed(format!("{} object {} exceeds 64 MiB limit ({len} bytes)", kind.as_str(), oid.to_hex())));
+        }
+        let mut buf = vec![0u8; len];
+        proc.stdout.read_exact(&mut buf).map_err(|e| StoreError::failed(format!("cat-file body read: {e}")))?;
+        proc.read_trailing_lf()?;
+        self.batch = Some(proc);
+        Ok((kind, buf))
     }
 
     pub fn read_object(&mut self, oid: &Oid) -> Result<(ObjKind, Vec<u8>), StoreError> {
@@ -750,23 +741,18 @@ impl GitRepo {
         map_mismatch: impl FnOnce(ObjKind) -> E,
         consumer: impl FnOnce(u64, &mut dyn Read) -> Result<T, E>,
     ) -> Result<T, E> {
-        let mut proc = self.take_batch().map_err(&map_store)?;
-        let res: Result<T, (bool, E)> = (|| {
-            let (kind, size) = proc.send_cmd("contents", oid).map_err(|e| (e.kind == StoreErrorKind::Missing, map_store(self.annotate_missing(e))))?;
-            if kind != expected_kind {
-                return Err((false, map_mismatch(kind)));
-            }
-            let stdout = proc.stdout_mut().map_err(|e| (false, map_store(e)))?;
-            let mut limited = stdout.take(size);
-            let val = consumer(size, &mut limited).map_err(|e| (false, e))?;
-            if limited.limit() != 0 {
-                return Err((false, map_store(StoreError::failed("cat-file stream left unread bytes"))));
-            }
-            proc.read_trailing_lf().map_err(|e| (false, map_store(e)))?;
-            Ok(val)
-        })();
-        self.finish_batch(proc, matches!(&res, Ok(_) | Err((true, _))));
-        res.map_err(|(_, e)| e)
+        let (mut proc, kind, size) = self.begin_batch("contents", oid).map_err(&map_store)?;
+        if kind != expected_kind {
+            return Err(map_mismatch(kind));
+        }
+        let mut limited = proc.stdout.by_ref().take(size);
+        let val = consumer(size, &mut limited)?;
+        if limited.limit() != 0 {
+            return Err(map_store(StoreError::failed("cat-file stream left unread bytes")));
+        }
+        proc.read_trailing_lf().map_err(&map_store)?;
+        self.batch = Some(proc);
+        Ok(val)
     }
 }
 
@@ -787,20 +773,17 @@ fn read_bounded_batch_line(stdout: &mut BufReader<ChildStdout>) -> Result<String
 }
 
 fn parse_batch_header(header: &str, oid: &GitOid, hex: &str) -> Result<(ObjKind, u64), StoreError> {
-    let Some((got_hex, rest)) = header.split_once(' ') else {
-        return Err(StoreError::failed(format!("malformed cat-file header {header:?}")));
-    };
+    let malformed = || StoreError::failed(format!("malformed cat-file header {header:?}"));
+    let (got_hex, rest) = header.split_once(' ').ok_or_else(malformed)?;
     if got_hex != hex {
         return Err(StoreError::failed(format!("cat-file oid mismatch: expected {hex}, got {got_hex}")));
     }
     if rest == "missing" || rest == "ambiguous" {
         return Err(StoreError::missing_oid(oid));
     }
-    let Some((kind_s, size_s)) = rest.split_once(' ') else {
-        return Err(StoreError::failed(format!("malformed cat-file header {header:?}")));
-    };
+    let (kind_s, size_s) = rest.split_once(' ').ok_or_else(malformed)?;
     if size_s.contains(' ') {
-        return Err(StoreError::failed(format!("malformed cat-file header {header:?}")));
+        return Err(malformed());
     }
     let kind = ObjKind::from_bytes(kind_s.as_bytes()).map_err(StoreError::failed)?;
     let size = size_s.parse::<u64>().map_err(|e| StoreError::failed(format!("bad cat-file size: {e}")))?;

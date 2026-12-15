@@ -7,12 +7,14 @@ use super::{GitlinkMap, GitlinkOidMap, StagedDigests, gitlinks_to_oid_map, gitli
 use crate::cache::{PackDeps, merge_pack_deps};
 use crate::canonical::{
     B3Digest, CanonicalTreeEntryOid, CanonicalTreeTargetOid, ContextKeys, GitlinkTargetOid, MAX_TREE_DEPTH, SMALL_BLOB_THRESHOLD, build_canonical_commit,
-    encode_canonical_tree_oid, validate_sorted_unique,
+    encode_canonical_tree_oid, validate_sorted_unique, validate_tree_entry_name,
 };
 use crate::git::{GitOid, GitRepo, GitTreeEntry, ObjKind, Oid, parse_git_tree_oid, parse_tag_target_oid};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::vec::IntoIter;
+
+static EMPTY_GITLINKS: GitlinkOidMap = BTreeMap::new();
 
 /// Stream a blob from `git cat-file --batch-command` into single-threaded BLAKE3 (`CTX_FILE`).
 pub fn hash_blob_streaming_oid(repo: &mut GitRepo, ctx: &ContextKeys, oid: &GitOid, cache: &mut DigestCache) -> Result<B3Digest, ChainError> {
@@ -76,30 +78,49 @@ fn hash_blob_streaming_with_deps(
 
 const MAX_CHECKOUT_SCAN_NODES: usize = 100_000;
 
-fn path_in_allowed_roots(path: &Path, canon_child: &Path, canon_modules: Option<&Path>) -> bool {
-    let Ok(canon) = std::fs::canonicalize(path) else {
-        return false;
-    };
-    canon.starts_with(canon_child) || canon_modules.is_some_and(|m| canon.starts_with(m))
+struct ContainmentRoots<'a> {
+    child: &'a Path,
+    modules: Option<&'a Path>,
 }
 
-fn read_contained_pointer(
-    file: &Path,
-    meta: &std::fs::Metadata,
-    base: &Path,
-    prefix: Option<&str>,
-    canon_child: &Path,
-    canon_modules: Option<&Path>,
-) -> Option<PathBuf> {
-    const MAX_GITDIR_FILE_BYTES: u64 = 64 * 1024;
-    if !meta.file_type().is_file() || meta.len() > MAX_GITDIR_FILE_BYTES {
+impl ContainmentRoots<'_> {
+    fn contains(&self, path: &Path) -> bool {
+        std::fs::canonicalize(path).is_ok_and(|c| c.starts_with(self.child) || self.modules.is_some_and(|m| c.starts_with(m)))
+    }
+
+    fn read_pointer(&self, file: &Path, meta: &std::fs::Metadata, base: &Path, prefix: Option<&str>) -> Option<PathBuf> {
+        const MAX_GITDIR_FILE_BYTES: u64 = 64 * 1024;
+        if !meta.file_type().is_file() || meta.len() > MAX_GITDIR_FILE_BYTES {
+            return None;
+        }
+        let raw = std::fs::read_to_string(file).ok()?;
+        let line = raw.lines().next().unwrap_or("");
+        let target = prefix.map_or(Some(line), |p| line.strip_prefix(p))?.trim();
+        let resolved = base.join(target);
+        self.contains(&resolved).then_some(resolved)
+    }
+}
+
+fn validate_submodule_dir(canon_work_tree: &Path, canon_modules: Option<&Path>, child_path: &Path) -> Option<PathBuf> {
+    if !std::fs::symlink_metadata(child_path).ok()?.file_type().is_dir() {
         return None;
     }
-    let raw = std::fs::read_to_string(file).ok()?;
-    let line = raw.lines().next().unwrap_or("");
-    let target = prefix.map_or(Some(line), |p| line.strip_prefix(p))?.trim();
-    let resolved = base.join(target);
-    path_in_allowed_roots(&resolved, canon_child, canon_modules).then_some(resolved)
+    let canon_child = std::fs::canonicalize(child_path).ok().filter(|c| c.starts_with(canon_work_tree))?;
+    let roots = ContainmentRoots { child: &canon_child, modules: canon_modules };
+    let dot_git = child_path.join(".git");
+    let dg_meta = std::fs::symlink_metadata(&dot_git).ok()?;
+    let candidate_gitdir = if dg_meta.file_type().is_file() {
+        roots.read_pointer(&dot_git, &dg_meta, &canon_child, Some("gitdir:"))?
+    } else if dg_meta.file_type().is_dir() {
+        dot_git
+    } else {
+        return None;
+    };
+    let commondir_file = candidate_gitdir.join("commondir");
+    if let Ok(cm) = std::fs::symlink_metadata(&commondir_file) {
+        roots.read_pointer(&commondir_file, &cm, &candidate_gitdir, None)?;
+    }
+    Some(canon_child)
 }
 
 /// Open a checked-out submodule at `child_path` ONLY when `child_path` is a non-symlink directory
@@ -107,44 +128,12 @@ fn read_contained_pointer(
 /// containment roots before opening, and BOTH resolved `git_dir` and `common_dir` sit inside
 /// `canon_child` or `<super_common_dir>/modules/` (Audit round-3 A14 & round-4 hardening).
 fn open_contained_submodule(canon_work_tree: &Path, canon_modules: Option<&Path>, child_path: &Path) -> Result<Option<GitRepo>, String> {
-    let Ok(child_meta) = std::fs::symlink_metadata(child_path) else {
+    let Some(canon_child) = validate_submodule_dir(canon_work_tree, canon_modules, child_path) else {
         return Ok(None);
     };
-    if !child_meta.file_type().is_dir() {
-        return Ok(None);
-    }
-    let Ok(canon_child) = std::fs::canonicalize(child_path) else {
-        return Ok(None);
-    };
-    if !canon_child.starts_with(canon_work_tree) {
-        return Ok(None);
-    }
-    let dot_git = child_path.join(".git");
-    let Ok(dg_meta) = std::fs::symlink_metadata(&dot_git) else {
-        return Ok(None);
-    };
-    let candidate_gitdir = if dg_meta.file_type().is_file() {
-        let Some(r) = read_contained_pointer(&dot_git, &dg_meta, &canon_child, Some("gitdir:"), &canon_child, canon_modules) else {
-            return Ok(None);
-        };
-        r
-    } else if dg_meta.file_type().is_dir() {
-        dot_git.clone()
-    } else {
-        return Ok(None);
-    };
-    let commondir_file = candidate_gitdir.join("commondir");
-    if let Ok(cm) = std::fs::symlink_metadata(&commondir_file)
-        && read_contained_pointer(&commondir_file, &cm, &candidate_gitdir, None, &canon_child, canon_modules).is_none()
-    {
-        return Ok(None);
-    }
     let sub_repo = GitRepo::open(Some(&canon_child))?;
-    if path_in_allowed_roots(&sub_repo.git_dir, &canon_child, canon_modules) && path_in_allowed_roots(&sub_repo.common_dir, &canon_child, canon_modules) {
-        Ok(Some(sub_repo))
-    } else {
-        Ok(None)
-    }
+    let roots = ContainmentRoots { child: &canon_child, modules: canon_modules };
+    Ok((roots.contains(&sub_repo.git_dir) && roots.contains(&sub_repo.common_dir)).then_some(sub_repo))
 }
 
 /// Memoized object-only check for whether `oid` or any of its subtrees contains at
@@ -187,7 +176,7 @@ pub(super) fn walk_checked_out_gitlinks(
             return Err(ChainError::mismatch("expected tree while scanning gitlinks"));
         }
         for e in parse_git_tree_oid(&raw, repo.object_format).map_err(ChainError::mismatch)? {
-            crate::canonical::validate_tree_entry_name(&e.name).map_err(ChainError::malformed)?;
+            validate_tree_entry_name(&e.name).map_err(ChainError::malformed)?;
             #[cfg(unix)]
             let child_path = {
                 use std::os::unix::ffi::OsStrExt;
@@ -286,11 +275,10 @@ pub fn compute_commit_tree_digest_oid(repo: &mut GitRepo, ctx: &ContextKeys, com
     if kind != ObjKind::Commit {
         return Err(ChainError::not_a_commit(format!("object {} is {}, not commit", commit_oid.to_hex(), kind.as_str())));
     }
-    let parsed = super::parse::parse_commit_oid(raw, repo.object_format)?;
-    let empty = GitlinkOidMap::new();
+    let parsed = parse_commit_oid(raw, repo.object_format)?;
     let gl = match &parsed.class {
-        super::parse::CommitClassOid::Carrying { gitlinks, .. } => gitlinks,
-        _ => &empty,
+        CommitClassOid::Carrying { gitlinks, .. } => gitlinks,
+        _ => &EMPTY_GITLINKS,
     };
     let mut cache = DigestCache::memory_only();
     compute_tree_digest_oid(repo, ctx, &parsed.tree, gl, &mut cache)
@@ -309,8 +297,7 @@ pub fn compute_tree_digest(
 }
 
 pub(super) fn scan_tree_gitlink_coverage(repo: &mut GitRepo, root_oid: &GitOid, cache: &mut DigestCache) -> Result<SubmoduleCoverage, ChainError> {
-    let (_, cov, _) = walk_tree(repo, TreeWalkMode::ScanGitlinks, root_oid, cache)?;
-    Ok(cov)
+    Ok(walk_tree(repo, TreeWalkMode::ScanGitlinks, root_oid, cache)?.coverage())
 }
 
 pub(super) fn compute_tree_digest_with_coverage(
@@ -320,8 +307,10 @@ pub(super) fn compute_tree_digest_with_coverage(
     gitlinks: &GitlinkOidMap,
     cache: &mut DigestCache,
 ) -> Result<(B3Digest, SubmoduleCoverage, Option<PackDeps>), ChainError> {
-    let (dig_opt, cov, deps) = walk_tree(repo, TreeWalkMode::Digest { ctx, gitlinks }, root_oid, cache)?;
-    Ok((dig_opt.expect("digest walk always produces a digest"), cov, deps))
+    let res = walk_tree(repo, TreeWalkMode::Digest { ctx, gitlinks }, root_oid, cache)?;
+    let cov = res.coverage();
+    let (dig, deps) = res.digested.expect("digest walk always produces a digest");
+    Ok((dig, cov, deps))
 }
 
 pub(super) fn checked_add_cov(a: usize, b: usize) -> Result<usize, ChainError> {
@@ -339,18 +328,60 @@ fn legacy_gitlink_target(oid: GitOid) -> GitlinkTargetOid {
     }
 }
 
+#[derive(Clone, Copy)]
 enum TreeWalkMode<'a> {
     ScanGitlinks,
     Digest { ctx: &'a ContextKeys, gitlinks: &'a GitlinkOidMap },
 }
 
+impl<'a> TreeWalkMode<'a> {
+    const fn ctx(self) -> Option<&'a ContextKeys> {
+        match self {
+            Self::ScanGitlinks => None,
+            Self::Digest { ctx, .. } => Some(ctx),
+        }
+    }
+
+    fn gitlinks(self) -> &'a GitlinkOidMap {
+        match self {
+            Self::ScanGitlinks => &EMPTY_GITLINKS,
+            Self::Digest { gitlinks, .. } => gitlinks,
+        }
+    }
+
+    const fn needs_digest(self) -> bool {
+        matches!(self, Self::Digest { .. })
+    }
+
+    fn uses_plain_cache(self) -> bool {
+        self.gitlinks().is_empty()
+    }
+}
+
 #[derive(Clone)]
 struct TreeChildResult {
-    digest: Option<B3Digest>,
+    digested: Option<(B3Digest, Option<PackDeps>)>,
     height: usize,
     legacy_gl: usize,
     asserted_gl: usize,
-    deps: Option<PackDeps>,
+}
+
+impl TreeChildResult {
+    fn from_plain_memo(m: PlainTreeMemo, need_digest: bool) -> Self {
+        Self { digested: if need_digest { m.digested } else { None }, height: m.height, legacy_gl: m.legacy_gitlinks, asserted_gl: 0 }
+    }
+
+    const fn coverage(&self) -> SubmoduleCoverage {
+        SubmoduleCoverage { legacy_sha1_gitlinks: self.legacy_gl, asserted_blake3_gitlinks: self.asserted_gl, verified_submodules: 0 }
+    }
+}
+
+fn lookup_plain_tree(mode: TreeWalkMode<'_>, cache: &mut DigestCache, oid: &GitOid) -> Option<TreeChildResult> {
+    if !mode.uses_plain_cache() {
+        return None;
+    }
+    let need_digest = mode.needs_digest();
+    cache.get_plain_tree_memo(oid).filter(|m| !need_digest || m.digested.is_some()).map(|m| TreeChildResult::from_plain_memo(m, need_digest))
 }
 
 struct TreeFrame {
@@ -365,12 +396,12 @@ struct TreeFrame {
 }
 
 impl TreeFrame {
-    fn accept_child(&mut self, entry: GitTreeEntry, child: TreeChildResult, need_digest: bool) -> Result<(), ChainError> {
+    fn accept_child(&mut self, entry: GitTreeEntry, child: TreeChildResult) -> Result<(), ChainError> {
         self.max_child_height = self.max_child_height.max(child.height);
         self.legacy_gl = checked_add_cov(self.legacy_gl, child.legacy_gl)?;
         self.asserted_gl = checked_add_cov(self.asserted_gl, child.asserted_gl)?;
-        if need_digest && let Some(dig) = child.digest {
-            self.deps = merge_pack_deps(self.deps.take(), child.deps.as_ref());
+        if let Some((dig, deps)) = child.digested {
+            self.deps = merge_pack_deps(self.deps.take(), deps.as_ref());
             self.canon.push(canon_entry(entry, CanonicalTreeTargetOid::Tree(dig)));
         }
         Ok(())
@@ -382,44 +413,32 @@ fn load_tree_frame(
     cache: &DigestCache,
     oid: GitOid,
     incoming: Option<GitTreeEntry>,
-    label: &str,
-    need_digest: bool,
-    use_plain_cache: bool,
+    mode: TreeWalkMode<'_>,
 ) -> Result<TreeFrame, ChainError> {
+    let label = if incoming.is_some() { "subtree" } else { "tree" };
     let (kind, raw) = repo.read_object_oid(&oid).map_err(ChainError::store)?;
     if kind != ObjKind::Tree {
         return Err(ChainError::mismatch(format!("expected {label} for {}, got {}", oid.to_hex(), kind.as_str())));
     }
     let entries = parse_git_tree_oid(&raw, repo.object_format).map_err(ChainError::mismatch)?;
-    if need_digest {
+    if mode.needs_digest() {
+        // Deliberately pre-validate sort order and uniqueness before resolving children so a
+        // malformed tree with a missing child still surfaces `Mismatch` rather than `Incomplete`.
         validate_sorted_unique(entries.iter().map(|e| (e.name.as_slice(), e.is_dir)), entries.len()).map_err(ChainError::mismatch)?;
     }
-    let deps = if need_digest && use_plain_cache { cache.object_pack_deps(&oid) } else { None };
+    let deps = if mode.needs_digest() && mode.uses_plain_cache() { cache.object_pack_deps(&oid) } else { None };
     Ok(TreeFrame { oid, incoming, entries: entries.into_iter(), canon: Vec::new(), max_child_height: 0, legacy_gl: 0, asserted_gl: 0, deps })
 }
 
-fn walk_tree(
-    repo: &mut GitRepo,
-    mode: TreeWalkMode<'_>,
-    root_oid: &GitOid,
-    cache: &mut DigestCache,
-) -> Result<(Option<B3Digest>, SubmoduleCoverage, Option<PackDeps>), ChainError> {
+fn walk_tree(repo: &mut GitRepo, mode: TreeWalkMode<'_>, root_oid: &GitOid, cache: &mut DigestCache) -> Result<TreeChildResult, ChainError> {
     ensure_oid_matches_repo(repo, root_oid)?;
-    let empty_gl = GitlinkOidMap::new();
-    let (ctx, gitlinks) = match mode {
-        TreeWalkMode::ScanGitlinks => (None, &empty_gl),
-        TreeWalkMode::Digest { ctx, gitlinks } => (Some(ctx), gitlinks),
-    };
-    let need_digest = ctx.is_some();
-    let use_plain_cache = gitlinks.is_empty();
-    if use_plain_cache
-        && let Some(m) = cache.get_plain_tree_memo(root_oid)
-        && (!need_digest || m.digested.is_some())
-    {
-        return Ok((m.digest(), SubmoduleCoverage { legacy_sha1_gitlinks: m.legacy_gitlinks, asserted_blake3_gitlinks: 0, verified_submodules: 0 }, m.deps()));
+    if let Some(hit) = lookup_plain_tree(mode, cache, root_oid) {
+        return Ok(hit);
     }
 
-    let mut stack = vec![load_tree_frame(repo, cache, *root_oid, None, "tree", need_digest, use_plain_cache)?];
+    let gitlinks = mode.gitlinks();
+    let need_digest = mode.needs_digest();
+    let mut stack = vec![load_tree_frame(repo, cache, *root_oid, None, mode)?];
     let mut active = HashSet::new();
     active.insert(*root_oid);
     let mut local_trees: HashMap<GitOid, TreeChildResult> = HashMap::new();
@@ -445,30 +464,20 @@ fn walk_tree(
                     top.canon.push(canon_entry(e, CanonicalTreeTargetOid::Gitlink(target)));
                 }
             } else if e.is_dir {
-                let cached = if use_plain_cache {
-                    cache.get_plain_tree_memo(&e.oid).filter(|m| !need_digest || m.digested.is_some()).map(|m| TreeChildResult {
-                        digest: m.digest(),
-                        height: m.height,
-                        legacy_gl: m.legacy_gitlinks,
-                        asserted_gl: 0,
-                        deps: m.deps(),
-                    })
-                } else {
-                    local_trees.get(&e.oid).cloned()
-                };
+                let cached = lookup_plain_tree(mode, cache, &e.oid).or_else(|| (!mode.uses_plain_cache()).then(|| local_trees.get(&e.oid).cloned()).flatten());
                 if let Some(child) = cached {
                     if cur_depth + child.height > MAX_TREE_DEPTH {
                         return Err(ChainError::mismatch("git tree cycle or excessive depth"));
                     }
-                    top.accept_child(e, child, need_digest)?;
+                    top.accept_child(e, child)?;
                 } else {
                     if cur_depth >= MAX_TREE_DEPTH || !active.insert(e.oid) {
                         return Err(ChainError::mismatch("git tree cycle or excessive depth"));
                     }
-                    let frame = load_tree_frame(repo, cache, e.oid, Some(e), "subtree", need_digest, use_plain_cache)?;
+                    let frame = load_tree_frame(repo, cache, e.oid, Some(e), mode)?;
                     stack.push(frame);
                 }
-            } else if let Some(ctx) = ctx {
+            } else if let Some(ctx) = mode.ctx() {
                 let (d, bdeps) = hash_blob_streaming_with_deps(repo, ctx, &e.oid, cache)?;
                 top.deps = merge_pack_deps(top.deps.take(), bdeps.as_ref());
                 top.canon.push(canon_entry(e, CanonicalTreeTargetOid::Blob(d)));
@@ -476,32 +485,29 @@ fn walk_tree(
         } else {
             let done = stack.pop().unwrap();
             active.remove(&done.oid);
-            let dig_opt = match ctx {
+            let digested = match mode.ctx() {
                 Some(ctx) => {
                     let encoded = encode_canonical_tree_oid(&done.canon).map_err(ChainError::mismatch)?;
-                    Some(ctx.hash_dir(&encoded))
+                    Some((ctx.hash_dir(&encoded), done.deps))
                 }
                 None => None,
             };
             let height = done.max_child_height + 1;
-            let child = TreeChildResult { digest: dig_opt, height, legacy_gl: done.legacy_gl, asserted_gl: done.asserted_gl, deps: done.deps };
-            if use_plain_cache {
-                cache.put_tree_plain(done.oid, PlainTreeMemo { height, legacy_gitlinks: done.legacy_gl, digested: dig_opt.map(|d| (d, child.deps.clone())) });
+            let child = TreeChildResult { digested, height, legacy_gl: done.legacy_gl, asserted_gl: done.asserted_gl };
+            if mode.uses_plain_cache() {
+                cache.put_tree_plain(done.oid, PlainTreeMemo { height, legacy_gitlinks: done.legacy_gl, digested: child.digested.clone() });
             } else {
-                local_trees.insert(done.oid, TreeChildResult { deps: None, ..child.clone() });
+                let local_dig = child.digested.as_ref().map(|&(d, _)| (d, None));
+                local_trees.insert(done.oid, TreeChildResult { digested: local_dig, ..child });
             }
             if let Some(parent) = stack.last_mut() {
                 let entry = done.incoming.expect("non-root tree frame carries its parent entry");
-                parent.accept_child(entry, child, need_digest)?;
+                parent.accept_child(entry, child)?;
             } else {
                 if need_digest && matched_gitlinks.len() != gitlinks.len() {
                     return Err(ChainError::malformed("unmatched bolt-gitlink header(s) not present in commit tree"));
                 }
-                return Ok((
-                    dig_opt,
-                    SubmoduleCoverage { legacy_sha1_gitlinks: done.legacy_gl, asserted_blake3_gitlinks: done.asserted_gl, verified_submodules: 0 },
-                    child.deps,
-                ));
+                return Ok(child);
             }
         }
     }
@@ -577,14 +583,11 @@ pub(super) fn compute_commit_digest_with_deps(
                 // shallow truncation, and if it IS a `.git/shallow` graft, mark it shallow-blocked
                 // instead of early-returning so every sibling merge arm above declared grafts is
                 // still fully verified (never masking a missing blob on another arm!).
-                let empty_gl = GitlinkOidMap::new();
-                let (tree_dig, _, tree_deps) = compute_tree_digest_with_coverage(repo, ctx, &p.tree, &empty_gl, cache)?;
+                let (tree_dig, _, tree_deps) = compute_tree_digest_with_coverage(repo, ctx, &p.tree, &EMPTY_GITLINKS, cache)?;
                 if repo.is_shallow_graft(&oid) && !p.parents.is_empty() {
                     active.remove(&oid);
                     shallow_blocked.insert(oid);
-                    if first_shallow_graft.is_none() {
-                        first_shallow_graft = Some(oid);
-                    }
+                    first_shallow_graft.get_or_insert(oid);
                     continue;
                 }
                 let missing_parents: Vec<GitOid> =

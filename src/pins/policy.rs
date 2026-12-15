@@ -115,33 +115,39 @@ pub fn validate_remote_spec(spec: &str, allow_custom_remotes: bool) -> Result<()
         }
         return Err(format!("refusing custom URL remote specifier {:?} (pass --allow-custom-remotes or --map to opt in)", sanitize_for_tty(spec)));
     }
-    let parts: Vec<&str> = spec.split('/').collect();
-    if parts.len() == 2 && is_valid_repo_segment(parts[0]) && is_valid_repo_segment(parts[1]) {
-        return Ok(());
+    if let Some((owner, repo)) = spec.split_once('/') {
+        if !repo.contains('/') && is_valid_repo_segment(owner) && is_valid_repo_segment(repo) {
+            return Ok(());
+        }
     }
     Err(format!("unsupported remote repository specifier {:?} (expected `owner/repo`)", sanitize_for_tty(spec)))
 }
 
-/// Parse a strict `# git-bolt-policy-v2` file.
-pub fn parse_policy_file(path: &Path, label: &str) -> Result<PolicyLayer, String> {
+fn for_each_headered_line(path: &Path, expected_header: &str, kind: &str, mut f: impl FnMut(usize, &str) -> Result<(), String>) -> Result<(), String> {
     let raw = read_bounded_regular_file(path)?;
     let mut lines = raw.lines().enumerate();
     let Some((_, first)) = lines.next() else {
-        return Err(format!("{}:1: empty policy file (expected header {POLICY_HEADER:?})", path.display()));
+        return Err(format!("{}:1: empty {kind} (expected header {expected_header:?})", path.display()));
     };
-    if first.trim_end_matches('\r') != POLICY_HEADER {
-        return Err(format!("{}:1: expected header {POLICY_HEADER:?}", path.display()));
+    if first.trim_end_matches('\r') != expected_header {
+        return Err(format!("{}:1: expected header {expected_header:?}", path.display()));
     }
+    for (idx, raw_line) in lines {
+        f(idx + 1, raw_line.trim_end_matches('\r'))?;
+    }
+    Ok(())
+}
 
+/// Parse a strict `# git-bolt-policy-v2` file.
+pub fn parse_policy_file(path: &Path, label: &str) -> Result<PolicyLayer, String> {
     let mut unlisted: Option<UnlistedPolicy> = None;
     let mut signed_tags: BTreeMap<String, PinScope> = BTreeMap::new();
     let mut required_pins: BTreeMap<String, PinScope> = BTreeMap::new();
 
-    for (idx, raw_line) in lines {
-        let lineno = idx + 1;
+    for_each_headered_line(path, POLICY_HEADER, "policy file", |lineno, raw_line| {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
-            continue;
+            return Ok(());
         }
         if let Some(rest) = line.strip_prefix("unlisted") {
             let Some(rhs) = rest.trim_start().strip_prefix('=') else {
@@ -151,65 +157,60 @@ pub fn parse_policy_file(path: &Path, label: &str) -> Result<PolicyLayer, String
                 return Err(format!("{}:{lineno}: duplicate `unlisted` directive", path.display()));
             }
             unlisted = Some(UnlistedPolicy::parse(rhs.trim()).map_err(|e| format!("{}:{lineno}: {e}", path.display()))?);
-            continue;
+            return Ok(());
         }
 
-        let toks: Vec<&str> = line.split_whitespace().collect();
-        let (directive, target) = match toks[0] {
+        let mut toks = line.split_whitespace();
+        let (directive, target) = match toks.next().unwrap_or("") {
             "signed-tag" => ("signed-tag", &mut signed_tags),
             "pin" => ("pin", &mut required_pins),
             other => return Err(format!("{}:{lineno}: unknown policy directive {:?}", path.display(), sanitize_for_tty(other))),
         };
-        if toks.len() != 2 && toks.len() != 3 {
+        let (Some(repo_tok), scope_tok, None) = (toks.next(), toks.next(), toks.next()) else {
             return Err(format!("{}:{lineno}: expected `{directive} <owner/repo> [tree|commit]`", path.display()));
-        }
-        validate_remote_spec(toks[1], true).map_err(|e| format!("{}:{lineno}: {e}", path.display()))?;
-        let repo = normalize_repo_key(toks[1]);
-        let scope = if toks.len() == 3 { PinScope::parse(toks[2]).map_err(|e| format!("{}:{lineno}: {e}", path.display()))? } else { PinScope::Tree };
+        };
+        validate_remote_spec(repo_tok, true).map_err(|e| format!("{}:{lineno}: {e}", path.display()))?;
+        let repo = normalize_repo_key(repo_tok);
+        let scope = scope_tok.map_or(Ok(PinScope::Tree), PinScope::parse).map_err(|e| format!("{}:{lineno}: {e}", path.display()))?;
         if target.insert(repo.clone(), scope).is_some() {
             return Err(format!("{}:{lineno}: duplicate `{directive}` rule for {repo:?}", path.display()));
         }
-    }
+        Ok(())
+    })?;
 
     Ok(PolicyLayer { label: label.to_owned(), unlisted: unlisted.unwrap_or(UnlistedPolicy::Error), signed_tags, required_pins })
 }
 
 /// Parse a strict `# git-bolt-pins-v2` `.bolt/pins.lock` file.
 pub fn parse_lockfile(path: &Path) -> Result<BTreeMap<(String, GitOid), LockEntry>, String> {
-    let raw = read_bounded_regular_file(path)?;
-    let mut lines = raw.lines().enumerate();
-    let Some((_, first)) = lines.next() else {
-        return Err(format!("{}:1: empty lockfile (expected header {LOCKFILE_HEADER:?})", path.display()));
-    };
-    if first.trim_end_matches('\r') != LOCKFILE_HEADER {
-        return Err(format!("{}:1: expected header {LOCKFILE_HEADER:?}", path.display()));
-    }
-
     let mut out: BTreeMap<(String, GitOid), LockEntry> = BTreeMap::new();
-    for (idx, raw_line) in lines {
-        let lineno = idx + 1;
-        let line = raw_line.trim_end_matches('\r');
+    for_each_headered_line(path, LOCKFILE_HEADER, "lockfile", |lineno, line| {
         if line.is_empty() || line.starts_with('#') {
-            continue;
+            return Ok(());
         }
-        let cols: Vec<&str> = line.split('\t').collect();
-        if cols.len() != 3 {
+        let mut cols = line.split('\t');
+        let (Some(repo_col), Some(oid_col), Some(digest_col), None) = (cols.next(), cols.next(), cols.next(), cols.next()) else {
             return Err(format!("{}:{lineno}: expected 3 tab-separated columns `<repo>\\t<oid>\\t(tree|commit):blake3:<64-hex>`", path.display()));
-        }
-        validate_remote_spec(cols[0], true).map_err(|e| format!("{}:{lineno}: {e}", path.display()))?;
-        let repo = normalize_repo_key(cols[0]);
-        let oid = GitOid::from_hex_auto(cols[1]).map_err(|e| format!("{}:{lineno}: {e}", path.display()))?;
-        let (scope, hex) = cols[2].split_once(":blake3:").and_then(|(s, h)| PinScope::parse(s).ok().map(|sc| (sc, h))).ok_or_else(|| {
+        };
+        validate_remote_spec(repo_col, true).map_err(|e| format!("{}:{lineno}: {e}", path.display()))?;
+        let repo = normalize_repo_key(repo_col);
+        let oid = GitOid::from_hex_auto(oid_col).map_err(|e| format!("{}:{lineno}: {e}", path.display()))?;
+        let (scope, hex) = digest_col.split_once(":blake3:").and_then(|(s, h)| PinScope::parse(s).ok().map(|sc| (sc, h))).ok_or_else(|| {
             format!(
                 "{}:{lineno}: invalid digest column {:?} (expected `tree:blake3:<64-hex>` or `commit:blake3:<64-hex>`)",
                 path.display(),
-                sanitize_for_tty(cols[2])
+                sanitize_for_tty(digest_col)
             )
         })?;
         let digest = decode_lower_hex::<32>(hex).map_err(|e| format!("{}:{lineno}: invalid blake3 digest: {e}", path.display()))?;
         let entry = LockEntry { scope, digest };
-        if let Some(&prev) = out.get(&(repo.clone(), oid)) {
-            if prev != entry {
+        match out.entry((repo, oid)) {
+            std::collections::btree_map::Entry::Vacant(v) => {
+                v.insert(entry);
+            }
+            std::collections::btree_map::Entry::Occupied(o) if *o.get() != entry => {
+                let prev = *o.get();
+                let (repo, _) = o.key();
                 return Err(format!(
                     "{}:{lineno}: conflicting lockfile entries for {}@{}: {}:{} vs {}:{}",
                     path.display(),
@@ -221,10 +222,10 @@ pub fn parse_lockfile(path: &Path) -> Result<BTreeMap<(String, GitOid), LockEntr
                     to_hex(&entry.digest)
                 ));
             }
-        } else {
-            out.insert((repo, oid), entry);
+            std::collections::btree_map::Entry::Occupied(_) => {}
         }
-    }
+        Ok(())
+    })?;
     Ok(out)
 }
 
@@ -321,7 +322,8 @@ fn is_yaml_block_scalar_header(r: &str) -> bool {
     true
 }
 
-/// Return true if `code` (already comment-stripped) contains a YAML mapping key named `uses`
+/// True when `bytes[i]` is a YAML mapping value separator `:` (not an embedded colon such
+/// as `https://...` or `ubuntu:22.04`).
 fn is_yaml_colon_sep(bytes: &[u8], i: usize) -> bool {
     bytes[i] == b':' && (i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace() || matches!(bytes[i + 1], b',' | b'}' | b']'))
 }
@@ -477,13 +479,7 @@ fn detect_unsupported_uses_syntax(after_dash: &str, in_flow: bool) -> Option<&'s
     if stripped.starts_with('*') {
         return Some("YAML alias mapping key (`*...`) is not supported; use plain `uses: owner/repo@<sha>`");
     }
-    if stripped != after_dash
-        && stripped
-            .strip_prefix("uses")
-            .or_else(|| stripped.strip_prefix("\"uses\""))
-            .or_else(|| stripped.strip_prefix("'uses'"))
-            .is_some_and(|r| r.trim_start().starts_with(':'))
-    {
+    if stripped != after_dash && stripped.strip_prefix("uses").is_some_and(|r| r.trim_start().starts_with(':')) {
         return Some("anchored, tagged, or document-prefixed `uses:` key is not supported; use plain `uses: owner/repo@<sha>`");
     }
     let is_flow_line = in_flow || line_opens_flow(after_dash);
@@ -493,6 +489,12 @@ fn detect_unsupported_uses_syntax(after_dash: &str, in_flow: bool) -> Option<&'s
     None
 }
 
+enum UsesLine {
+    Pin(WorkflowPin),
+    IgnoredUses,
+    NonUses,
+}
+
 #[derive(Default)]
 struct YamlBlockState {
     block_indent: Option<usize>,
@@ -500,59 +502,54 @@ struct YamlBlockState {
 }
 
 impl YamlBlockState {
-    fn step_in_block(&mut self, line: &str) -> bool {
+    fn scan_line(&mut self, source: &Path, line_no: usize, line: &str) -> Result<Option<WorkflowPin>, String> {
         let indent = line.bytes().take_while(|&b| b == b' ').count();
         let trimmed = line.trim_start();
         if let Some(bi) = self.block_indent {
             if trimmed.is_empty() || indent > bi {
-                return true;
+                return Ok(None);
             }
             self.block_indent = None;
         }
-        false
-    }
-
-    fn note_non_uses_line(&mut self, line: &str) {
-        let indent = line.bytes().take_while(|&b| b == b' ').count();
-        let trimmed = line.trim_start();
         if trimmed.is_empty() || trimmed.starts_with('#') {
-            return;
+            return Ok(None);
         }
         let code = strip_yaml_comment_outside_quotes(trimmed);
-        // Measure the actual mapping-key column so `- name: |` followed by sibling `uses:`
-        // at column `indent + 2` exits the block scalar cleanly instead of skipping `uses:`.
         let after_dash = strip_yaml_dash(code);
-        let key_indent = indent + (code.len() - after_dash.len());
-        if let Some((key, rhs)) = after_dash.split_once(':') {
-            if key.trim() == "uses" {
-                return;
+        match parse_uses_after_dash(source, line_no, after_dash, self.flow_depth > 0)? {
+            UsesLine::Pin(pin) => Ok(Some(pin)),
+            UsesLine::IgnoredUses => Ok(None),
+            UsesLine::NonUses => {
+                // Measure the actual mapping-key column so `- name: |` followed by sibling `uses:`
+                // at column `indent + 2` exits the block scalar cleanly instead of skipping `uses:`.
+                let key_indent = indent + (code.len() - after_dash.len());
+                if let Some((key, rhs)) = after_dash.split_once(':') {
+                    if key.trim() == "uses" {
+                        return Ok(None);
+                    }
+                    if is_yaml_block_scalar_header(rhs.trim()) {
+                        self.block_indent = Some(key_indent);
+                        return Ok(None);
+                    }
+                }
+                // Only track flow bracket depth when already inside a flow collection or when this
+                // line actually opens a flow collection, so unbalanced `[`/`{` in plain block values
+                // like `- name: Build [linux` do not poison subsequent block `uses:` lines.
+                if self.flow_depth > 0 || line_opens_flow(after_dash) {
+                    self.flow_depth = self.flow_depth.saturating_add_signed(flow_depth_delta(code));
+                }
+                Ok(None)
             }
-            if is_yaml_block_scalar_header(rhs.trim()) {
-                self.block_indent = Some(key_indent);
-                return;
-            }
-        }
-        // Only track flow bracket depth when already inside a flow collection or when this
-        // line actually opens a flow collection, so unbalanced `[`/`{` in plain block values
-        // like `- name: Build [linux` do not poison subsequent block `uses:` lines.
-        if self.flow_depth > 0 || line_opens_flow(after_dash) {
-            let delta = flow_depth_delta(code);
-            self.flow_depth = self.flow_depth.saturating_add_signed(delta);
         }
     }
 }
 
-fn parse_workflow_uses_line_with_flow(source: &Path, line_no: usize, line: &str, in_flow: bool) -> Result<Option<WorkflowPin>, String> {
-    let trimmed = line.trim_start();
-    if trimmed.is_empty() || trimmed.starts_with('#') {
-        return Ok(None);
-    }
-    let after_dash = strip_yaml_dash(strip_yaml_comment_outside_quotes(trimmed));
+fn parse_uses_after_dash(source: &Path, line_no: usize, after_dash: &str, in_flow: bool) -> Result<UsesLine, String> {
     let Some(rhs) = (!in_flow).then(|| after_dash.strip_prefix("uses").and_then(|s| s.trim_start().strip_prefix(':'))).flatten() else {
         if let Some(reason) = detect_unsupported_uses_syntax(after_dash, in_flow) {
             return Err(format!("{}:{line_no}: {reason}", source.display()));
         }
-        return Ok(None);
+        return Ok(UsesLine::NonUses);
     };
     let val = split_yaml_value(rhs);
     if val.is_empty() || val.starts_with('|') || val.starts_with('>') || val.starts_with('&') || val.starts_with('*') || val.contains("${{") {
@@ -563,20 +560,22 @@ fn parse_workflow_uses_line_with_flow(source: &Path, line_no: usize, line: &str,
         ));
     }
     if val.starts_with("./") || val.starts_with(".\\") || val.starts_with("docker://") {
-        return Ok(None);
+        return Ok(UsesLine::IgnoredUses);
     }
     let Some((target, git_ref)) = val.rsplit_once('@') else {
         return Err(format!("{}:{line_no}: `uses:` entry {:?} is missing `@<ref>`", source.display(), sanitize_for_tty(val)));
     };
-    let mut segs = target.split('/');
-    let owner = segs.next().unwrap_or("");
-    let repo_name = segs.next().unwrap_or("");
+    let Some((owner, rest)) = target.split_once('/') else {
+        return Err(format!("{}:{line_no}: invalid GitHub `owner/repo` in `uses:` {:?}", source.display(), sanitize_for_tty(val)));
+    };
+    let (repo_name, subpath) = match rest.split_once('/') {
+        Some((r, sub)) => (r, Some(sub.to_owned())),
+        None => (rest, None),
+    };
     if !is_valid_repo_segment(owner) || !is_valid_repo_segment(repo_name) {
         return Err(format!("{}:{line_no}: invalid GitHub `owner/repo` in `uses:` {:?}", source.display(), sanitize_for_tty(val)));
     }
-    let rest_segs: Vec<&str> = segs.collect();
-    let subpath = if rest_segs.is_empty() { None } else { Some(rest_segs.join("/")) };
-    Ok(Some(WorkflowPin {
+    Ok(UsesLine::Pin(WorkflowPin {
         source: source.to_path_buf(),
         line_no,
         repo: format!("{}/{}", owner.to_ascii_lowercase(), repo_name.to_ascii_lowercase()),
@@ -588,7 +587,15 @@ fn parse_workflow_uses_line_with_flow(source: &Path, line_no: usize, line: &str,
 
 /// Parse a single workflow YAML line for an external `uses: owner/repo[/path]@<ref>` pin.
 pub fn parse_workflow_uses_line(source: &Path, line_no: usize, line: &str) -> Result<Option<WorkflowPin>, String> {
-    parse_workflow_uses_line_with_flow(source, line_no, line, false)
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return Ok(None);
+    }
+    let after_dash = strip_yaml_dash(strip_yaml_comment_outside_quotes(trimmed));
+    match parse_uses_after_dash(source, line_no, after_dash, false)? {
+        UsesLine::Pin(pin) => Ok(Some(pin)),
+        UsesLine::IgnoredUses | UsesLine::NonUses => Ok(None),
+    }
 }
 
 /// Validate that a workflow file uses only standard LF/CRLF line breaks (rejecting bare CR,
@@ -617,13 +624,8 @@ pub fn parse_workflow_file(path: &Path) -> Result<Vec<WorkflowPin>, String> {
     let mut pins = Vec::new();
     let mut block = YamlBlockState::default();
     for (idx, line) in raw.lines().enumerate() {
-        if block.step_in_block(line) {
-            continue;
-        }
-        if let Some(pin) = parse_workflow_uses_line_with_flow(path, idx + 1, line, block.flow_depth > 0)? {
+        if let Some(pin) = block.scan_line(path, idx + 1, line)? {
             pins.push(pin);
-        } else {
-            block.note_non_uses_line(line);
         }
     }
     Ok(pins)

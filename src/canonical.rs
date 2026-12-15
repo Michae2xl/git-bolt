@@ -26,6 +26,10 @@ pub const CANONICAL_PROFILE_ID: &str = "git-bolt-blake3-v1";
 /// Commit-header algorithm token mapped to [`CANONICAL_PROFILE_ID`].
 pub const HEADER_ALGO_TOKEN: &str = "blake3";
 
+pub const HEADER_TREE_PREFIX: &[u8] = b"bolt-tree ";
+pub const HEADER_PARENT_PREFIX: &[u8] = b"bolt-parent ";
+pub const HEADER_GITLINK_PREFIX: &[u8] = b"bolt-gitlink ";
+
 // Disjoint BLAKE3_derive_key context strings (SPEC.md §1).
 pub const CTX_FILE: &str = "git-bolt 2026-11-28 file";
 pub const CTX_DIR: &str = "git-bolt 2026-11-28 directory";
@@ -183,12 +187,16 @@ fn is_all_octal(raw: &[u8]) -> bool {
     raw.iter().all(|&b| matches!(b, b'0'..=b'7'))
 }
 
+fn parse_octal_u32(raw: &[u8]) -> Option<u32> {
+    raw.iter().try_fold(0u32, |acc, &b| acc.checked_mul(8)?.checked_add(u32::from(b - b'0')))
+}
+
 /// Validate an octal Git tree mode string and strip leading zeros (`040000` -> `40000`).
 pub fn canonicalize_mode(raw: &[u8]) -> Result<(Vec<u8>, u32), String> {
     if raw.is_empty() || !is_all_octal(raw) {
         return Err(format!("malformed tree mode {:?}", String::from_utf8_lossy(raw)));
     }
-    let val = u32::from_str_radix(std::str::from_utf8(raw).unwrap(), 8).map_err(|_| "tree mode overflow".to_string())?;
+    let val = parse_octal_u32(raw).ok_or_else(|| "tree mode overflow".to_string())?;
     let trimmed = raw.iter().position(|&b| b != b'0').map(|i| &raw[i..]).unwrap_or(b"0");
     Ok((trimmed.to_vec(), val))
 }
@@ -240,20 +248,13 @@ impl From<GitlinkTarget> for GitlinkTargetOid {
 
 impl GitlinkTargetOid {
     fn write_tagged(&self, dst: &mut Vec<u8>) {
-        match self {
-            Self::LegacySha1(sha1) => {
-                dst.push(GITLINK_TAG_LEGACY_SHA1);
-                dst.extend_from_slice(sha1);
-            }
-            Self::Blake3(b3) => {
-                dst.push(GITLINK_TAG_BLAKE3);
-                dst.extend_from_slice(b3);
-            }
-            Self::LegacySha256(sha256) => {
-                dst.push(GITLINK_TAG_LEGACY_SHA256);
-                dst.extend_from_slice(sha256);
-            }
-        }
+        let (tag, bytes): (u8, &[u8]) = match self {
+            Self::LegacySha1(sha1) => (GITLINK_TAG_LEGACY_SHA1, sha1),
+            Self::Blake3(b3) => (GITLINK_TAG_BLAKE3, b3),
+            Self::LegacySha256(sha256) => (GITLINK_TAG_LEGACY_SHA256, sha256),
+        };
+        dst.push(tag);
+        dst.extend_from_slice(bytes);
     }
 }
 
@@ -319,8 +320,8 @@ fn validate_canonical_tree_mode(mode: &[u8], mode_val: u32, target: &CanonicalTr
     if mode.is_empty() || mode.starts_with(b"0") || !is_all_octal(mode) {
         return Err(format!("non-canonical tree entry mode {:?}", String::from_utf8_lossy(mode)));
     }
-    let mode_str = std::str::from_utf8(mode).map_err(|_| "non-UTF-8 tree mode".to_string())?;
-    let parsed = u32::from_str_radix(mode_str, 8).map_err(|_| format!("invalid octal tree mode {mode_str:?}"))?;
+    let mode_str = std::str::from_utf8(mode).expect("octal bytes are valid ASCII");
+    let parsed = parse_octal_u32(mode).ok_or_else(|| format!("invalid octal tree mode {mode_str:?}"))?;
     if parsed != mode_val {
         return Err(format!("tree mode {:?} disagrees with mode_val {mode_val:#o}", mode_str));
     }
@@ -366,18 +367,18 @@ pub(crate) fn validate_sorted_unique<'a>(entries: impl IntoIterator<Item = (&'a 
     Ok(())
 }
 
-/// Encode format-aware sorted tree entries (`Sha1` or `Sha256`) into the canonical byte format hashed under `CTX_DIR`.
-pub fn encode_canonical_tree_oid(entries: &[CanonicalTreeEntryOid]) -> Result<Vec<u8>, String> {
+fn encode_tree<T>(entries: &[T], view: impl Fn(&T) -> (&[u8], u32, &[u8], CanonicalTreeTargetOid)) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(entries.len() * 48);
     let mut order = TreeOrderValidator::with_capacity(entries.len());
     for e in entries {
-        validate_canonical_tree_mode(&e.mode, e.mode_val, &e.target)?;
-        order.push(&e.name, e.is_dir())?;
-        out.extend_from_slice(&e.mode);
+        let (mode, mode_val, name, target) = view(e);
+        validate_canonical_tree_mode(mode, mode_val, &target)?;
+        order.push(name, is_dir_mode(mode_val))?;
+        out.extend_from_slice(mode);
         out.push(b' ');
-        out.extend_from_slice(&e.name);
+        out.extend_from_slice(name);
         out.push(0);
-        match e.target {
+        match target {
             CanonicalTreeTargetOid::Blob(id) | CanonicalTreeTargetOid::Tree(id) => out.extend_from_slice(&id),
             CanonicalTreeTargetOid::Gitlink(g) => g.write_tagged(&mut out),
         }
@@ -385,15 +386,28 @@ pub fn encode_canonical_tree_oid(entries: &[CanonicalTreeEntryOid]) -> Result<Ve
     Ok(out)
 }
 
+/// Encode format-aware sorted tree entries (`Sha1` or `Sha256`) into the canonical byte format hashed under `CTX_DIR`.
+pub fn encode_canonical_tree_oid(entries: &[CanonicalTreeEntryOid]) -> Result<Vec<u8>, String> {
+    encode_tree(entries, |e| (&e.mode, e.mode_val, &e.name, e.target))
+}
+
 /// Encode sorted tree entries into the canonical byte format hashed under `CTX_DIR` (1.x SHA-1 compatibility API).
 pub fn encode_canonical_tree(entries: &[CanonicalTreeEntry]) -> Result<Vec<u8>, String> {
-    let converted: Vec<CanonicalTreeEntryOid> = entries.iter().map(Into::into).collect();
-    encode_canonical_tree_oid(&converted)
+    encode_tree(entries, |e| (&e.mode, e.mode_val, &e.name, e.target.into()))
 }
 
 const GPGSIG_PREFIXES: [&[u8]; 2] = [b"gpgsig ", b"gpgsig-sha256 "];
-const STRIPPED_HEADER_PREFIXES: [&[u8]; 9] =
-    [b"tree ", b"parent ", b"bolt-tree ", b"bolt-parent ", b"bolt-gitlink ", b"signet-tree ", b"signet-parent ", GPGSIG_PREFIXES[0], GPGSIG_PREFIXES[1]];
+const STRIPPED_HEADER_PREFIXES: [&[u8]; 9] = [
+    b"tree ",
+    b"parent ",
+    HEADER_TREE_PREFIX,
+    HEADER_PARENT_PREFIX,
+    HEADER_GITLINK_PREFIX,
+    b"signet-tree ",
+    b"signet-parent ",
+    GPGSIG_PREFIXES[0],
+    GPGSIG_PREFIXES[1],
+];
 
 fn is_stripped_commit_header(line: &[u8]) -> bool {
     STRIPPED_HEADER_PREFIXES.iter().any(|p| line.starts_with(p))
@@ -424,7 +438,7 @@ pub fn build_canonical_commit(tree_b3: &B3Digest, parent_b3s: &[B3Digest], raw_c
     if let Some(body) = body_opt {
         out.push(b'\n');
         out.extend_from_slice(body);
-    } else if (kept_any || !parent_b3s.is_empty()) && out.ends_with(b"\n") {
+    } else if kept_any || !parent_b3s.is_empty() {
         out.pop();
     }
     out

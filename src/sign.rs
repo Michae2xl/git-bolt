@@ -59,8 +59,8 @@ impl SigFormat {
         }
     }
 
-    fn has_pgp_headers(self) -> bool {
-        matches!(self, Self::OpenPgp)
+    fn is_marker(self, edge: &str, line: &str) -> bool {
+        armor_marker(line, edge).is_some_and(|lbl| self.armor_labels().contains(&lbl))
     }
 
     fn program(self, repo: &GitRepo) -> Result<String, String> {
@@ -70,7 +70,7 @@ impl SigFormat {
             Self::X509 => (&["gpg.x509.program", "gpgsm.program"], "gpgsm"),
         };
         for k in keys {
-            if let Some(p) = cfg_program(repo, k)? {
+            if let Some(p) = cfg_path(repo, k)? {
                 return Ok(p);
             }
         }
@@ -78,8 +78,18 @@ impl SigFormat {
     }
 }
 
+fn armor_marker<'a>(line: &'a str, edge: &str) -> Option<&'a str> {
+    line.strip_prefix("-----")?.strip_prefix(edge)?.strip_prefix(' ')?.strip_suffix("-----")
+}
+
 fn armor_matches(norm: &str, labels: &[&str]) -> bool {
-    labels.iter().any(|l| norm.starts_with(&format!("-----BEGIN {l}-----\n")) && norm.ends_with(&format!("\n-----END {l}-----")))
+    let Some((first, _)) = norm.split_once('\n') else {
+        return false;
+    };
+    let Some((_, last)) = norm.rsplit_once('\n') else {
+        return false;
+    };
+    matches!((armor_marker(first, "BEGIN"), armor_marker(last, "END")), (Some(b), Some(e)) if b == e && labels.contains(&b))
 }
 
 /// Extracted `gpgsig` armor and the unsigned commit bytes (with `gpgsig` removed).
@@ -98,7 +108,6 @@ pub(crate) fn extract_and_strip_gpgsig(raw: &[u8], fmt: ObjectFormat) -> Result<
     let (hdr, body_opt) = split_header_body(raw);
     let mut kept: Vec<&[u8]> = Vec::new();
     let mut sig_lines: Vec<&[u8]> = Vec::new();
-    let mut saw_sig = false;
 
     for block in HeaderBlocks::new(hdr) {
         if let Some(first_line) = block.first {
@@ -106,28 +115,24 @@ pub(crate) fn extract_and_strip_gpgsig(raw: &[u8], fmt: ObjectFormat) -> Result<
                 return Err(format!("commit carries {} in {} repository (not re-signed)", String::from_utf8_lossy(foreign_prefix).trim(), fmt.as_str()));
             }
             if let Some(first_armor) = first_line.strip_prefix(expected_prefix) {
-                if saw_sig {
+                if !sig_lines.is_empty() {
                     return Err(format!("commit carries duplicate {} headers", String::from_utf8_lossy(expected_prefix).trim()));
                 }
-                saw_sig = true;
                 sig_lines.push(first_armor);
-                for cont in block.raw.split(|&b| b == b'\n').skip(1) {
-                    sig_lines.push(cont.strip_prefix(b" ").unwrap_or(cont));
-                }
+                sig_lines.extend(block.raw.split(|&b| b == b'\n').skip(1).map(|c| c.strip_prefix(b" ").unwrap_or(c)));
                 continue;
             }
         }
         kept.push(block.raw);
     }
 
-    if !saw_sig {
+    let Some(&first_raw) = sig_lines.first() else {
         return Ok(None);
-    }
-
-    let first_armor = sig_lines.first().copied().map(|l| l.strip_suffix(b"\r").unwrap_or(l));
+    };
+    let first_str = std::str::from_utf8(first_raw.strip_suffix(b"\r").unwrap_or(first_raw)).ok();
     let format = [SigFormat::Ssh, SigFormat::OpenPgp, SigFormat::X509]
         .into_iter()
-        .find(|f| f.armor_labels().iter().any(|l| first_armor == Some(format!("-----BEGIN {l}-----").as_bytes())))
+        .find(|f| first_str.is_some_and(|l| f.is_marker("BEGIN", l)))
         .ok_or_else(|| "unrecognized gpgsig armor header".to_string())?;
 
     let orig_armor = String::from_utf8(sig_lines.join(&b'\n')).map_err(|_| "non-UTF-8 gpgsig armor".to_string())?;
@@ -139,33 +144,17 @@ pub(crate) fn extract_and_strip_gpgsig(raw: &[u8], fmt: ObjectFormat) -> Result<
 /// `unsigned_carrying`'s header section (matching Git's `add_header_signature`), immediately before `\n\n`.
 pub(crate) fn attach_gpgsig_header(unsigned_carrying: &[u8], armor: &str, fmt: ObjectFormat) -> Result<Vec<u8>, String> {
     let norm = normalize_armor(armor);
-    let mut lines = norm.split('\n');
-    let Some(first) = lines.next() else {
-        return Err("empty signature armor".into());
-    };
-    if first.is_empty() {
+    if norm.is_empty() || norm.starts_with('\n') {
         return Err("empty signature armor".into());
     }
-    let (mut hdr, body_opt) = split_header_body(unsigned_carrying);
-    let trailing_nl_without_body = body_opt.is_none() && hdr.ends_with(b"\n");
-    if trailing_nl_without_body {
-        hdr = &hdr[..hdr.len() - 1];
-    }
+    let (hdr, body_opt) = split_header_body(unsigned_carrying);
+    let hdr = if body_opt.is_none() { hdr.strip_suffix(b"\n").unwrap_or(hdr) } else { hdr };
     let mut out = Vec::with_capacity(unsigned_carrying.len() + norm.len() + 32);
     out.extend_from_slice(hdr);
     out.push(b'\n');
     out.extend_from_slice(fmt.sig_header_prefix());
-    out.extend_from_slice(first.as_bytes());
-    for line in lines {
-        out.extend_from_slice(b"\n ");
-        out.extend_from_slice(line.as_bytes());
-    }
-    if let Some(body) = body_opt {
-        out.extend_from_slice(b"\n\n");
-        out.extend_from_slice(body);
-    } else if trailing_nl_without_body {
-        out.push(b'\n');
-    }
+    out.extend_from_slice(norm.replace('\n', "\n ").as_bytes());
+    out.extend_from_slice(&unsigned_carrying[hdr.len()..]);
     Ok(out)
 }
 
@@ -174,7 +163,7 @@ fn ok_or_stderr(out: std::process::Output, what: &str) -> Result<std::process::O
 }
 
 /// Wire-structure check + cryptographic check; returns verified signer identity bytes.
-fn verify_sig_identity(fmt: SigFormat, program: &str, tmp_dir: &Path, label: &str, payload: &[u8], armor: &str) -> Result<Vec<u8>, String> {
+fn verify_sig_identity(fmt: SigFormat, program: &str, tmp_dir: &PrivateTempDir, label: &str, payload: &[u8], armor: &str) -> Result<Vec<u8>, String> {
     match fmt {
         SigFormat::Ssh => {
             let pk = extract_ssh_sig_pubkey(armor)?;
@@ -202,23 +191,22 @@ pub(crate) fn resign_payload(repo: &GitRepo, stripped: &StrippedSig, unsigned_ca
         return Err(format!("commit uses {} signature but gpg.format is {}", fmt.as_str(), cfg_fmt.as_str()));
     }
     let program = fmt.program(repo)?;
-    with_private_temp_dir(&repo.git_dir, |tmp_dir| {
-        let orig_id = verify_sig_identity(fmt, &program, &tmp_dir, "orig", &stripped.unsigned_raw, &stripped.orig_armor)
-            .map_err(|e| format!("original {} commit signature did not verify over unsigned commit payload ({e})", fmt.label()))?;
-        let raw_sig = match fmt {
-            SigFormat::Ssh => ssh_sign_raw(repo, &program, &tmp_dir, unsigned_carrying)?,
-            SigFormat::OpenPgp | SigFormat::X509 => gpg_sign_raw(repo, &program, unsigned_carrying)?,
-        };
-        let norm = normalize_armor(&raw_sig);
-        if !armor_matches(&norm, fmt.armor_labels()) {
-            return Err(format!("unexpected {} signature armor output", fmt.label()));
-        }
-        let new_id = verify_sig_identity(fmt, &program, &tmp_dir, "new", unsigned_carrying, &norm)?;
-        if orig_id != new_id {
-            return Err(format!("configured {} signing key differs from the key that signed the commit", fmt.label()));
-        }
-        Ok(norm)
-    })
+    let tmp_dir = PrivateTempDir::new(&repo.git_dir)?;
+    let orig_id = verify_sig_identity(fmt, &program, &tmp_dir, "orig", &stripped.unsigned_raw, &stripped.orig_armor)
+        .map_err(|e| format!("original {} commit signature did not verify over unsigned commit payload ({e})", fmt.label()))?;
+    let raw_sig = match fmt {
+        SigFormat::Ssh => ssh_sign_raw(repo, &program, &tmp_dir, unsigned_carrying)?,
+        SigFormat::OpenPgp | SigFormat::X509 => gpg_sign_raw(repo, &program, unsigned_carrying)?,
+    };
+    let norm = normalize_armor(&raw_sig);
+    if !armor_matches(&norm, fmt.armor_labels()) {
+        return Err(format!("unexpected {} signature armor output", fmt.label()));
+    }
+    let new_id = verify_sig_identity(fmt, &program, &tmp_dir, "new", unsigned_carrying, &norm)?;
+    if orig_id != new_id {
+        return Err(format!("configured {} signing key differs from the key that signed the commit", fmt.label()));
+    }
+    Ok(norm)
 }
 
 fn normalize_armor(s: &str) -> String {
@@ -244,22 +232,24 @@ fn expand_home_tilde(raw: &str) -> String {
     }
 }
 
-fn cfg_program(repo: &GitRepo, key: &str) -> Result<Option<String>, String> {
-    let Some(raw) = cfg_nonempty(repo, key)? else {
-        return Ok(None);
-    };
+fn cfg_nonempty(repo: &GitRepo, key: &str) -> Result<Option<String>, String> {
+    Ok(repo.config_get_checked(key)?.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()))
+}
+
+fn expand_cfg_path(repo: &GitRepo, key: &str, raw: String) -> Result<String, String> {
     if !raw.starts_with('~') {
-        return Ok(Some(raw));
+        return Ok(raw);
     }
-    let out = repo.run_output(["config", "--type=path", "--get", "--", key])?;
-    if out.status.success() {
-        let expanded = String::from_utf8(out.stdout).map_err(|_| format!("non-UTF-8 {key} path"))?.trim_end_matches(['\r', '\n']).to_owned();
-        if expanded.is_empty() {
-            return Err(format!("empty {key} path"));
-        }
-        return Ok(Some(expanded));
+    let out = ok_or_stderr(repo.run_output(["config", "--type=path", "--get", "--", key])?, &format!("git config --type=path --get {key}"))?;
+    let expanded = String::from_utf8(out.stdout).map_err(|_| format!("non-UTF-8 {key} path"))?.trim_end_matches(['\r', '\n']).to_owned();
+    if expanded.is_empty() {
+        return Err(format!("empty {key} path"));
     }
-    Err(format!("git config --type=path --get {key} failed: {}", String::from_utf8_lossy(&out.stderr).trim()))
+    Ok(expanded)
+}
+
+fn cfg_path(repo: &GitRepo, key: &str) -> Result<Option<String>, String> {
+    cfg_nonempty(repo, key)?.map(|raw| expand_cfg_path(repo, key, raw)).transpose()
 }
 
 fn scrubbed_signer_cmd(program: &str) -> Command {
@@ -282,112 +272,117 @@ fn literal_ssh_key(key: &str) -> Option<&str> {
     key.strip_prefix("key::").or_else(|| (PREFIXES.iter().any(|p| key.starts_with(p)) && key.contains(' ')).then_some(key))
 }
 
-/// Split a Git command line string into `(program, args)` using Git's `split_cmdline`
+/// Split a Git command line string into argv tokens using Git's `split_cmdline`
 /// quoting rules (single quotes, double quotes, backslash escapes) without invoking a shell.
 fn split_git_cmdline(s: &str) -> Result<Vec<String>, String> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Quote {
+        Bare,
+        Single,
+        Double,
+    }
     let mut args = Vec::new();
-    let mut cur = String::new();
-    let mut in_token = false;
-    let mut quote: Option<char> = None;
+    let mut token: Option<String> = None;
+    let mut mode = Quote::Bare;
     let mut chars = s.chars();
     while let Some(c) = chars.next() {
-        match quote {
-            Some('\'') => {
-                if c == '\'' {
-                    quote = None;
-                } else {
-                    cur.push(c);
-                }
-            }
-            Some('"') => match c {
-                '"' => quote = None,
-                '\\' => {
-                    let next = chars.next().ok_or("unterminated backslash escape in command")?;
-                    cur.push(next);
-                }
-                _ => cur.push(c),
-            },
-            None => match c {
-                ' ' | '\t' | '\n' | '\r' => {
-                    if in_token {
-                        args.push(std::mem::take(&mut cur));
-                        in_token = false;
-                    }
-                }
-                '\'' | '"' => {
-                    quote = Some(c);
-                    in_token = true;
-                }
-                '\\' => {
-                    let next = chars.next().ok_or("unterminated backslash escape in command")?;
-                    cur.push(next);
-                    in_token = true;
-                }
-                _ => {
-                    cur.push(c);
-                    in_token = true;
-                }
-            },
-            Some(_) => unreachable!(),
+        if mode == Quote::Bare && matches!(c, ' ' | '\t' | '\n' | '\r') {
+            args.extend(token.take());
+            continue;
+        }
+        let word = token.get_or_insert_with(String::new);
+        match (mode, c) {
+            (Quote::Bare, '\'') => mode = Quote::Single,
+            (Quote::Bare, '"') => mode = Quote::Double,
+            (Quote::Single, '\'') | (Quote::Double, '"') => mode = Quote::Bare,
+            (Quote::Bare | Quote::Double, '\\') => word.push(chars.next().ok_or("unterminated backslash escape in command")?),
+            _ => word.push(c),
         }
     }
-    if quote.is_some() {
+    if mode != Quote::Bare {
         return Err("unclosed quote in command".into());
     }
-    if in_token {
-        args.push(cur);
-    }
+    args.extend(token);
     Ok(args)
 }
 
-fn create_private_temp_dir(git_dir: &Path) -> Result<PathBuf, String> {
-    let pid = std::process::id();
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    let builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    let builder = {
-        use std::os::unix::fs::DirBuilderExt;
-        let mut builder = builder;
-        builder.mode(0o700);
-        builder
+/// RAII exclusive `0o700` temporary signing directory, removed automatically on drop (unwind-safe).
+struct PrivateTempDir(PathBuf);
+
+impl PrivateTempDir {
+    fn new(git_dir: &Path) -> Result<Self, String> {
+        let pid = std::process::id();
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        let builder = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = builder;
+            builder.mode(0o700);
+            builder
+        };
+        for _ in 0..32 {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = git_dir.join(format!("bolt-resign-{pid}-{seq}-{nanos}"));
+            match builder.create(&dir) {
+                Ok(()) => return Ok(Self(dir)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("create temp signing dir: {e}")),
+            }
+        }
+        Err("could not allocate unique temp signing dir".into())
+    }
+
+    fn join(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+
+    fn write_file(&self, name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+        let path = self.join(name);
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&path).map_err(|e| format!("create {}: {e}", path.display()))?;
+        f.write_all(bytes).map_err(|e| format!("write {}: {e}", path.display()))?;
+        Ok(path)
+    }
+
+    fn write_sig(&self, label: &str, armor: &str) -> Result<PathBuf, String> {
+        self.write_file(&format!("{label}.sig"), format!("{}\n", normalize_armor(armor)).as_bytes())
+    }
+}
+
+impl Drop for PrivateTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn run_signer(mut cmd: Command, stdin_bytes: Option<&[u8]>, what: &str) -> Result<std::process::Output, String> {
+    let prog = cmd.get_program().to_string_lossy().into_owned();
+    let out = match stdin_bytes {
+        None => cmd.output().map_err(|e| format!("spawn {prog}: {e}"))?,
+        Some(bytes) => {
+            let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("spawn {prog}: {e}"))?;
+            let mut stdin = child.stdin.take().ok_or_else(|| format!("{prog}: missing stdin pipe"))?;
+            let prog_ref = prog.as_str();
+            std::thread::scope(|s| {
+                let writer = s.spawn(move || stdin.write_all(bytes).map_err(|e| format!("write to {prog_ref} stdin: {e}")));
+                let wait_res = child.wait_with_output().map_err(|e| format!("wait for {prog_ref}: {e}"));
+                let write_res = writer.join().map_err(|_| format!("{prog_ref} stdin writer panicked"))?;
+                let out = wait_res?;
+                if out.status.success() {
+                    write_res?;
+                }
+                Ok::<_, String>(out)
+            })?
+        }
     };
-    for _ in 0..32 {
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = git_dir.join(format!("bolt-resign-{pid}-{seq}-{nanos}"));
-        match builder.create(&dir) {
-            Ok(()) => return Ok(dir),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format!("create temp signing dir: {e}")),
-        }
-    }
-    Err("could not allocate unique temp signing dir".into())
-}
-
-fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut f = opts.open(path).map_err(|e| format!("create {}: {e}", path.display()))?;
-    f.write_all(bytes).map_err(|e| format!("write {}: {e}", path.display()))
-}
-
-fn run_with_stdin(mut cmd: Command, program: &str, stdin_bytes: &[u8]) -> Result<std::process::Output, String> {
-    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("spawn {program}: {e}"))?;
-    let mut stdin = child.stdin.take().ok_or_else(|| format!("{program}: missing stdin pipe"))?;
-    std::thread::scope(|s| {
-        let writer = s.spawn(move || stdin.write_all(stdin_bytes).map_err(|e| format!("write to {program} stdin: {e}")));
-        let wait_res = child.wait_with_output().map_err(|e| format!("wait for {program}: {e}"));
-        let write_res = writer.join().map_err(|_| format!("{program} stdin writer panicked"))?;
-        let out = wait_res?;
-        if out.status.success() {
-            write_res?;
-        }
-        Ok(out)
-    })
+    ok_or_stderr(out, what)
 }
 
 fn resolve_ssh_key(repo: &GitRepo) -> Result<SshKey, String> {
@@ -395,7 +390,7 @@ fn resolve_ssh_key(repo: &GitRepo) -> Result<SshKey, String> {
         if let Some(pk) = literal_ssh_key(&raw) {
             return Ok(SshKey::Literal(pk.to_owned()));
         }
-        let path = cfg_program(repo, "user.signingkey")?.unwrap_or(raw);
+        let path = expand_cfg_path(repo, "user.signingkey", raw)?;
         let safe_path = if path.starts_with('-') { format!("./{path}") } else { path };
         return Ok(SshKey::File(safe_path));
     }
@@ -405,8 +400,9 @@ fn resolve_ssh_key(repo: &GitRepo) -> Result<SshKey, String> {
             return Err("empty gpg.ssh.defaultKeyCommand".into());
         };
         let prog = expand_home_tilde(prog);
-        let out =
-            ok_or_stderr(scrubbed_signer_cmd(&prog).args(args).output().map_err(|e| format!("gpg.ssh.defaultKeyCommand: {e}"))?, "gpg.ssh.defaultKeyCommand")?;
+        let mut cmd = scrubbed_signer_cmd(&prog);
+        cmd.args(args);
+        let out = run_signer(cmd, None, "gpg.ssh.defaultKeyCommand")?;
         let stdout = String::from_utf8_lossy(&out.stdout);
         if let Some(first_line) = stdout.lines().map(str::trim).find(|l| !l.is_empty()) {
             let pk = literal_ssh_key(first_line).ok_or("gpg.ssh.defaultKeyCommand did not return a valid SSH public key")?;
@@ -416,53 +412,28 @@ fn resolve_ssh_key(repo: &GitRepo) -> Result<SshKey, String> {
     Err("no SSH signing key configured (user.signingkey / gpg.ssh.defaultKeyCommand)".into())
 }
 
-fn with_private_temp_dir<T>(git_dir: &Path, f: impl FnOnce(PathBuf) -> Result<T, String>) -> Result<T, String> {
-    let dir = create_private_temp_dir(git_dir)?;
-    let res = f(dir.clone());
-    let _ = fs::remove_dir_all(&dir);
-    res
-}
-
-fn write_sig_file(tmp_dir: &Path, label: &str, armor: &str) -> Result<PathBuf, String> {
-    let sig_path = tmp_dir.join(format!("{label}.sig"));
-    write_private_file(&sig_path, format!("{}\n", normalize_armor(armor)).as_bytes())?;
-    Ok(sig_path)
-}
-
-fn verify_ssh_sig(program: &str, tmp_dir: &Path, label: &str, payload: &[u8], armor: &str) -> Result<(), String> {
-    let sig_path = write_sig_file(tmp_dir, label, armor)?;
+fn verify_ssh_sig(program: &str, tmp_dir: &PrivateTempDir, label: &str, payload: &[u8], armor: &str) -> Result<(), String> {
+    let sig_path = tmp_dir.write_sig(label, armor)?;
     let run_one = |prog: &str| -> Result<(), String> {
         let mut cmd = scrubbed_signer_cmd(prog);
         cmd.args(["-Y", "check-novalidate", "-n", "git", "-s"]).arg(&sig_path);
-        let _ = ok_or_stderr(run_with_stdin(cmd, prog, payload)?, &format!("{prog} -Y check-novalidate ({label})"))?;
+        let _ = run_signer(cmd, Some(payload), &format!("{prog} -Y check-novalidate ({label})"))?;
         Ok(())
     };
-    match run_one(program) {
-        Ok(()) => Ok(()),
-        Err(err) if program != "ssh-keygen" => {
-            // Signing-only SSH wrappers (e.g. 1Password `op-ssh-sign`) implement `-Y sign` only,
-            // matching Git's `gpg-interface.c` which verifies via stock `ssh-keygen`.
-            run_one("ssh-keygen").map_err(|_| err)
-        }
-        Err(err) => Err(err),
-    }
+    // Signing-only SSH wrappers (e.g. 1Password `op-ssh-sign`) implement `-Y sign` only,
+    // matching Git's `gpg-interface.c` which verifies via stock `ssh-keygen`.
+    run_one(program).or_else(|err| if program == "ssh-keygen" { Err(err) } else { run_one("ssh-keygen").map_err(|_| err) })
 }
 
-fn cfg_nonempty(repo: &GitRepo, key: &str) -> Result<Option<String>, String> {
-    Ok(repo.config_get_checked(key)?.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()))
-}
-
-fn ssh_sign_raw(repo: &GitRepo, program: &str, tmp_dir: &Path, unsigned: &[u8]) -> Result<String, String> {
+fn ssh_sign_raw(repo: &GitRepo, program: &str, tmp_dir: &PrivateTempDir, unsigned: &[u8]) -> Result<String, String> {
     let key = resolve_ssh_key(repo)?;
-    let payload_path = tmp_dir.join("payload");
-    write_private_file(&payload_path, unsigned)?;
+    let payload_path = tmp_dir.write_file("payload", unsigned)?;
 
     let mut cmd = scrubbed_signer_cmd(program);
     cmd.args(["-Y", "sign", "-n", "git", "-f"]);
     match key {
         SshKey::Literal(pk) => {
-            let key_path = tmp_dir.join("key.pub");
-            write_private_file(&key_path, format!("{pk}\n").as_bytes())?;
+            let key_path = tmp_dir.write_file("key.pub", format!("{pk}\n").as_bytes())?;
             cmd.arg(&key_path).arg("-U");
         }
         SshKey::File(path) => {
@@ -470,7 +441,7 @@ fn ssh_sign_raw(repo: &GitRepo, program: &str, tmp_dir: &Path, unsigned: &[u8]) 
         }
     }
     cmd.arg(&payload_path);
-    let _ = ok_or_stderr(cmd.output().map_err(|e| format!("spawn {program}: {e}"))?, &format!("{program} -Y sign"))?;
+    let _ = run_signer(cmd, None, &format!("{program} -Y sign"))?;
     fs::read_to_string(tmp_dir.join("payload.sig")).map_err(|e| format!("read ssh signature: {e}"))
 }
 
@@ -487,26 +458,28 @@ fn extract_committer_ident(raw: &[u8]) -> Result<String, String> {
     Err("could not derive signing identity from committer header".into())
 }
 
-fn verify_gpg_like_sig(program: &str, tmp_dir: &Path, label: &str, payload: &[u8], armor: &str) -> Result<String, String> {
-    let sig_path = write_sig_file(tmp_dir, label, armor)?;
+fn gnupg_status_lines(raw: &str) -> impl Iterator<Item = &str> {
+    raw.lines().filter_map(|l| l.strip_prefix("[GNUPG:] "))
+}
+
+fn verify_gpg_like_sig(program: &str, tmp_dir: &PrivateTempDir, label: &str, payload: &[u8], armor: &str) -> Result<String, String> {
+    let sig_path = tmp_dir.write_sig(label, armor)?;
     let mut cmd = scrubbed_signer_cmd(program);
     // Isolate machine-readable `[GNUPG:]` status records on stdout (`--status-fd=1`), separate
     // from free-form `gpg:` diagnostics on stderr (matching Git's own `gpg-interface.c`).
     cmd.args(["--status-fd=1", "--verify"]).arg(&sig_path).arg("-");
-    let out = ok_or_stderr(run_with_stdin(cmd, program, payload)?, &format!("{program} --verify ({label})"))?;
+    let out = run_signer(cmd, Some(payload), &format!("{program} --verify ({label})"))?;
     let status_out = String::from_utf8_lossy(&out.stdout);
     let mut valid_fpr: Option<String> = None;
-    for line in status_out.lines() {
-        if let Some(status) = line.strip_prefix("[GNUPG:] ") {
-            if let Some(rest) = status.strip_prefix("VALIDSIG ") {
-                let fpr = rest.split_whitespace().next().ok_or_else(|| format!("{program} --verify ({label}) emitted malformed VALIDSIG"))?;
-                if valid_fpr.is_some() {
-                    return Err(format!("{program} --verify ({label}) reported multiple signatures; refusing to collapse multi-signature block"));
-                }
-                valid_fpr = Some(fpr.to_ascii_uppercase());
-            } else if matches!(status.split_whitespace().next(), Some("BADSIG" | "ERRSIG" | "EXPSIG" | "EXPKEYSIG" | "REVKEYSIG")) {
-                return Err(format!("{program} --verify ({label}) reported rejected signature status: {status}"));
+    for status in gnupg_status_lines(&status_out) {
+        if let Some(rest) = status.strip_prefix("VALIDSIG ") {
+            let fpr = rest.split_whitespace().next().ok_or_else(|| format!("{program} --verify ({label}) emitted malformed VALIDSIG"))?;
+            if valid_fpr.is_some() {
+                return Err(format!("{program} --verify ({label}) reported multiple signatures; refusing to collapse multi-signature block"));
             }
+            valid_fpr = Some(fpr.to_ascii_uppercase());
+        } else if matches!(status.split_whitespace().next(), Some("BADSIG" | "ERRSIG" | "EXPSIG" | "EXPKEYSIG" | "REVKEYSIG")) {
+            return Err(format!("{program} --verify ({label}) reported rejected signature status: {status}"));
         }
     }
     valid_fpr.ok_or_else(|| format!("{program} --verify ({label}) did not emit [GNUPG:] VALIDSIG"))
@@ -522,53 +495,33 @@ fn gpg_sign_raw(repo: &GitRepo, program: &str, unsigned: &[u8]) -> Result<String
     }
     let mut cmd = scrubbed_signer_cmd(program);
     cmd.args(["--status-fd=2", "-bsa", "-u", &key]);
-    let out = ok_or_stderr(run_with_stdin(cmd, program, unsigned)?, program)?;
-    if !String::from_utf8_lossy(&out.stderr).contains("[GNUPG:] SIG_CREATED ") {
+    let out = run_signer(cmd, Some(unsigned), program)?;
+    if !gnupg_status_lines(&String::from_utf8_lossy(&out.stderr)).any(|s| s.starts_with("SIG_CREATED ")) {
         return Err(format!("{program} did not emit [GNUPG:] SIG_CREATED"));
     }
     String::from_utf8(out.stdout).map_err(|_| format!("non-UTF-8 output from {program}"))
 }
 
 fn dearmor(armor: &str, fmt: SigFormat) -> Result<Vec<u8>, String> {
-    let labels = fmt.armor_labels();
-    let pgp_headers = fmt.has_pgp_headers();
     let kind = fmt.as_str();
+    let malformed = || format!("malformed {kind} signature armor");
     let norm = normalize_armor(armor);
-    let mut b64 = Vec::new();
-    let mut saw_begin = false;
-    let mut in_body = !pgp_headers;
-    let mut saw_end = false;
-    for line in norm.lines() {
-        if saw_end {
-            if !line.trim().is_empty() {
-                return Err(format!("{kind} signature armor contains trailing data after END marker"));
-            }
-            continue;
-        }
-        if !saw_begin {
-            if labels.iter().any(|l| line == format!("-----BEGIN {l}-----")) {
-                saw_begin = true;
-            }
-            continue;
-        }
-        if labels.iter().any(|l| line == format!("-----END {l}-----")) {
-            saw_end = true;
-            continue;
-        }
-        if !in_body {
-            if line.is_empty() {
-                in_body = true;
-            }
-            continue;
-        }
-        let trimmed = line.trim();
-        if pgp_headers && trimmed.starts_with('=') {
-            continue;
-        }
-        b64.extend_from_slice(trimmed.as_bytes());
+    let lines: Vec<&str> = norm.lines().collect();
+    let begin = lines.iter().position(|l| fmt.is_marker("BEGIN", l)).ok_or_else(malformed)?;
+    let rest = &lines[begin + 1..];
+    let end = rest.iter().position(|l| fmt.is_marker("END", l)).ok_or_else(malformed)?;
+    if rest[end + 1..].iter().any(|l| !l.trim().is_empty()) {
+        return Err(format!("{kind} signature armor contains trailing data after END marker"));
     }
-    if !saw_begin || !in_body || !saw_end || b64.is_empty() {
-        return Err(format!("malformed {kind} signature armor"));
+    let is_pgp = fmt == SigFormat::OpenPgp;
+    let mut body = &rest[..end];
+    if is_pgp {
+        let blank = body.iter().position(|l| l.is_empty()).ok_or_else(malformed)?;
+        body = &body[blank + 1..];
+    }
+    let b64: Vec<u8> = body.iter().map(|l| l.trim()).filter(|l| !(is_pgp && l.starts_with('='))).flat_map(str::bytes).collect();
+    if b64.is_empty() {
+        return Err(malformed());
     }
     decode_base64(&b64)
 }
@@ -579,14 +532,29 @@ fn take_bytes<'a>(input: &mut &'a [u8], n: usize, err: &str) -> Result<&'a [u8],
     Ok(head)
 }
 
+fn take_be_u32(input: &mut &[u8], width: usize, err: &str) -> Result<u32, String> {
+    Ok(take_bytes(input, width, err)?.iter().fold(0u32, |acc, &b| (acc << 8) | u32::from(b)))
+}
+
+fn take_be_len(input: &mut &[u8], width: usize, err: &str) -> Result<usize, String> {
+    usize::try_from(take_be_u32(input, width, err)?).map_err(|_| err.to_owned())
+}
+
 fn take_len_prefixed<'a>(input: &mut &'a [u8], width: usize, err: &str) -> Result<&'a [u8], String> {
-    let len_bytes = take_bytes(input, width, err)?;
-    let len = match width {
-        2 => usize::from(u16::from_be_bytes([len_bytes[0], len_bytes[1]])),
-        4 => usize::try_from(u32::from_be_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]])).map_err(|_| err.to_owned())?,
-        _ => return Err(err.to_owned()),
-    };
+    let len = take_be_len(input, width, err)?;
     take_bytes(input, len, err)
+}
+
+/// OpenPGP variable-length integer: 1 octet (`0..=191`), 2 octets (`192..=max_two_byte`),
+/// or 5 octets (`255 || u32be`). Packets set `max_two_byte = 223` (rejecting partial-length
+/// `224..=254`); RFC 4880/9580 signature subpackets set `max_two_byte = 254`.
+fn take_openpgp_len(input: &mut &[u8], max_two_byte: usize, err: &str) -> Result<usize, String> {
+    match take_be_len(input, 1, err)? {
+        n @ 0..=191 => Ok(n),
+        255 => take_be_len(input, 4, err),
+        n if n <= max_two_byte => Ok(((n - 192) << 8) + take_be_len(input, 1, err)? + 192),
+        _ => Err("unsupported partial-length OpenPGP signature packet".into()),
+    }
 }
 
 /// Validate an ASCII-armored OpenPGP signature packet (RFC 4880 / RFC 9580) carries
@@ -623,99 +591,34 @@ fn validate_openpgp_wire(armor: &str) -> Result<(), String> {
 }
 
 fn parse_openpgp_packet(pkt: &[u8]) -> Result<(u8, &[u8]), String> {
-    let Some(&b0) = pkt.first() else {
-        return Err("empty OpenPGP packet".into());
-    };
+    let (&b0, mut cur) = pkt.split_first().ok_or("empty OpenPGP packet")?;
     if b0 & 0x80 == 0 {
         return Err("invalid OpenPGP packet header bit".into());
     }
-    let (tag, len, hdr_len): (u8, usize, usize) = if b0 & 0x40 == 0 {
-        let tag = (b0 >> 2) & 0x0f;
-        match b0 & 0x03 {
-            0 => {
-                if pkt.len() < 2 {
-                    return Err("truncated OpenPGP packet".into());
-                }
-                (tag, usize::from(pkt[1]), 2)
-            }
-            1 => {
-                if pkt.len() < 3 {
-                    return Err("truncated OpenPGP packet".into());
-                }
-                (tag, usize::from(u16::from_be_bytes([pkt[1], pkt[2]])), 3)
-            }
-            2 => {
-                if pkt.len() < 5 {
-                    return Err("truncated OpenPGP packet".into());
-                }
-                let l = usize::try_from(u32::from_be_bytes([pkt[1], pkt[2], pkt[3], pkt[4]])).map_err(|_| "OpenPGP length overflow")?;
-                (tag, l, 5)
-            }
-            _ => (tag, pkt.len().saturating_sub(1), 1),
-        }
+    let (tag, len) = if b0 & 0x40 != 0 {
+        (b0 & 0x3f, take_openpgp_len(&mut cur, 223, "truncated new-format OpenPGP packet")?)
     } else {
-        let tag = b0 & 0x3f;
-        if pkt.len() < 2 {
-            return Err("truncated new-format OpenPGP packet".into());
-        }
-        match pkt[1] {
-            0..=191 => (tag, usize::from(pkt[1]), 2),
-            192..=223 => {
-                if pkt.len() < 3 {
-                    return Err("truncated new-format OpenPGP packet".into());
-                }
-                let l = ((usize::from(pkt[1]) - 192) << 8) + usize::from(pkt[2]) + 192;
-                (tag, l, 3)
-            }
-            255 => {
-                if pkt.len() < 6 {
-                    return Err("truncated new-format OpenPGP packet".into());
-                }
-                let l = usize::try_from(u32::from_be_bytes([pkt[2], pkt[3], pkt[4], pkt[5]])).map_err(|_| "OpenPGP length overflow")?;
-                (tag, l, 6)
-            }
-            _ => return Err("unsupported partial-length OpenPGP signature packet".into()),
-        }
+        let len = match b0 & 0x03 {
+            3 => cur.len(),
+            w => take_be_len(&mut cur, 1usize << w, "truncated OpenPGP packet")?,
+        };
+        ((b0 >> 2) & 0x0f, len)
     };
-    let end = hdr_len.checked_add(len).ok_or("OpenPGP packet bounds overflow")?;
-    if end != pkt.len() {
+    if len != cur.len() {
         return Err("OpenPGP signature armor must contain exactly one complete packet".into());
     }
-    Ok((tag, &pkt[hdr_len..end]))
+    Ok((tag, cur))
 }
 
 fn scan_openpgp_subpackets(mut area: &[u8], allow_fp: bool) -> Result<bool, String> {
     let mut found_issuer = false;
     while !area.is_empty() {
-        let (len, hdr): (usize, usize) = match area[0] {
-            0..=191 => (usize::from(area[0]), 1),
-            // RFC 4880 §5.2.3.1 / RFC 9580 §5.2.3.7: signature subpacket two-octet
-            // lengths cover first octets 192..=254 (unlike packet-body partial lengths).
-            192..=254 => {
-                if area.len() < 2 {
-                    return Err("truncated OpenPGP subpacket length".into());
-                }
-                (((usize::from(area[0]) - 192) << 8) + usize::from(area[1]) + 192, 2)
-            }
-            255 => {
-                if area.len() < 5 {
-                    return Err("truncated OpenPGP subpacket length".into());
-                }
-                let l = usize::try_from(u32::from_be_bytes([area[1], area[2], area[3], area[4]])).map_err(|_| "subpacket length overflow")?;
-                (l, 5)
-            }
-        };
-        let end = hdr.checked_add(len).ok_or("OpenPGP subpacket bounds overflow")?;
-        if len == 0 || end > area.len() {
-            return Err("truncated OpenPGP subpacket".into());
-        }
-        let body = &area[hdr..end];
-        let sub_type = body[0] & 0x7f;
-        let data = &body[1..];
+        let len = take_openpgp_len(&mut area, 254, "truncated OpenPGP subpacket length")?;
+        let (&sub_raw, data) = take_bytes(&mut area, len, "truncated OpenPGP subpacket")?.split_first().ok_or("truncated OpenPGP subpacket")?;
+        let sub_type = sub_raw & 0x7f;
         if (allow_fp && sub_type == 33 && matches!((data.first(), data.len()), (Some(4), 21) | (Some(5 | 6), 33))) || (sub_type == 16 && data.len() == 8) {
             found_issuer = true;
         }
-        area = &area[end..];
     }
     Ok(found_issuer)
 }
@@ -723,11 +626,10 @@ fn scan_openpgp_subpackets(mut area: &[u8], allow_fp: bool) -> Result<bool, Stri
 const MAX_ASN1_DEPTH: usize = 16;
 
 fn take_asn1_tag<'a>(input: &mut &'a [u8], expected: u8, depth: usize, err: &str) -> Result<&'a [u8], String> {
-    let (tag, val, rest) = read_asn1_tlv(input, depth)?;
+    let (tag, val) = take_asn1_tlv(input, depth)?;
     if tag != expected {
         return Err(err.to_owned());
     }
-    *input = rest;
     Ok(val)
 }
 
@@ -746,13 +648,8 @@ fn validate_x509_wire(armor: &str) -> Result<(), String> {
     for expected in [0x02u8, 0x31, 0x30] {
         let _ = take_asn1_tag(&mut sd, expected, 3, "unexpected X.509 CMS SignedData field")?;
     }
-    while let Some(&b) = sd.first() {
-        if b == 0xa0 || b == 0xa1 {
-            let (_, _, next) = read_asn1_tlv(sd, 3)?;
-            sd = next;
-        } else {
-            break;
-        }
+    while matches!(sd.first(), Some(0xa0 | 0xa1)) {
+        let _ = take_asn1_tlv(&mut sd, 3)?;
     }
     let mut si_set = take_asn1_tag(&mut sd, 0x31, 3, "X.509 CMS missing signerInfos SET")?;
     let mut si = take_asn1_tag(&mut si_set, 0x30, 4, "X.509 CMS must contain exactly one SignerInfo")?;
@@ -760,67 +657,51 @@ fn validate_x509_wire(armor: &str) -> Result<(), String> {
         return Err("X.509 CMS must contain exactly one SignerInfo".into());
     }
     let _ = take_asn1_tag(&mut si, 0x02, 5, "X.509 CMS SignerInfo missing version")?;
-    let (sid_t, _, _) = read_asn1_tlv(si, 5)?;
+    let (sid_t, _) = take_asn1_tlv(&mut si, 5)?;
     if sid_t != 0x30 && sid_t != 0x80 {
         return Err("unexpected X.509 CMS SignerIdentifier tag".into());
     }
     Ok(())
 }
 
-fn read_asn1_tlv(input: &[u8], depth: usize) -> Result<(u8, &[u8], &[u8]), String> {
+fn take_asn1_tlv<'a>(input: &mut &'a [u8], depth: usize) -> Result<(u8, &'a [u8]), String> {
     if depth > MAX_ASN1_DEPTH {
         return Err("ASN.1 nesting depth exceeded".into());
     }
-    if input.len() < 2 {
-        return Err("truncated ASN.1 TLV".into());
-    }
-    let tag = input[0];
-    let len_byte = input[1];
+    let hdr = take_bytes(input, 2, "truncated ASN.1 TLV")?;
+    let (tag, len_byte) = (hdr[0], hdr[1]);
     if len_byte == 0x80 {
         if tag & 0x20 == 0 {
             return Err("indefinite ASN.1 length on primitive tag".into());
         }
-        let mut cursor = &input[2..];
-        let start_len = cursor.len();
+        let body_start = *input;
         loop {
-            if cursor.len() >= 2 && cursor[0] == 0x00 && cursor[1] == 0x00 {
-                let consumed = start_len.checked_sub(cursor.len()).ok_or("ASN.1 indefinite underflow")?;
-                return Ok((tag, &input[2..2 + consumed], &cursor[2..]));
+            if let Some(rest) = input.strip_prefix(&[0x00, 0x00]) {
+                let consumed = body_start.len() - input.len();
+                *input = rest;
+                return Ok((tag, &body_start[..consumed]));
             }
-            let (_, _, next) = read_asn1_tlv(cursor, depth + 1)?;
-            cursor = next;
+            let _ = take_asn1_tlv(input, depth + 1)?;
         }
     }
-    let (len, hdr) = if len_byte & 0x80 == 0 {
-        (usize::from(len_byte), 2)
+    let len = if len_byte & 0x80 == 0 {
+        usize::from(len_byte)
     } else {
         let nbytes = usize::from(len_byte & 0x7f);
-        if nbytes == 0 || nbytes > 4 || input.len() < 2 + nbytes {
+        if nbytes == 0 || nbytes > 4 {
             return Err("invalid ASN.1 length encoding".into());
         }
-        let mut l = 0usize;
-        for &b in &input[2..2 + nbytes] {
-            l = (l << 8) | usize::from(b);
-        }
-        (l, 2 + nbytes)
+        take_be_len(input, nbytes, "invalid ASN.1 length encoding")?
     };
-    let end = hdr.checked_add(len).ok_or("ASN.1 length overflow")?;
-    if end > input.len() {
-        return Err("truncated ASN.1 value".into());
-    }
-    Ok((tag, &input[hdr..end], &input[end..]))
+    Ok((tag, take_bytes(input, len, "truncated ASN.1 value")?))
 }
 
 /// Extract the SSH public-key blob from an `SSHSIG` armored signature
 /// (`"SSHSIG" || u32be(1) || u32be(pk_len) || pk_bytes`).
 pub(crate) fn extract_ssh_sig_pubkey(armor: &str) -> Result<Vec<u8>, String> {
     let blob = dearmor(armor, SigFormat::Ssh)?;
-    let mut cur = blob.as_slice();
-    if take_bytes(&mut cur, 6, "invalid SSHSIG magic header")? != b"SSHSIG" {
-        return Err("invalid SSHSIG magic header".into());
-    }
-    let ver_b = take_bytes(&mut cur, 4, "truncated SSHSIG version")?;
-    let ver = u32::from_be_bytes([ver_b[0], ver_b[1], ver_b[2], ver_b[3]]);
+    let mut cur = blob.strip_prefix(b"SSHSIG").ok_or("invalid SSHSIG magic header")?;
+    let ver = take_be_u32(&mut cur, 4, "truncated SSHSIG version")?;
     if ver != 1 {
         return Err(format!("unsupported SSHSIG version {ver}"));
     }

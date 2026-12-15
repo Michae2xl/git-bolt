@@ -146,6 +146,14 @@ impl Default for PinOptions {
     }
 }
 
+impl PinOptions {
+    fn effective_unlisted(&self, layers: &[PolicyLayer]) -> UnlistedPolicy {
+        self.unlisted_override.unwrap_or_else(|| {
+            if layers.is_empty() || layers.iter().any(|l| l.unlisted == UnlistedPolicy::Error) { UnlistedPolicy::Error } else { UnlistedPolicy::Ignore }
+        })
+    }
+}
+
 /// Summary returned by a clean [`verify_pins`] run.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PinVerifyReport {
@@ -161,6 +169,25 @@ struct FetchedPin {
     digest: B3Digest,
     /// `Some(Ok(tag_label))` / `Some(Err(pin_err))` when signed-tag verification ran.
     tag_status: Option<Result<String, PinError>>,
+}
+
+#[derive(Default)]
+struct PinFetchCache(HashMap<(String, GitOid, PinScope), FetchedPin>);
+
+impl PinFetchCache {
+    fn get_or_fetch(&mut self, url: &str, oid: GitOid, scope: PinScope, need_signed_tag: bool) -> Result<&FetchedPin, PinError> {
+        let key = (url.to_owned(), oid, scope);
+        let need_fetch = self.0.get(&key).is_none_or(|hit| need_signed_tag && hit.tag_status.is_none());
+        if need_fetch {
+            let fetched = fetch_and_compute(url, oid, scope, need_signed_tag)?;
+            self.0.insert(key.clone(), fetched);
+        }
+        Ok(self.0.get(&key).expect("just inserted or verified present"))
+    }
+
+    fn unique_commits(&self) -> usize {
+        self.0.keys().map(|(u, o, _)| (u.as_str(), *o)).collect::<BTreeSet<_>>().len()
+    }
 }
 
 fn resolve_remote_url(repo: &str, opts: &PinOptions) -> Result<String, String> {
@@ -184,16 +211,20 @@ where
     scrubbed_git_cmd(real_git, None).current_dir(dir).env("GIT_TERMINAL_PROMPT", "0").args(args).output().map_err(|e| format!("{ctx}: {e}"))
 }
 
+fn ensure_git_ok(out: &Output, ctx: &str) -> Result<(), String> {
+    if !out.status.success() {
+        return Err(format!("{ctx} failed: {}", sanitize_multiline_stderr(&String::from_utf8_lossy(&out.stderr))));
+    }
+    Ok(())
+}
+
 fn init_bare_temp(real_git: &Path, dir: &Path, fmt: ObjectFormat) -> Result<(), String> {
     let args: &[&str] = match fmt {
         ObjectFormat::Sha1 => &["init", "--bare", "--object-format=sha1", "--quiet"],
         ObjectFormat::Sha256 => &["init", "--bare", "--object-format=sha256", "--quiet"],
     };
     let out = run_temp_git(real_git, dir, args, "git init --bare")?;
-    if !out.status.success() {
-        return Err(format!("git init --bare failed: {}", sanitize_multiline_stderr(&String::from_utf8_lossy(&out.stderr))));
-    }
-    Ok(())
+    ensure_git_ok(&out, "git init --bare")
 }
 
 fn is_safe_remote_refname(refname: &str) -> bool {
@@ -216,10 +247,9 @@ fn ls_remote_matching_refs(real_git: &Path, dir: &Path, remote_url: &str, oid_he
         args.push("--tags");
     }
     args.extend(["--", remote_url]);
-    let out = run_temp_git(real_git, dir, &args, &format!("git ls-remote {}", sanitize_for_tty(remote_url)))?;
-    if !out.status.success() {
-        return Err(format!("git ls-remote {} failed: {}", sanitize_for_tty(remote_url), sanitize_multiline_stderr(&String::from_utf8_lossy(&out.stderr))));
-    }
+    let ctx = format!("git ls-remote {}", sanitize_for_tty(remote_url));
+    let out = run_temp_git(real_git, dir, &args, &ctx)?;
+    ensure_git_ok(&out, &ctx)?;
     let mut refs = BTreeSet::new();
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let Some((sha, refname)) = line.split_once('\t') else {
@@ -250,8 +280,8 @@ fn run_temp_fetch(real_git: &Path, dir: &Path, remote_url: &str, shallow: bool, 
     run_temp_git(real_git, dir, &args, &format!("git fetch {}", sanitize_for_tty(remote_url)))
 }
 
-fn map_chain_err(remote_url: &str, oid_hex: &str, e: ChainError) -> PinError {
-    let msg = format!("remote {}@{oid_hex}: {}", sanitize_for_tty(remote_url), e.message);
+fn map_chain_err(safe_url: &str, oid_hex: &str, e: ChainError) -> PinError {
+    let msg = format!("remote {safe_url}@{oid_hex}: {}", e.message);
     if e.kind == ChainErrorKind::Mismatch { PinError::collision(msg) } else { PinError::policy(msg) }
 }
 
@@ -260,6 +290,7 @@ fn fetch_and_compute(remote_url: &str, oid: GitOid, scope: PinScope, need_signed
     let tmp = TempDirGuard::create("fetch").map_err(PinError::policy)?;
     init_bare_temp(&real_git, tmp.path(), oid.format()).map_err(PinError::policy)?;
     let oid_hex = oid.to_hex();
+    let safe_url = sanitize_for_tty(remote_url);
     let shallow = scope == PinScope::Tree;
 
     if need_signed_tag {
@@ -267,13 +298,7 @@ fn fetch_and_compute(remote_url: &str, oid: GitOid, scope: PinScope, need_signed
         if !tag_refs.is_empty() {
             let specs: Vec<String> = tag_refs.iter().map(|tr| format!("+{tr}:{tr}")).collect();
             let out = run_temp_fetch(&real_git, tmp.path(), remote_url, shallow, false, &specs).map_err(PinError::policy)?;
-            if !out.status.success() {
-                return Err(PinError::policy(format!(
-                    "git fetch tags {} ({oid_hex}) failed: {}",
-                    sanitize_for_tty(remote_url),
-                    sanitize_multiline_stderr(&String::from_utf8_lossy(&out.stderr))
-                )));
-            }
+            ensure_git_ok(&out, &format!("git fetch tags {safe_url} ({oid_hex})")).map_err(PinError::policy)?;
         }
     }
 
@@ -288,39 +313,31 @@ fn fetch_and_compute(remote_url: &str, oid: GitOid, scope: PinScope, need_signed
                     vec!["refs/heads/*:refs/bolt-tmp/heads/*".into(), "refs/tags/*:refs/bolt-tmp/tags/*".into()]
                 };
             let fb = run_temp_fetch(&real_git, tmp.path(), remote_url, shallow, true, &fb_specs).map_err(PinError::policy)?;
-            if !fb.status.success() {
-                return Err(PinError::policy(format!(
-                    "git fetch {} ({oid_hex}) failed: {}",
-                    sanitize_for_tty(remote_url),
-                    sanitize_multiline_stderr(&String::from_utf8_lossy(&fb.stderr))
-                )));
-            }
+            ensure_git_ok(&fb, &format!("git fetch {safe_url} ({oid_hex})")).map_err(PinError::policy)?;
         }
     }
 
     let mut repo = GitRepo::open(Some(tmp.path())).map_err(PinError::policy)?;
-    let commit_oid = peel_to_commit_oid(&mut repo, &oid).map_err(|e| map_chain_err(remote_url, &oid_hex, e))?;
+    let commit_oid = peel_to_commit_oid(&mut repo, &oid).map_err(|e| map_chain_err(&safe_url, &oid_hex, e))?;
     let ctx = ContextKeys::new();
 
     let (digest, anchor_mode) = match scope {
         PinScope::Tree => {
-            let td = compute_commit_tree_digest_oid(&mut repo, &ctx, &commit_oid).map_err(|e| map_chain_err(remote_url, &oid_hex, e))?;
+            let td = compute_commit_tree_digest_oid(&mut repo, &ctx, &commit_oid).map_err(|e| map_chain_err(&safe_url, &oid_hex, e))?;
             (td, AnchorDigestMode::Tree(td))
         }
         PinScope::Commit => {
-            let rep = verify_commit_chain_oid(&mut repo, &ctx, &commit_oid, None, false, true).map_err(|e| map_chain_err(remote_url, &oid_hex, e))?;
+            let rep = verify_commit_chain_oid(&mut repo, &ctx, &commit_oid, None, false, true).map_err(|e| map_chain_err(&safe_url, &oid_hex, e))?;
             match &rep.status {
                 CommitmentStatus::DigestMismatch { message } => {
-                    return Err(PinError::collision(format!("remote {}@{oid_hex}: {message}", sanitize_for_tty(remote_url))));
+                    return Err(PinError::collision(format!("remote {safe_url}@{oid_hex}: {message}")));
                 }
                 other if other.failure_message().is_some() => {
-                    return Err(PinError::policy(format!("remote {}@{oid_hex}: {}", sanitize_for_tty(remote_url), other.failure_message().unwrap())));
+                    return Err(PinError::policy(format!("remote {safe_url}@{oid_hex}: {}", other.failure_message().unwrap())));
                 }
                 _ => {}
             }
-            let cd = rep
-                .digest
-                .ok_or_else(|| PinError::policy(format!("remote {}@{oid_hex}: missing computed BLAKE3 commit digest", sanitize_for_tty(remote_url))))?;
+            let cd = rep.digest.ok_or_else(|| PinError::policy(format!("remote {safe_url}@{oid_hex}: missing computed BLAKE3 commit digest")))?;
             (cd, AnchorDigestMode::Commit(cd))
         }
     };
@@ -330,27 +347,6 @@ fn fetch_and_compute(remote_url: &str, oid: GitOid, scope: PinScope, need_signed
             .map_err(|(is_col, msg)| if is_col { PinError::collision(msg) } else { PinError::policy(msg) })
     });
     Ok(FetchedPin { digest, tag_status })
-}
-
-fn get_or_fetch(
-    computed: &mut HashMap<(String, GitOid, PinScope, bool), FetchedPin>,
-    url: &str,
-    oid: GitOid,
-    scope: PinScope,
-    need_signed_tag: bool,
-) -> Result<FetchedPin, PinError> {
-    if !need_signed_tag {
-        if let Some(hit) = computed.get(&(url.to_owned(), oid, scope, true)) {
-            return Ok(hit.clone());
-        }
-    }
-    let key = (url.to_owned(), oid, scope, need_signed_tag);
-    if let Some(hit) = computed.get(&key) {
-        return Ok(hit.clone());
-    }
-    let f = fetch_and_compute(url, oid, scope, need_signed_tag)?;
-    computed.insert(key, f.clone());
-    Ok(f)
 }
 
 /// Single-pass resolved policy summary shared identically by `verify_pins` and `lock_pins`.
@@ -368,15 +364,11 @@ impl RepoPolicy {
         for layer in layers {
             if let Some(&sc) = layer.signed_tags.get(repo) {
                 signed_layers.push(layer.label.clone());
-                if sc == PinScope::Commit {
-                    scope = PinScope::Commit;
-                }
+                scope = scope.max(sc);
             }
             if let Some(&sc) = layer.required_pins.get(repo) {
                 has_required_pin = true;
-                if sc == PinScope::Commit {
-                    scope = PinScope::Commit;
-                }
+                scope = scope.max(sc);
             }
         }
         Self { signed_layers, has_required_pin, scope }
@@ -437,15 +429,11 @@ pub fn verify_pins(
     opts: &PinOptions,
 ) -> Result<PinVerifyReport, PinError> {
     let mut wf_pins = Vec::new();
-    let mut files_scanned = 0usize;
     for wf in workflow_files {
         wf_pins.extend(parse_workflow_file(wf).map_err(PinError::policy)?);
-        files_scanned += 1;
     }
 
-    let effective_unlisted = opts.unlisted_override.unwrap_or_else(|| {
-        if layers.is_empty() || layers.iter().any(|l| l.unlisted == UnlistedPolicy::Error) { UnlistedPolicy::Error } else { UnlistedPolicy::Ignore }
-    });
+    let effective_unlisted = opts.effective_unlisted(layers);
 
     let mut errors = ErrorCollector::default();
     let mut skipped_unlisted = 0usize;
@@ -477,13 +465,10 @@ pub fn verify_pins(
         };
 
         let lock_hit = lock_entries.get(&(pin.repo.clone(), oid)).copied();
-        let mut req_scope = policy.scope;
-        if let Some(le) = lock_hit {
+        let req_scope = lock_hit.map_or(policy.scope, |le| {
             seen_lock_keys.insert((pin.repo.clone(), oid));
-            if le.scope == PinScope::Commit {
-                req_scope = PinScope::Commit;
-            }
-        }
+            policy.scope.max(le.scope)
+        });
 
         if !policy.is_governed() && lock_hit.is_none() {
             if effective_unlisted == UnlistedPolicy::Ignore {
@@ -530,7 +515,7 @@ pub fn verify_pins(
             continue;
         }
         let policy = RepoPolicy::resolve(repo, layers, opts.full_history);
-        let req_scope = if entry.scope == PinScope::Commit { PinScope::Commit } else { policy.scope };
+        let req_scope = policy.scope.max(entry.scope);
         if req_scope == PinScope::Commit && entry.scope == PinScope::Tree && policy.needs_lock() {
             let msg = format!(
                 "MISSING PIN: policy/`--full-history` requires full-history `commit` pin for standalone `{repo}@{}` but `.bolt/pins.lock` only holds a `tree` pin",
@@ -551,7 +536,7 @@ pub fn verify_pins(
         });
     }
 
-    let mut computed: HashMap<(String, GitOid, PinScope, bool), FetchedPin> = HashMap::new();
+    let mut computed = PinFetchCache::default();
     let mut verified_lines: Vec<String> = Vec::new();
     let mut verified_logged: BTreeSet<(String, GitOid)> = BTreeSet::new();
     let mut verified = 0usize;
@@ -560,11 +545,10 @@ pub fn verify_pins(
         let res: Result<(Option<B3Digest>, Vec<String>), PinError> = (|| {
             let mut last_observed: Option<B3Digest> = None;
             let mut verified_via: Vec<String> = Vec::new();
-            let combined_single_fetch = !task.signed_layers.is_empty() && task.expected_lock.is_some_and(|le| le.scope == task.scope);
+            let need_signed = !task.signed_layers.is_empty();
 
-            let mut pre_fetched_signed: Option<FetchedPin> = None;
             if let Some(lock_ent) = task.expected_lock {
-                let lock_fetch = get_or_fetch(&mut computed, &task.url, task.oid, lock_ent.scope, combined_single_fetch)?;
+                let lock_fetch = computed.get_or_fetch(&task.url, task.oid, lock_ent.scope, need_signed && lock_ent.scope == task.scope)?;
                 last_observed = Some(lock_fetch.digest);
                 if lock_fetch.digest != lock_ent.digest {
                     return Err(PinError::collision(format!(
@@ -577,29 +561,32 @@ pub fn verify_pins(
                     )));
                 }
                 verified_via.push(format!("pins.lock ({})", lock_ent.scope.as_str()));
-                if combined_single_fetch {
-                    pre_fetched_signed = Some(lock_fetch);
-                }
             }
 
             if !task.signed_layers.is_empty() {
-                let fetched = match pre_fetched_signed {
-                    Some(f) => f,
-                    None => get_or_fetch(&mut computed, &task.url, task.oid, task.scope, true)?,
-                };
+                let fetched = computed.get_or_fetch(&task.url, task.oid, task.scope, true)?;
                 last_observed = Some(fetched.digest);
-                let tag_res = fetched.tag_status.unwrap_or_else(|| Err(PinError::policy("no verified signed BLAKE3 anchor tag found")));
-                match tag_res {
-                    Ok(lbl) => verified_via.push(format!("tag {lbl} [{}]", task.signed_layers.join("+"))),
-                    Err(e) => {
-                        let msg = format!(
-                            "[{}] SIGNED TAG VERIFICATION FAILED on `{}@{}`: {}",
+                match fetched.tag_status.as_ref() {
+                    Some(Ok(lbl)) => verified_via.push(format!("tag {lbl} [{}]", task.signed_layers.join("+"))),
+                    Some(Err(e)) => {
+                        return Err(PinError {
+                            kind: e.kind,
+                            message: format!(
+                                "[{}] SIGNED TAG VERIFICATION FAILED on `{}@{}`: {}",
+                                task.signed_layers.join("+"),
+                                task.repo,
+                                task.oid.to_hex(),
+                                e.message
+                            ),
+                        });
+                    }
+                    None => {
+                        return Err(PinError::policy(format!(
+                            "[{}] SIGNED TAG VERIFICATION FAILED on `{}@{}`: no verified signed BLAKE3 anchor tag found",
                             task.signed_layers.join("+"),
                             task.repo,
                             task.oid.to_hex(),
-                            e.message
-                        );
-                        return Err(PinError { kind: e.kind, message: msg });
+                        )));
                     }
                 }
             }
@@ -630,12 +617,11 @@ pub fn verify_pins(
 
     errors.finish()?;
 
-    let unique_commits: BTreeSet<(String, GitOid)> = computed.keys().map(|(u, o, _, _)| (u.clone(), *o)).collect();
     Ok(PinVerifyReport {
-        files_scanned,
+        files_scanned: workflow_files.len(),
         pins_verified: verified,
         pins_skipped_unlisted: skipped_unlisted,
-        unique_commits_checked: unique_commits.len(),
+        unique_commits_checked: computed.unique_commits(),
         verified_lines,
     })
 }
@@ -655,26 +641,29 @@ pub fn lock_pins(
     check_only: bool,
     opts: &PinOptions,
 ) -> Result<(usize, usize, usize), PinError> {
+    let parent = lockfile_path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(dir) = parent {
+        refuse_symlink(dir).map_err(PinError::policy)?;
+    }
     // Place the advisory lock inside `.git/` (when inside a repo) rather than in the tracked
     // `.bolt/` worktree directory so `git bolt lock` never leaves an untracked `.pins.lock.lock`.
-    let lock_target = if let Some(parent) = lockfile_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        refuse_symlink(parent).map_err(PinError::policy)?;
-        GitRepo::open(Some(parent)).or_else(|_| GitRepo::open(None)).ok().map(|r| r.git_dir.join("bolt-pins-lock"))
+    let _lock = if check_only {
+        None
     } else {
-        GitRepo::open(None).ok().map(|r| r.git_dir.join("bolt-pins-lock"))
-    }
-    .unwrap_or_else(|| lockfile_path.to_path_buf());
-    let _lock = if check_only { None } else { Some(FileLock::acquire(&lock_target).map_err(PinError::policy)?) };
+        let lock_target = parent
+            .and_then(|d| GitRepo::open(Some(d)).ok())
+            .or_else(|| GitRepo::open(None).ok())
+            .map_or_else(|| lockfile_path.to_path_buf(), |r| r.git_dir.join("bolt-pins-lock"));
+        Some(FileLock::acquire(&lock_target).map_err(PinError::policy)?)
+    };
     let existing = if fs::symlink_metadata(lockfile_path).is_ok() { parse_lockfile(lockfile_path).map_err(PinError::policy)? } else { BTreeMap::new() };
 
     let mut desired: BTreeMap<(String, GitOid), LockEntry> = BTreeMap::new();
     let mut workflow_repos: BTreeSet<String> = BTreeSet::new();
-    let mut computed: HashMap<(String, GitOid, PinScope, bool), FetchedPin> = HashMap::new();
+    let mut computed = PinFetchCache::default();
     let mut checked = 0usize;
 
-    let effective_unlisted = opts.unlisted_override.unwrap_or_else(|| {
-        if layers.is_empty() || layers.iter().any(|l| l.unlisted == UnlistedPolicy::Error) { UnlistedPolicy::Error } else { UnlistedPolicy::Ignore }
-    });
+    let effective_unlisted = opts.effective_unlisted(layers);
     let mut unpinned_errors = ErrorCollector::default();
 
     for wf in workflow_files {
@@ -702,14 +691,14 @@ pub fn lock_pins(
             }
             let scope = policy.scope;
             let url = resolve_remote_url(&pin.repo, opts).map_err(PinError::policy)?;
-            let fetched = get_or_fetch(&mut computed, &url, oid, scope, false)?;
+            let fetched_digest = computed.get_or_fetch(&url, oid, scope, false)?.digest;
             checked += 1;
 
             let key = (pin.repo.clone(), oid);
-            let entry = LockEntry { scope, digest: fetched.digest };
+            let entry = LockEntry { scope, digest: fetched_digest };
             if let Some(&prev) = existing.get(&key) {
                 // Always verify against the previously recorded scope even when upgrading scope!
-                let observed_prev = if prev.scope == entry.scope { entry.digest } else { get_or_fetch(&mut computed, &url, oid, prev.scope, false)?.digest };
+                let observed_prev = if prev.scope == entry.scope { entry.digest } else { computed.get_or_fetch(&url, oid, prev.scope, false)?.digest };
                 if observed_prev != prev.digest {
                     return Err(PinError::collision(format!(
                         "COLLISION / DIGEST MISMATCH: refusing to overwrite `{}` entry for `{}@{}` ({}:blake3:{} != {}:blake3:{})",

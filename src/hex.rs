@@ -46,6 +46,11 @@ pub fn agree<T: Eq>(a: Option<T>, b: Option<T>, on_conflict: impl FnOnce(&T, &T)
     }
 }
 
+fn looks_like_hex_pin(payload: &str) -> bool {
+    let first_seg = payload.split(['~', '^', '@', ':', '-']).next().unwrap_or("");
+    first_seg.len() >= 8 && first_seg.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Optional advanced feature: extract an immutable `+blake3-<64-hex>` commit digest pin from a ref name.
 /// Fails closed on any 64-char `blake3-` token with non-lowercase-hex chars, all-hex tokens of
 /// length >= 8 and != 64, non-hyphenated tokens of length >= 40, revspec walk suffixes on hex pins,
@@ -53,42 +58,35 @@ pub fn agree<T: Eq>(a: Option<T>, b: Option<T>, on_conflict: impl FnOnce(&T, &T)
 /// branch names like `blake3-migrate-hashing-subsystem-to-new-streaming-api`.
 pub fn extract_blake3_pin_from_refname(refname: &str) -> Result<Option<[u8; 32]>, String> {
     let mut found: Option<[u8; 32]> = None;
+    let mut misplaced_pin = false;
     for token in refname.split(['/', '.', '+']) {
-        if token.as_bytes().get(..BLAKE3_PREFIX.len()).is_some_and(|p| p.eq_ignore_ascii_case(BLAKE3_PREFIX.as_bytes())) {
-            if !token.starts_with(BLAKE3_PREFIX) {
+        for (pos, _) in token.match_indices(['b', 'B']) {
+            let candidate = &token[pos..];
+            if !candidate.as_bytes().get(..BLAKE3_PREFIX.len()).is_some_and(|p| p.eq_ignore_ascii_case(BLAKE3_PREFIX.as_bytes())) {
+                continue;
+            }
+            let payload = &candidate[BLAKE3_PREFIX.len()..];
+            if pos != 0 {
+                // Reject malformed pin-shaped `blake3-<8+ hex>` tokens that do not sit at a `/`, `.`, or `+`
+                // delimiter boundary (e.g. `v2.0.0-blake3-<64hex>`) so typos fail closed instead of unpinned.
+                misplaced_pin |= looks_like_hex_pin(payload);
+                continue;
+            }
+            if !candidate.starts_with(BLAKE3_PREFIX) {
                 // Fail closed on mixed/uppercase variants (`+BLAKE3-...`) which can alias
                 // lowercase refs on case-insensitive filesystems (macOS APFS / Windows NTFS).
                 return Err(format!("non-lowercase blake3 digest pin prefix in token {token:?}"));
             }
-            let payload = &token[BLAKE3_PREFIX.len()..];
             if payload.len() == BLAKE3_HEX_LEN {
                 let dig = decode_lower_hex::<32>(payload)?;
                 found = agree(found, Some(dig), |_, _| format!("conflicting blake3 digest pins in refname {refname:?}"))?;
-            } else {
-                let first_seg = payload.split(['~', '^', '@', ':', '-']).next().unwrap_or("");
-                let looks_like_hex_pin = first_seg.len() >= 8 && first_seg.bytes().all(|b| b.is_ascii_hexdigit());
-                let looks_like_unhyphenated_digest = payload.len() >= 40 && !payload.contains('-');
-                if looks_like_hex_pin || looks_like_unhyphenated_digest {
-                    return Err(format!("malformed blake3 digest pin token {token:?}"));
-                }
+            } else if looks_like_hex_pin(payload) || (payload.len() >= 40 && !payload.contains('-')) {
+                return Err(format!("malformed blake3 digest pin token {token:?}"));
             }
         }
     }
-    // Reject malformed pin-shaped `blake3-<8+ hex>` tokens that do not sit at a `/`, `.`, or `+`
-    // delimiter boundary (e.g. `v2.0.0-blake3-<64hex>`) so typos fail closed instead of unpinned.
-    let lower_ref = refname.to_ascii_lowercase();
-    let mut search_from = 0usize;
-    while let Some(rel) = lower_ref[search_from..].find(BLAKE3_PREFIX) {
-        let pos = search_from + rel;
-        search_from = pos + BLAKE3_PREFIX.len();
-        let at_boundary = pos == 0 || matches!(refname.as_bytes()[pos - 1], b'/' | b'.' | b'+');
-        if !at_boundary {
-            let after = &refname[search_from..];
-            let first_seg = after.split(['~', '^', '@', ':', '-', '/', '.', '+']).next().unwrap_or("");
-            if first_seg.len() >= 8 && first_seg.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Err(format!("malformed blake3 digest pin not at a '+', '/', or '.' boundary in refname {refname:?}"));
-            }
-        }
+    if misplaced_pin {
+        return Err(format!("malformed blake3 digest pin not at a '+', '/', or '.' boundary in refname {refname:?}"));
     }
     if found.is_some() && (refname.contains('^') || refname.contains('~') || refname.contains("..") || refname.contains(':') || refname.contains("@{")) {
         return Err(format!("ambiguous revision walk operator on digest-bound ref {refname:?}"));

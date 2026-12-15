@@ -37,9 +37,7 @@ pub use verify::{
 
 pub(super) type StagedDigests = HashMap<GitOid, (B3Digest, Option<PackDeps>)>;
 
-pub const HEADER_TREE_PREFIX: &[u8] = b"bolt-tree ";
-pub const HEADER_PARENT_PREFIX: &[u8] = b"bolt-parent ";
-pub const HEADER_GITLINK_PREFIX: &[u8] = b"bolt-gitlink ";
+pub use crate::canonical::{HEADER_GITLINK_PREFIX, HEADER_PARENT_PREFIX, HEADER_TREE_PREFIX};
 
 /// Map from legacy SHA-1 submodule commit OID -> verified canonical BLAKE3 commit digest.
 pub type GitlinkMap = BTreeMap<Oid, B3Digest>;

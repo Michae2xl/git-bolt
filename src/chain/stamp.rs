@@ -3,7 +3,7 @@
 use super::cache::DigestCache;
 use super::hash::{compute_tree_digest_oid, resolve_local_gitlinks_cached};
 use super::parse::{BoltHeaderAlgo, ChainError, CommitClassOid, ParsedCommitOid, parse_commit_oid, split_bolt_header};
-use super::verify::{VerifySession, verify_commit_chain_in_session_oid};
+use super::verify::verify_tip;
 use super::{GitlinkMap, GitlinkOidMap, gitlinks_to_oid_map};
 use crate::canonical::{
     B3Digest, ContextKeys, HEADER_ALGO_TOKEN, HeaderBlocks, build_canonical_commit, has_gpgsig_header, join_header_body, split_header_body,
@@ -21,31 +21,33 @@ fn is_blake3_bolt_header(line: &[u8]) -> bool {
 pub fn insert_bolt_headers_oid(raw_commit: &[u8], tree_oid: &GitOid, tree_dig: &B3Digest, parent_digs: &[B3Digest], gitlinks: &GitlinkOidMap) -> Vec<u8> {
     let (header_bytes, body_opt) = split_header_body(raw_commit);
     let mut new_chunks: Vec<Vec<u8>> = Vec::with_capacity(8 + parent_digs.len() + gitlinks.len());
-    let mut inserted = false;
+    let mut insert_at: Option<usize> = None;
 
     for block in HeaderBlocks::new(header_bytes) {
         if block.first.is_some_and(is_blake3_bolt_header) {
             continue;
         }
         new_chunks.push(block.raw.to_vec());
-        if !inserted && block.first.is_some_and(|l| l.starts_with(b"committer ")) {
-            append_bolt_header_lines(&mut new_chunks, tree_oid, tree_dig, parent_digs, gitlinks);
-            inserted = true;
+        if insert_at.is_none() && block.first.is_some_and(|l| l.starts_with(b"committer ")) {
+            insert_at = Some(new_chunks.len());
         }
     }
-    if !inserted {
-        // When a body-less header block ends with a single trailing LF (and lacks `committer`),
-        // `HeaderBlocks` yields a trailing empty element; insert headers BEFORE it so we do not
-        // emit `\n\n` and push the `bolt-*` lines into the commit body.
+    // When a body-less header block ends with a single trailing LF (and lacks `committer`),
+    // `HeaderBlocks` yields a trailing empty element; insert headers BEFORE it so we do not
+    // emit `\n\n` and push the `bolt-*` lines into the commit body.
+    let at = insert_at.unwrap_or_else(|| {
         let trailing_empty = body_opt.is_none() && new_chunks.last().is_some_and(|l| l.is_empty());
-        if trailing_empty {
-            new_chunks.pop();
-        }
-        append_bolt_header_lines(&mut new_chunks, tree_oid, tree_dig, parent_digs, gitlinks);
-        if trailing_empty {
-            new_chunks.push(Vec::new());
-        }
+        new_chunks.len() - usize::from(trailing_empty)
+    });
+    let mut bolt_lines = Vec::with_capacity(1 + parent_digs.len() + gitlinks.len());
+    bolt_lines.push(format!("bolt-tree {HEADER_ALGO_TOKEN} {} {}", tree_oid.to_hex(), to_hex(tree_dig)).into_bytes());
+    for pd in parent_digs {
+        bolt_lines.push(format!("bolt-parent {HEADER_ALGO_TOKEN} {}", to_hex(pd)).into_bytes());
     }
+    for (sub_oid, sub_b3) in gitlinks {
+        bolt_lines.push(format!("bolt-gitlink {HEADER_ALGO_TOKEN} {} {}", sub_oid.to_hex(), to_hex(sub_b3)).into_bytes());
+    }
+    new_chunks.splice(at..at, bolt_lines);
 
     join_header_body(&new_chunks, body_opt)
 }
@@ -54,16 +56,6 @@ pub fn insert_bolt_headers_oid(raw_commit: &[u8], tree_oid: &GitOid, tree_dig: &
 pub fn insert_bolt_headers(raw_commit: &[u8], tree_oid: &Oid, tree_dig: &B3Digest, parent_digs: &[B3Digest], gitlinks: &GitlinkMap) -> Vec<u8> {
     let gl = gitlinks_to_oid_map(gitlinks);
     insert_bolt_headers_oid(raw_commit, &GitOid::Sha1(*tree_oid), tree_dig, parent_digs, &gl)
-}
-
-fn append_bolt_header_lines(dst: &mut Vec<Vec<u8>>, tree_oid: &GitOid, tree_dig: &B3Digest, parent_digs: &[B3Digest], gitlinks: &GitlinkOidMap) {
-    dst.push(format!("bolt-tree {HEADER_ALGO_TOKEN} {} {}", tree_oid.to_hex(), to_hex(tree_dig)).into_bytes());
-    for pd in parent_digs {
-        dst.push(format!("bolt-parent {HEADER_ALGO_TOKEN} {}", to_hex(pd)).into_bytes());
-    }
-    for (sub_oid, sub_b3) in gitlinks {
-        dst.push(format!("bolt-gitlink {HEADER_ALGO_TOKEN} {} {}", sub_oid.to_hex(), to_hex(sub_b3)).into_bytes());
-    }
 }
 
 /// Outcome of stamping a commit during hook execution.
@@ -135,11 +127,10 @@ pub(crate) fn stamp_parsed_commit_in_cache(
         if !resign_signed {
             return Ok(StampOutcome::SkippedSigned);
         }
-        match crate::sign::extract_and_strip_gpgsig(&parsed.raw, fmt) {
-            Ok(Some(s)) => Some(s),
-            Ok(None) => {
-                return Ok(StampOutcome::ResignFailed("commit carries a signature header that could not be extracted for this object format".to_owned()));
-            }
+        match crate::sign::extract_and_strip_gpgsig(&parsed.raw, fmt)
+            .and_then(|s| s.ok_or_else(|| "commit carries a signature header that could not be extracted for this object format".to_owned()))
+        {
+            Ok(s) => Some(s),
             Err(reason) => return Ok(StampOutcome::ResignFailed(reason)),
         }
     } else {
@@ -154,19 +145,12 @@ pub(crate) fn stamp_parsed_commit_in_cache(
         // Verify every parent commit chain before deriving `bolt-parent` digests so
         // a forged syntactically-`Carrying` parent can never propagate bogus digests
         // into new child commits. Reuses `cache` so already-verified ancestors stay O(1).
-        let mut session = VerifySession::from_cache(repo, std::mem::replace(cache, DigestCache::memory_only()), true);
-        let parent_res: Result<(), ChainError> = (|| {
-            for p in &parsed.parents {
-                let rep = verify_commit_chain_in_session_oid(repo, &ctx, p, None, true, &mut session)?;
-                let Some(dig) = rep.digest else {
-                    return Err(ChainError::shallow_boundary(format!("cannot compute BLAKE3 digest for parent {}", p.to_hex())));
-                };
-                parent_digs.push(dig);
-            }
-            Ok(())
-        })();
-        *cache = session.into_cache();
-        parent_res?;
+        cache.seed_verified_from_disk(repo);
+        for p in &parsed.parents {
+            let rep = verify_tip(repo, &ctx, p, None, true, cache, true)?;
+            let dig = rep.digest.ok_or_else(|| ChainError::shallow_boundary(format!("cannot compute BLAKE3 digest for parent {}", p.to_hex())))?;
+            parent_digs.push(dig);
+        }
     }
 
     let canon = build_canonical_commit(&tree_dig, &parent_digs, &parsed.raw);
@@ -176,11 +160,9 @@ pub(crate) fn stamp_parsed_commit_in_cache(
     let carrying_unsigned = insert_bolt_headers_oid(unsigned_base, &parsed.tree, &tree_dig, &parent_digs, &gitlinks);
     let (final_bytes, resigned) = match stripped_sig {
         Some(stripped) => {
-            let armor = match crate::sign::resign_payload(repo, &stripped, &carrying_unsigned) {
-                Ok(a) => a,
-                Err(reason) => return Ok(StampOutcome::ResignFailed(reason)),
-            };
-            let signed_carrying = match crate::sign::attach_gpgsig_header(&carrying_unsigned, &armor, fmt) {
+            let signed_carrying = match crate::sign::resign_payload(repo, &stripped, &carrying_unsigned)
+                .and_then(|armor| crate::sign::attach_gpgsig_header(&carrying_unsigned, &armor, fmt))
+            {
                 Ok(b) => b,
                 Err(reason) => return Ok(StampOutcome::ResignFailed(reason)),
             };

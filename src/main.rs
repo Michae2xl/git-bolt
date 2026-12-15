@@ -49,7 +49,6 @@ impl CliErr {
         // Match explicit uppercase cryptographic-collision markers emitted by library verifiers
         // (never arbitrary lowercase refnames or directory paths containing the word "collision").
         let code = if msg.contains("COLLISION DETECTED")
-            || msg.contains("COLLISION / DIGEST MISMATCH")
             || msg.contains("DIGEST MISMATCH")
             || msg.contains("BLAKE3 digest mismatch")
             || msg.contains("BLAKE3 MISMATCH")
@@ -177,10 +176,9 @@ fn main() -> ExitCode {
         "fsck" => cmd_fsck(&args[1..]),
         "policy" => cmd_policy(&args[1..]),
         "coverage" => cmd_coverage(&args[1..]),
-        "-V" | "--version" | "version" => expect_no_args(&args[1..], "version").map(|helped| {
-            if !helped {
-                println!("git-bolt {}", env!("CARGO_PKG_VERSION"));
-            }
+        "-V" | "--version" | "version" => no_args(&args[1..], "version", || {
+            println!("git-bolt {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
         }),
         other => Err(CliErr { code: 1, msg: format!("unknown subcommand {other:?}\n\n{USAGE}") }),
     };
@@ -223,11 +221,42 @@ impl ScopeFlags {
     }
 }
 
-fn resolve_notebook_path(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
-    match explicit {
-        Some(p) => Ok(p),
-        None => Notebook::default_path(),
+fn print_help(cmd: &str) -> CliResult {
+    print!("{}", subcommand_help(cmd).expect("known subcommand help key"));
+    Ok(())
+}
+
+fn set_exclusive<T: Copy + Eq>(slot: &mut Option<T>, val: T, err: &str) -> Result<(), CliErr> {
+    if slot.is_some_and(|prev| prev != val) {
+        return Err(err.into());
     }
+    *slot = Some(val);
+    Ok(())
+}
+
+fn verify_tags_then_scan(
+    repo: &mut GitRepo,
+    notebook_path: &Path,
+    verify_sig: bool,
+    allow_shallow: bool,
+    read_only: bool,
+) -> Result<(git_bolt::notebook::ScanReport, usize), String> {
+    // Always verify anchor tags BEFORE recording new observations in the notebook so objects
+    // rejected by a signed anchor tag never poison the local notebook.
+    let tags = verify_all_anchor_tags(repo, true, verify_sig, false, allow_shallow)?;
+    let scan = scan_repo_to_path(repo, notebook_path, allow_shallow, read_only)?;
+    Ok((scan, tags))
+}
+
+fn format_scan_tag_summary(scan: &git_bolt::notebook::ScanReport, tags: usize) -> String {
+    format!(
+        "{} commit(s), {} tree(s), {} blob(s) [+{} new, {} matched]; {tags} anchored tag(s)",
+        scan.commits_checked, scan.trees_checked, scan.blobs_checked, scan.added, scan.matched
+    )
+}
+
+fn resolve_notebook_path(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
+    explicit.map_or_else(Notebook::default_path, Ok)
 }
 
 fn parse_remote_map_arg(raw: &str) -> Result<(String, String), String> {
@@ -240,13 +269,10 @@ fn parse_remote_map_arg(raw: &str) -> Result<(String, String), String> {
     Ok((k.to_owned(), v.to_owned()))
 }
 
-fn expect_no_args(args: &[String], cmd: &str) -> Result<bool, CliErr> {
+fn no_args(args: &[String], cmd: &str, run: impl FnOnce() -> CliResult) -> CliResult {
     match args {
-        [] => Ok(false),
-        [a] if matches!(a.as_str(), "-h" | "--help") => {
-            print!("{}", subcommand_help(cmd).unwrap());
-            Ok(true)
-        }
+        [] => run(),
+        [a] if matches!(a.as_str(), "-h" | "--help") => print_help(cmd),
         [other, ..] => Err(CliErr { code: 1, msg: format!("unknown option for {cmd}: {other}") }),
     }
 }
@@ -292,21 +318,40 @@ impl PinCliArgs {
     }
 
     fn load_policy(&self, root: &Path) -> Result<Vec<PolicyLayer>, String> {
-        load_policy_layers(root, self.policy.as_deref(), self.personal)
-    }
-
-    fn load_lockfile(&self, root: &Path) -> Result<BTreeMap<(String, GitOid), LockEntry>, String> {
-        match &self.lockfile {
-            Some(p) => parse_lockfile(p),
-            None => {
-                let def = root.join(DEFAULT_LOCKFILE_REL);
-                if default_path_present(&def)? { parse_lockfile(&def) } else { Ok(BTreeMap::new()) }
+        let mut layers = Vec::new();
+        if let Some(p) = self.policy.as_deref() {
+            layers.push(parse_policy_file(p, "policy")?);
+        }
+        let mut push_if_present = |p: &Path, label: &str| -> Result<(), String> {
+            if default_path_present(p)? {
+                layers.push(parse_policy_file(p, label)?);
+            }
+            Ok(())
+        };
+        if self.policy.is_none() {
+            push_if_present(&root.join(DEFAULT_POLICY_REL), "repo")?;
+        }
+        if self.personal {
+            if let Ok(repo) = GitRepo::open(None) {
+                push_if_present(&repo.git_dir.join("bolt").join("policy"), "local-personal")?;
+            }
+            if let Some(user_pol) = default_user_policy_path() {
+                push_if_present(&user_pol, "user-personal")?;
             }
         }
+        Ok(layers)
     }
 
-    fn explicitly_configured(&self) -> bool {
-        self.policy.is_some() || self.lockfile.is_some() || self.opts.unlisted_override.is_some()
+    /// Return `Ok(None)` when no lockfile exists (and none was explicitly passed), or
+    /// `Ok(Some(entries))` when a lockfile was present (even if empty).
+    fn load_lockfile(&self, root: &Path) -> Result<Option<BTreeMap<(String, GitOid), LockEntry>>, String> {
+        match &self.lockfile {
+            Some(p) => parse_lockfile(p).map(Some),
+            None => {
+                let def = root.join(DEFAULT_LOCKFILE_REL);
+                if default_path_present(&def)? { parse_lockfile(&def).map(Some) } else { Ok(None) }
+            }
+        }
     }
 
     fn verify_and_print(&self, wf: &[PathBuf], layers: &[PolicyLayer], locks: &BTreeMap<(String, GitOid), LockEntry>) -> Result<PinVerifyReport, CliErr> {
@@ -333,32 +378,6 @@ fn default_path_present(path: &Path) -> Result<bool, String> {
     }
 }
 
-fn load_policy_layers(root: &Path, explicit_policy: Option<&Path>, include_personal: bool) -> Result<Vec<PolicyLayer>, String> {
-    let mut layers = Vec::new();
-    if let Some(p) = explicit_policy {
-        layers.push(parse_policy_file(p, "policy")?);
-    } else {
-        let def = root.join(DEFAULT_POLICY_REL);
-        if default_path_present(&def)? {
-            layers.push(parse_policy_file(&def, "repo")?);
-        }
-    }
-    if include_personal {
-        if let Ok(repo) = GitRepo::open(None) {
-            let local_pol = repo.git_dir.join("bolt").join("policy");
-            if default_path_present(&local_pol)? {
-                layers.push(parse_policy_file(&local_pol, "local-personal")?);
-            }
-        }
-        if let Some(user_pol) = default_user_policy_path() {
-            if default_path_present(&user_pol)? {
-                layers.push(parse_policy_file(&user_pol, "user-personal")?);
-            }
-        }
-    }
-    Ok(layers)
-}
-
 fn discover_workflows(root: &Path, explicit_paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     let mut paths = explicit_paths.to_vec();
     if paths.is_empty() {
@@ -378,8 +397,7 @@ fn cmd_enable_disable(args: &[String], enable: bool) -> CliResult {
     let mut it = args.iter();
     while let Some(a) = it.next() {
         if matches!(a.as_str(), "-h" | "--help") {
-            print!("{}", subcommand_help(cmd).unwrap());
-            return Ok(());
+            return print_help(cmd);
         }
         if enable && a == "--stamp-commits" {
             stamp_commits = true;
@@ -421,8 +439,7 @@ fn cmd_policy(args: &[String]) -> CliResult {
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         if matches!(arg.as_str(), "-h" | "--help") {
-            print!("{}", subcommand_help("policy").unwrap());
-            return Ok(());
+            return print_help("policy");
         }
         if scope.take(arg) {
             continue;
@@ -443,10 +460,7 @@ fn cmd_coverage(args: &[String]) -> CliResult {
     let mut verbose = false;
     for a in args {
         match a.as_str() {
-            "-h" | "--help" => {
-                print!("{}", subcommand_help("coverage").unwrap());
-                return Ok(());
-            }
+            "-h" | "--help" => return print_help("coverage"),
             "-v" | "--verbose" => verbose = true,
             other => return Err(format!("unknown option for coverage: {other}").into()),
         }
@@ -458,16 +472,12 @@ fn cmd_coverage(args: &[String]) -> CliResult {
 
 fn cmd_id(args: &[String]) -> CliResult {
     let mut rev: Option<&str> = None;
-    let mut tree_mode = false;
-    let mut commit_mode = false;
+    let mut tree_mode: Option<bool> = None;
     for a in args {
         match a.as_str() {
-            "-h" | "--help" => {
-                print!("{}", subcommand_help("id").unwrap());
-                return Ok(());
-            }
-            "--tree" => tree_mode = true,
-            "--commit" => commit_mode = true,
+            "-h" | "--help" => return print_help("id"),
+            "--tree" => set_exclusive(&mut tree_mode, true, "cannot pass both --tree and --commit")?,
+            "--commit" => set_exclusive(&mut tree_mode, false, "cannot pass both --tree and --commit")?,
             other if other.starts_with('-') => return Err(format!("unknown option for id: {other}").into()),
             other => {
                 if rev.is_some() {
@@ -477,15 +487,12 @@ fn cmd_id(args: &[String]) -> CliResult {
             }
         }
     }
-    if tree_mode && commit_mode {
-        return Err("cannot pass both --tree and --commit".into());
-    }
     let target = rev.unwrap_or("HEAD");
     let mut repo = GitRepo::open(None)?;
     let oid = repo.rev_parse_oid(target)?;
     let commit_oid = peel_to_commit_oid(&mut repo, &oid)?;
     let ctx = ContextKeys::new();
-    if tree_mode {
+    if tree_mode == Some(true) {
         let dig = compute_commit_tree_digest_oid(&mut repo, &ctx, &commit_oid)?;
         println!("{}", to_hex(&dig));
     } else {
@@ -500,29 +507,11 @@ fn cmd_id(args: &[String]) -> CliResult {
 fn cmd_verify(args: &[String]) -> CliResult {
     if let Some(first) = args.first().map(String::as_str) {
         match first {
-            "-h" | "--help" => {
-                print!("{}", subcommand_help("verify").unwrap());
-                return Ok(());
-            }
+            "-h" | "--help" => return print_help("verify"),
             "pins" => return cmd_verify_pins(&args[1..]),
             "tag" => return cmd_verify_tag(&args[1..]),
             "history" => return cmd_verify_history(&args[1..], "verify history"),
             _ => {}
-        }
-    }
-    // 1.x compatibility: route to `cmd_verify_history` if any history-specific flag or
-    // positional revision appears anywhere (e.g. `git bolt verify --no-shallow HEAD`).
-    let mut i = 0usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--expect" | "--strict" | "--verify-submodules" | "--json" | "--all-refs" => {
-                return cmd_verify_history(args, "verify history");
-            }
-            "--notebook" | "--policy" | "--lockfile" | "--github-base" | "--map" | "--unlisted" => {
-                i += 2;
-            }
-            other if !other.starts_with('-') => return cmd_verify_history(args, "verify history"),
-            _ => i += 1,
         }
     }
     cmd_verify_all(args)
@@ -538,9 +527,9 @@ fn cmd_verify_all(args: &[String]) -> CliResult {
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
-            "-h" | "--help" => {
-                print!("{}", subcommand_help("verify").unwrap());
-                return Ok(());
+            "-h" | "--help" => return print_help("verify"),
+            "--expect" | "--strict" | "--verify-submodules" | "--json" | "--all-refs" => {
+                return cmd_verify_history(args, "verify history");
             }
             "--notebook" => nb_path = Some(PathBuf::from(it.next().ok_or("--notebook requires a path")?)),
             "--no-shallow" => no_shallow = true,
@@ -548,6 +537,7 @@ fn cmd_verify_all(args: &[String]) -> CliResult {
             "--verify-sig" => verify_sig = true,
             "--skip-pins" => skip_pins = true,
             other if pin_args.take(other, &mut it, true)? => {}
+            other if !other.starts_with('-') => return cmd_verify_history(args, "verify history"),
             other => return Err(format!("unknown option for verify: {other}").into()),
         }
     }
@@ -555,10 +545,7 @@ fn cmd_verify_all(args: &[String]) -> CliResult {
     let path = resolve_notebook_path(nb_path)?;
     let mut repo = GitRepo::open(None)?;
     let root = repo.work_tree().unwrap_or_else(|| PathBuf::from("."));
-    // Verify anchor tags BEFORE recording new observations in the notebook so objects
-    // rejected by a signed anchor tag never poison the local notebook.
-    let tags = verify_all_anchor_tags(&mut repo, true, verify_sig, false, !no_shallow)?;
-    let scan = scan_repo_to_path(&mut repo, &path, !no_shallow, read_only)?;
+    let (scan, tags) = verify_tags_then_scan(&mut repo, &path, verify_sig, !no_shallow, read_only)?;
 
     let pin_summary = if skip_pins {
         "pins skipped".to_owned()
@@ -566,19 +553,16 @@ fn cmd_verify_all(args: &[String]) -> CliResult {
         let wf_files = discover_workflows(&root, &[])?;
         let layers = pin_args.load_policy(&root)?;
         let locks = pin_args.load_lockfile(&root)?;
-        let has_repo_pin_files = default_path_present(&root.join(DEFAULT_POLICY_REL))? || default_path_present(&root.join(DEFAULT_LOCKFILE_REL))?;
-        if !has_repo_pin_files && layers.is_empty() && locks.is_empty() && !pin_args.explicitly_configured() && !pin_args.personal {
+        let configured = !layers.is_empty() || locks.is_some() || pin_args.opts.unlisted_override.is_some() || pin_args.personal;
+        if !configured {
             if wf_files.is_empty() { "0 pin files".to_owned() } else { "pins not configured (no .bolt/policy or .bolt/pins.lock)".to_owned() }
         } else {
-            let pr = pin_args.verify_and_print(&wf_files, &layers, &locks)?;
+            let pr = pin_args.verify_and_print(&wf_files, &layers, &locks.unwrap_or_default())?;
             format!("{} pin(s) verified", pr.pins_verified)
         }
     };
 
-    println!(
-        "git-bolt verify: OK ({} commit(s), {} tree(s), {} blob(s) [+{} new, {} matched]; {} anchored tag(s); {pin_summary})",
-        scan.commits_checked, scan.trees_checked, scan.blobs_checked, scan.added, scan.matched, tags
-    );
+    println!("git-bolt verify: OK ({}; {pin_summary})", format_scan_tag_summary(&scan, tags));
     Ok(())
 }
 
@@ -588,10 +572,7 @@ fn cmd_verify_pins(args: &[String]) -> CliResult {
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
-            "-h" | "--help" => {
-                print!("{}", subcommand_help("verify").unwrap());
-                return Ok(());
-            }
+            "-h" | "--help" => return print_help("verify"),
             other if pin_args.take(other, &mut it, true)? => {}
             other if other.starts_with('-') => return Err(format!("unknown option for verify pins: {other}").into()),
             other => paths.push(PathBuf::from(other)),
@@ -600,7 +581,7 @@ fn cmd_verify_pins(args: &[String]) -> CliResult {
     let root = repo_worktree_root();
     let wf_files = discover_workflows(&root, &paths)?;
     let layers = pin_args.load_policy(&root)?;
-    let locks = pin_args.load_lockfile(&root)?;
+    let locks = pin_args.load_lockfile(&root)?.unwrap_or_default();
     if wf_files.is_empty() && locks.is_empty() {
         return Err("no workflow files or `.bolt/pins.lock` found".into());
     }
@@ -620,10 +601,7 @@ fn cmd_verify_tag(args: &[String]) -> CliResult {
     let mut no_shallow = false;
     for arg in args {
         match arg.as_str() {
-            "-h" | "--help" => {
-                print!("{}", subcommand_help("verify").unwrap());
-                return Ok(());
-            }
+            "-h" | "--help" => return print_help("verify"),
             "--allow-unsigned" => allow_unsigned = true,
             "--tree-only" => tree_only = true,
             "--strict" => strict = true,
@@ -657,10 +635,7 @@ fn cmd_verify_history(args: &[String], help_key: &str) -> CliResult {
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
-            "-h" | "--help" => {
-                print!("{}", subcommand_help(help_key).unwrap());
-                return Ok(());
-            }
+            "-h" | "--help" => return print_help(help_key),
             "--expect" => {
                 let h = it.next().ok_or("--expect requires 64-hex BLAKE3 digest")?;
                 let dig = decode_lower_hex::<32>(h)?;
@@ -720,10 +695,7 @@ fn cmd_fsck(args: &[String]) -> CliResult {
     let mut no_shallow = false;
     for a in args {
         match a.as_str() {
-            "-h" | "--help" => {
-                print!("{}", subcommand_help("fsck").unwrap());
-                return Ok(());
-            }
+            "-h" | "--help" => return print_help("fsck"),
             "--no-shallow" => no_shallow = true,
             other => return Err(format!("unknown option for fsck: {other}").into()),
         }
@@ -740,10 +712,7 @@ fn cmd_lock(args: &[String]) -> CliResult {
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
-            "-h" | "--help" => {
-                print!("{}", subcommand_help("lock").unwrap());
-                return Ok(());
-            }
+            "-h" | "--help" => return print_help("lock"),
             "--check" => check_only = true,
             other if pin_args.take(other, &mut it, false)? => {}
             other if other.starts_with('-') => return Err(format!("unknown option for lock: {other}").into()),
@@ -776,10 +745,7 @@ fn cmd_scan(args: &[String]) -> CliResult {
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
-            "-h" | "--help" => {
-                print!("{}", subcommand_help("scan").unwrap());
-                return Ok(());
-            }
+            "-h" | "--help" => return print_help("scan"),
             "--notebook" => notebook_path = Some(PathBuf::from(it.next().ok_or("--notebook requires a path")?)),
             "--no-shallow" => no_shallow = true,
             "--read-only" => read_only = true,
@@ -805,7 +771,7 @@ fn cmd_scan(args: &[String]) -> CliResult {
 }
 
 fn is_forbidden_fetch_arg(arg: &str) -> bool {
-    if arg == "-C" || arg == "-c" || arg.starts_with("-C") || arg.starts_with("-c") {
+    if arg.starts_with("-C") || arg.starts_with("-c") {
         return true;
     }
     let flag = arg.split_once('=').map_or(arg, |(f, _)| f);
@@ -822,79 +788,83 @@ fn is_local_work_ref(name: &str) -> bool {
     name.starts_with("refs/heads/") || name == "refs/stash" || name.starts_with("refs/bisect/")
 }
 
-fn snapshot_fetch_head(repo: &GitRepo) -> Result<Option<Vec<u8>>, String> {
+fn checked_fetch_head_path(repo: &GitRepo) -> Result<(PathBuf, bool), String> {
     let fh = repo.git_dir.join("FETCH_HEAD");
     match fs::symlink_metadata(&fh) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((fh, false)),
         Err(e) => Err(format!("stat FETCH_HEAD: {e}")),
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(format!("refusing symlinked FETCH_HEAD {}", fh.display()));
-            }
-            fs::read(&fh).map(Some).map_err(|e| format!("read FETCH_HEAD: {e}"))
-        }
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!("refusing symlinked FETCH_HEAD {}", fh.display())),
+        Ok(_) => Ok((fh, true)),
     }
 }
 
-fn restore_fetch_head(repo: &GitRepo, before: &Option<Vec<u8>>) -> Result<(), String> {
-    let fh = repo.git_dir.join("FETCH_HEAD");
-    if let Ok(meta) = fs::symlink_metadata(&fh) {
-        if meta.file_type().is_symlink() {
-            return Err(format!("refusing symlinked FETCH_HEAD {}", fh.display()));
-        }
-    }
-    match before {
-        Some(bytes) => fs::write(&fh, bytes).map_err(|e| format!("restore FETCH_HEAD: {e}")),
-        None => match fs::remove_file(&fh) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(format!("remove FETCH_HEAD: {e}")),
-        },
-    }
+struct FetchSnapshot {
+    refs: BTreeMap<String, GitOid>,
+    fetch_head: Option<Vec<u8>>,
 }
 
-fn restore_refs_snapshot(repo: &GitRepo, before: &BTreeMap<String, GitOid>, before_fetch_head: &Option<Vec<u8>>) -> Result<(), String> {
-    let after: BTreeMap<String, GitOid> = repo.for_each_direct_ref_oid(None)?.into_iter().collect();
-    let mut script: Vec<u8> = Vec::new();
-    let all_names: BTreeSet<&String> = before.keys().chain(after.keys()).collect();
-    for name in all_names {
-        if is_local_work_ref(name) {
-            continue;
-        }
-        match (before.get(name), after.get(name)) {
-            (Some(old_oid), Some(cur_oid)) if old_oid != cur_oid => {
-                script.extend_from_slice(format!("update {name}\0{}\0{}\0", old_oid.to_hex(), cur_oid.to_hex()).as_bytes());
-            }
-            (Some(old_oid), None) => {
-                script.extend_from_slice(format!("create {name}\0{}\0", old_oid.to_hex()).as_bytes());
-            }
-            (None, Some(cur_oid)) => {
-                script.extend_from_slice(format!("delete {name}\0{}\0", cur_oid.to_hex()).as_bytes());
-            }
-            _ => {}
-        }
+impl FetchSnapshot {
+    fn capture(repo: &GitRepo) -> Result<Self, String> {
+        let refs = repo.for_each_direct_ref_oid(None)?.into_iter().collect();
+        let (fh, exists) = checked_fetch_head_path(repo)?;
+        let fetch_head = if exists { Some(fs::read(&fh).map_err(|e| format!("read FETCH_HEAD: {e}"))?) } else { None };
+        Ok(Self { refs, fetch_head })
     }
-    if !script.is_empty() {
-        let mut child = repo
-            .cmd()
-            .env("GIT_BOLT_SKIP_HOOK", "1")
-            .args(["update-ref", "--stdin", "-z", "--no-deref"])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("spawn git update-ref: {e}"))?;
-        if let Some(mut stdin) = child.stdin.take() {
-            use std::io::Write;
-            let _ = stdin.write_all(&script);
+
+    fn restore(&self, repo: &GitRepo) -> Result<(), String> {
+        let after: BTreeMap<String, GitOid> = repo.for_each_direct_ref_oid(None)?.into_iter().collect();
+        let mut script: Vec<u8> = Vec::new();
+        for name in self.refs.keys().chain(after.keys()).collect::<BTreeSet<_>>() {
+            if is_local_work_ref(name) {
+                continue;
+            }
+            match (self.refs.get(name), after.get(name)) {
+                (Some(old_oid), Some(cur_oid)) if old_oid != cur_oid => {
+                    script.extend_from_slice(format!("update {name}\0{}\0{}\0", old_oid.to_hex(), cur_oid.to_hex()).as_bytes());
+                }
+                (Some(old_oid), None) => {
+                    script.extend_from_slice(format!("create {name}\0{}\0", old_oid.to_hex()).as_bytes());
+                }
+                (None, Some(cur_oid)) => {
+                    script.extend_from_slice(format!("delete {name}\0{}\0", cur_oid.to_hex()).as_bytes());
+                }
+                _ => {}
+            }
         }
-        let out = child.wait_with_output().map_err(|e| format!("wait git update-ref: {e}"))?;
-        if !out.status.success() {
-            let _ = restore_fetch_head(repo, before_fetch_head);
-            return Err(format!("restore pre-fetch refs failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
-        }
+        let refs_res = if script.is_empty() {
+            Ok(())
+        } else {
+            (|| -> Result<(), String> {
+                let mut child = repo
+                    .cmd()
+                    .env("GIT_BOLT_SKIP_HOOK", "1")
+                    .args(["update-ref", "--stdin", "-z", "--no-deref"])
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .map_err(|e| format!("spawn git update-ref: {e}"))?;
+                if let Some(mut stdin) = child.stdin.take() {
+                    use std::io::Write;
+                    let _ = stdin.write_all(&script);
+                }
+                let out = child.wait_with_output().map_err(|e| format!("wait git update-ref: {e}"))?;
+                if !out.status.success() {
+                    return Err(format!("restore pre-fetch refs failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+                }
+                Ok(())
+            })()
+        };
+        let fh_res = (|| -> Result<(), String> {
+            let (fh, exists) = checked_fetch_head_path(repo)?;
+            match &self.fetch_head {
+                Some(bytes) => fs::write(&fh, bytes).map_err(|e| format!("restore FETCH_HEAD: {e}")),
+                None if exists => fs::remove_file(&fh).map_err(|e| format!("remove FETCH_HEAD: {e}")),
+                None => Ok(()),
+            }
+        })();
+        refs_res.and(fh_res)
     }
-    restore_fetch_head(repo, before_fetch_head)
 }
 
 fn cmd_fetch(args: &[String]) -> CliResult {
@@ -905,35 +875,39 @@ fn cmd_fetch(args: &[String]) -> CliResult {
     let mut passthrough = false;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
-        if passthrough {
-            if is_forbidden_fetch_arg(arg) {
-                return Err(format!("refusing repo-redirecting or unsafe fetch flag {arg:?}; cd into the target repository first").into());
+        if !passthrough {
+            match arg.as_str() {
+                "-h" | "--help" => return print_help("fetch"),
+                "--notebook" => {
+                    nb_path = Some(PathBuf::from(it.next().ok_or("--notebook requires a path")?));
+                    continue;
+                }
+                "--read-only" => {
+                    read_only = true;
+                    continue;
+                }
+                "--verify-sig" => {
+                    verify_sig = true;
+                    continue;
+                }
+                "--" => {
+                    passthrough = true;
+                    continue;
+                }
+                _ => {}
             }
-            git_args.push(arg.clone());
-            continue;
         }
-        match arg.as_str() {
-            "-h" | "--help" => {
-                print!("{}", subcommand_help("fetch").unwrap());
-                return Ok(());
-            }
-            "--notebook" => nb_path = Some(PathBuf::from(it.next().ok_or("--notebook requires a path")?)),
-            "--read-only" => read_only = true,
-            "--verify-sig" => verify_sig = true,
-            "--" => passthrough = true,
-            other if is_forbidden_fetch_arg(other) => {
-                return Err(format!("refusing repo-redirecting or unsafe fetch flag {other:?}; cd into the target repository first").into());
-            }
-            _ => git_args.push(arg.clone()),
+        if is_forbidden_fetch_arg(arg) {
+            return Err(format!("refusing repo-redirecting or unsafe fetch flag {arg:?}; cd into the target repository first").into());
         }
+        git_args.push(arg.clone());
     }
     let cwd = env::current_dir().map_err(|e| format!("current_dir: {e}"))?;
     let mut repo = GitRepo::open(Some(&cwd))?;
     // Resolve notebook path and snapshot direct refs + FETCH_HEAD BEFORE fetching so no
     // post-fetch error can bypass verification or rollback.
     let path = resolve_notebook_path(nb_path)?;
-    let before_refs: BTreeMap<String, GitOid> = repo.for_each_direct_ref_oid(None)?.into_iter().collect();
-    let before_fetch_head = snapshot_fetch_head(&repo)?;
+    let snapshot = FetchSnapshot::capture(&repo)?;
     let real_git = resolve_real_git()?;
     let status = scrubbed_git_cmd(&real_git, None)
         .current_dir(&cwd)
@@ -942,17 +916,10 @@ fn cmd_fetch(args: &[String]) -> CliResult {
         .status()
         .map_err(|e| format!("run git fetch: {e}"))?;
 
-    // Always verify fetched objects/refs even when `git fetch` exited non-zero (partial update),
-    // verifying anchor tags BEFORE writing into the notebook so rejected objects never poison it.
-    let verify_res: Result<(git_bolt::notebook::ScanReport, usize), String> =
-        verify_all_anchor_tags(&mut repo, true, verify_sig, false, true).and_then(|tags| {
-            let scan = scan_repo_to_path(&mut repo, &path, true, read_only)?;
-            Ok((scan, tags))
-        });
-
-    match verify_res {
+    // Always verify fetched objects/refs even when `git fetch` exited non-zero (partial update).
+    match verify_tags_then_scan(&mut repo, &path, verify_sig, true, read_only) {
         Err(err) => {
-            let rollback_note = match restore_refs_snapshot(&repo, &before_refs, &before_fetch_head) {
+            let rollback_note = match snapshot.restore(&repo) {
                 Ok(()) => "Pre-fetch refs were restored; run `git gc --prune=now --no-cruft` to purge dangling fetched objects.".to_owned(),
                 Err(rb) => format!("WARNING: failed to restore pre-fetch refs ({rb}); inspect refs before running `git gc`."),
             };
@@ -962,32 +929,27 @@ fn cmd_fetch(args: &[String]) -> CliResult {
             if !status.success() {
                 return Err(CliErr { code: 1, msg: format!("git fetch failed with exit status {:?}", status.code()) });
             }
-            println!(
-                "git-bolt fetch: OK ({} commit(s), {} tree(s), {} blob(s) [+{} new, {} matched]; {} anchored tag(s))",
-                scan.commits_checked, scan.trees_checked, scan.blobs_checked, scan.added, scan.matched, tags
-            );
+            println!("git-bolt fetch: OK ({})", format_scan_tag_summary(&scan, tags));
             Ok(())
         }
     }
 }
 
 fn cmd_status(args: &[String]) -> CliResult {
-    if expect_no_args(args, "status")? {
-        return Ok(());
-    }
-    println!("{}", status_report()?);
-    Ok(())
+    no_args(args, "status", || {
+        println!("{}", status_report()?);
+        Ok(())
+    })
 }
 
 fn cmd_doctor(args: &[String]) -> CliResult {
-    if expect_no_args(args, "doctor")? {
-        return Ok(());
-    }
-    let report = doctor_report();
-    for line in &report.lines {
-        println!("{line}");
-    }
-    if report.ok { Ok(()) } else { Err("doctor found one or more problems above".into()) }
+    no_args(args, "doctor", || {
+        let report = doctor_report();
+        for line in &report.lines {
+            println!("{line}");
+        }
+        if report.ok { Ok(()) } else { Err("doctor found one or more problems above".into()) }
+    })
 }
 
 fn cmd_tag(args: &[String]) -> CliResult {
@@ -997,6 +959,13 @@ fn cmd_tag(args: &[String]) -> CliResult {
         VerifyOne(String),
         VerifyAll,
     }
+    #[derive(Default, PartialEq, Eq)]
+    struct TagCreateOpts {
+        sign: Option<bool>,
+        digest_name: bool,
+        lightweight: bool,
+        message: Option<String>,
+    }
     let mut mode = TagMode::Create;
     let set_mode = |slot: &mut TagMode, next: TagMode| -> Result<(), CliErr> {
         if !matches!(slot, TagMode::Create) {
@@ -1005,50 +974,37 @@ fn cmd_tag(args: &[String]) -> CliResult {
         *slot = next;
         Ok(())
     };
-    let mut unsigned = false;
-    let mut sign_explicit = false;
-    let mut digest_name = false;
-    let mut lightweight = false;
+    let mut create = TagCreateOpts::default();
     let mut only_digest_bound = false;
     let mut verify_sig = false;
     let mut strict = false;
-    let mut message: Option<String> = None;
     let mut positionals: Vec<String> = Vec::new();
     let mut it = args.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
-            "-h" | "--help" => {
-                print!("{}", subcommand_help("tag").unwrap());
-                return Ok(());
-            }
-            "-s" | "--sign" | "--anchor" => {
-                sign_explicit = true;
-                unsigned = false;
-            }
-            "--unsigned" => unsigned = true,
-            "--digest-name" => digest_name = true,
+            "-h" | "--help" => return print_help("tag"),
+            "-s" | "--sign" | "--anchor" => set_exclusive(&mut create.sign, true, "cannot combine -s/--sign/--anchor with --unsigned")?,
+            "--unsigned" => set_exclusive(&mut create.sign, false, "cannot combine -s/--sign/--anchor with --unsigned")?,
+            "--digest-name" => create.digest_name = true,
             "--format" => set_mode(&mut mode, TagMode::Format)?,
-            "--lightweight" => lightweight = true,
+            "--lightweight" => create.lightweight = true,
             "--verify" => set_mode(&mut mode, TagMode::VerifyOne(it.next().ok_or("--verify requires a tag name")?.clone()))?,
             "--verify-all" => set_mode(&mut mode, TagMode::VerifyAll)?,
             "--only-digest-bound" => only_digest_bound = true,
             "--verify-sig" => verify_sig = true,
             "--strict" => strict = true,
             "-m" | "--message" => {
-                if message.is_some() {
+                if create.message.is_some() {
                     return Err("-m/--message specified more than once".into());
                 }
-                message = Some(it.next().ok_or("-m/--message requires a tag message")?.clone());
+                create.message = Some(it.next().ok_or("-m/--message requires a tag message")?.clone());
             }
             other if other.starts_with('-') => return Err(format!("unknown option for tag: {other}").into()),
             other => positionals.push(other.to_owned()),
         }
     }
 
-    if sign_explicit && unsigned {
-        return Err("cannot combine -s/--sign/--anchor with --unsigned".into());
-    }
-    let has_create_flags = lightweight || unsigned || sign_explicit || digest_name || message.is_some();
+    let has_create_flags = create != TagCreateOpts::default();
     if only_digest_bound && !matches!(mode, TagMode::VerifyAll) {
         return Err("--only-digest-bound is only valid with --verify-all".into());
     }
@@ -1058,21 +1014,18 @@ fn cmd_tag(args: &[String]) -> CliResult {
     if strict && !matches!(mode, TagMode::VerifyOne(_) | TagMode::VerifyAll | TagMode::Format) {
         return Err("--strict is only valid with --verify, --verify-all, or --format".into());
     }
+    if matches!(mode, TagMode::VerifyOne(_) | TagMode::VerifyAll) && (!positionals.is_empty() || has_create_flags) {
+        return Err("unexpected extra arguments or creation flags with --verify / --verify-all".into());
+    }
 
     let mut repo = GitRepo::open(None)?;
     match mode {
         TagMode::VerifyOne(t) => {
-            if !positionals.is_empty() || has_create_flags {
-                return Err("unexpected extra arguments or creation flags with --verify / --verify-all".into());
-            }
             let v = verify_anchor_tag_with_options(&mut repo, &t, verify_sig, false, strict, false)?;
             let sig_note = if v.signature_verified { ", sig verified" } else { "" };
             println!("OK {} ({}{sig_note})", v.tag, to_hex(&v.digest));
         }
         TagMode::VerifyAll => {
-            if !positionals.is_empty() || has_create_flags {
-                return Err("unexpected extra arguments or creation flags with --verify / --verify-all".into());
-            }
             let count = verify_all_anchor_tags(&mut repo, only_digest_bound, verify_sig, strict, false)?;
             println!("OK: verified {count} anchored tag(s).");
         }
@@ -1097,7 +1050,7 @@ fn cmd_tag(args: &[String]) -> CliResult {
             println!("{tag}");
         }
         TagMode::Create => {
-            if lightweight && (message.is_some() || unsigned || sign_explicit || digest_name) {
+            if create.lightweight && (create.message.is_some() || create.sign.is_some() || create.digest_name) {
                 return Err("cannot combine --lightweight with -m/--message, -s/--sign, --unsigned, or --digest-name".into());
             }
             if positionals.is_empty() || positionals.len() > 2 {
@@ -1105,10 +1058,12 @@ fn cmd_tag(args: &[String]) -> CliResult {
             }
             let name = &positionals[0];
             let rev = positionals.get(1).map_or("HEAD", String::as_str);
-            let tag = if lightweight {
-                create_bolt_tag(&mut repo, name, rev, message.as_deref(), true)?
+            let tag = if create.lightweight {
+                create_bolt_tag(&mut repo, name, rev, None, true)?
             } else {
-                create_anchor_tag(&mut repo, name, rev, &AnchorTagOptions { sign: !unsigned, digest_name, message, allow_shallow: false })?
+                let opts =
+                    AnchorTagOptions { sign: create.sign.unwrap_or(true), digest_name: create.digest_name, message: create.message, allow_shallow: false };
+                create_anchor_tag(&mut repo, name, rev, &opts)?
             };
             println!("{tag}");
         }

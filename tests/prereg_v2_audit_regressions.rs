@@ -728,7 +728,11 @@ fn r2_p2_fetch_rollback_symref_anchor_order_empty_lock_tag_flags_and_issue_141()
     assert!(utag.status.success(), "--unsigned must override tag.gpgSign=true: {}", String::from_utf8_lossy(&utag.stderr));
     let raw_tag = git_ok(&clone_dir, &home, &["cat-file", "-p", "refs/tags/v1.0.0-md"]);
     assert!(raw_tag.contains("# Release 1.0"), "tag message must preserve Markdown headings verbatim:\n{raw_tag}");
-    assert!(!bolt(&clone_dir, &home, &["tag", "v1.0.1", "-s", "--unsigned"]).status.success());
+    for conflict in [&["tag", "v1.0.1", "-s", "--unsigned"][..], &["tag", "v1.0.1", "--unsigned", "-s"][..]] {
+        let out = bolt(&clone_dir, &home, conflict);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && stderr.contains("cannot combine"), "expected flag conflict error for {conflict:?}, got: {stderr}");
+    }
     assert!(!bolt(&clone_dir, &home, &["tag", "v1.0.1", "-s", "--lightweight"]).status.success());
     assert!(!bolt(&clone_dir, &home, &["tag", "v1.0.1", "-s", "--format"]).status.success());
 
