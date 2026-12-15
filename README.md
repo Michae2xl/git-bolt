@@ -139,7 +139,7 @@ Replace `example/build-action` with your own action, or omit that line.
 
 `tree` is the default scope. Choose `commit` to check the full history (including 1.x `Bolt-Commit`-only tags that have not been re-tagged with v2 `Bolt-Tree` trailers).
 
-A `signed-tag` rule accepts any signer your Git configuration accepts. It does not tie a key to a repository, so configure CI with a signer list that names only the publishers you mean.
+A `signed-tag` rule asks stock `git verify-tag` whether any key Git is configured to accept signed the tag; it does not tie a key to a specific repository. If your CI job configures Git to accept keys from two unrelated publishers, either publisher's key satisfies `signed-tag` for both repositories. To keep unrelated publishers separate, pin third-party actions in `.bolt/pins.lock` or verify each publisher in a separate CI job with its own Git signer config.
 
 ### 2. Record the pins
 

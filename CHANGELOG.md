@@ -2,13 +2,13 @@
 
 All notable changes to `git-bolt` are documented in this file.
 
-## Unreleased (2.0.0 — Anchors & Notebook)
+## 2.0.0 — 2026-12-15
 
-`git-bolt` no longer edits commits by default. Protection now comes from signed anchor
-tags, a workflow pin lockfile, and a local Notebook, and works on Git older than 2.56.
-Per-commit `bolt-*` header stamping remains available via `git bolt enable --stamp-commits`,
-and the frozen `git-bolt-blake3-v1` wire format and `1.x` Rust library API remain 100%
-compatible.
+Major zero-mutation release: `git-bolt` no longer edits commits by default. Protection now
+comes from signed anchor tags, a workflow pin lockfile, and a local Notebook, and works on
+Git older than 2.56. Per-commit `bolt-*` header stamping remains available via
+`git bolt enable --stamp-commits`, and the frozen `git-bolt-blake3-v1` wire format and `1.x`
+Rust library API remain 100% compatible.
 
 ### Upgrading from 1.x
 - **`git bolt enable` now installs one read-only hook** (`hook.bolt-reference-transaction`
@@ -62,7 +62,11 @@ compatible.
 - **Unified read-only `git bolt enable` (`#121`, `#130`, `#133`):** installs the read-only
   `reference-transaction` hook + 256-way sharded Notebook (`bolt.notebook = true`) without
   rewriting commits; pass `--stamp-commits` for optional per-commit `bolt-*` headers.
-- **Documentation rewritten and unified for 2.0 (`#117`, `#124`, `#131`).**
+- **Documentation rewritten and unified for 2.0 (`#117`, `#124`, `#131`, `#135`, `#137`, `#139`, `#145`, `#146`).**
+- **Two whole-crate simplicity, consistency, and elegance passes (`#136`, `#144`):** removed
+  430 net lines of production code across all `src/` modules while introducing explicit state
+  types and RAII guards, plus hands-on UX improvements (`bin/git` preference in `doctor`,
+  repo-relative workflow paths in `verify pins` / `lock` output, Dependabot and 1.x tag notes).
 - **Empirical compiler lint baseline & retirement of `tools/counts.py` (`#110`, `#111`).**
 
 ### Audited
