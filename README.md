@@ -137,7 +137,7 @@ Replace `example/build-action` with your own action, or omit that line.
 | `pin <owner/repo> [tree\|commit]` | Check the workflow SHA against `.bolt/pins.lock`. |
 | `signed-tag <owner/repo> [tree\|commit]` | Require a signed tag (`git verify-tag`) and verify its BLAKE3 anchor. |
 
-`tree` is the default scope. Choose `commit` to check the full history.
+`tree` is the default scope. Choose `commit` to check the full history (including 1.x `Bolt-Commit`-only tags that have not been re-tagged with v2 `Bolt-Tree` trailers).
 
 A `signed-tag` rule accepts any signer your Git configuration accepts. It does not tie a key to a repository, so configure CI with a signer list that names only the publishers you mean.
 
@@ -163,13 +163,13 @@ Pass `--full-history` to check `Bolt-Commit` across all actions, or `--personal`
 
 ### When Dependabot opens a pull request
 
-Dependabot's new SHA has no lock entry yet, so `git bolt verify pins` exits `1`. Check out the branch, lock the new SHA, review the diff, and push:
+Dependabot's new SHA has no lock entry yet, so `git bolt verify pins` exits `1`. Review the upstream commit diff between the old and new SHAs, then check out the branch, record the new digest in `.bolt/pins.lock`, and push:
 
 ```sh
 gh pr checkout <pr> && git bolt lock && git diff .bolt/pins.lock
 ```
 
-If the change looks right, commit `.bolt/pins.lock` and push.
+If the upstream change looks right, commit `.bolt/pins.lock` and push.
 
 Exit `2` is a different matter: a SHA you already locked now has different contents.
 

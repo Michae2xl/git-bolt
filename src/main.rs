@@ -378,10 +378,15 @@ fn default_path_present(path: &Path) -> Result<bool, String> {
     }
 }
 
+fn repo_rel_path(root: &Path, rel: &Path) -> PathBuf {
+    let at_root = fs::canonicalize(".").ok().zip(fs::canonicalize(root).ok()).is_some_and(|(a, b)| a == b);
+    if at_root { rel.to_path_buf() } else { root.join(rel) }
+}
+
 fn discover_workflows(root: &Path, explicit_paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     let mut paths = explicit_paths.to_vec();
     if paths.is_empty() {
-        let def_wf = root.join(".github").join("workflows");
+        let def_wf = repo_rel_path(root, &Path::new(".github").join("workflows"));
         if default_path_present(&def_wf)? {
             paths.push(def_wf);
         }
@@ -725,7 +730,7 @@ fn cmd_lock(args: &[String]) -> CliResult {
         return Err("no workflow files found (pass path(s) or run inside a repo with `.github/workflows`)".into());
     }
     let layers = pin_args.load_policy(&root)?;
-    let lf = pin_args.lockfile.unwrap_or_else(|| root.join(DEFAULT_LOCKFILE_REL));
+    let lf = pin_args.lockfile.unwrap_or_else(|| repo_rel_path(&root, Path::new(DEFAULT_LOCKFILE_REL)));
     let (checked, added, pruned) = lock_pins(&wf_files, &layers, &lf, check_only, &pin_args.opts).map_err(CliErr::from_pin)?;
     if check_only {
         if added > 0 || pruned > 0 {

@@ -95,7 +95,13 @@ fn lock_and_verify_pins_keep_workflow_yaml_untouched_and_distinguish_missing_vs_
     // 1. Before `git bolt lock`, `verify pins` fails with exit code 1 (UNLISTED / MISSING PIN, NOT collision 2!).
     let unpinned = bolt(&consumer, &home, &["verify", "pins", "--map", &map_arg]);
     assert_eq!(unpinned.status.code(), Some(1), "missing pin must exit 1: stderr={}", String::from_utf8_lossy(&unpinned.stderr));
-    assert!(String::from_utf8_lossy(&unpinned.stderr).contains("MISSING PIN"));
+    let unpinned_err = String::from_utf8_lossy(&unpinned.stderr);
+    assert!(unpinned_err.contains("MISSING PIN"), "stderr={unpinned_err}");
+    let expected_rel = format!("{}:7:", Path::new(".github").join("workflows").join("ci.yml").display());
+    assert!(
+        unpinned_err.contains(&expected_rel) && !unpinned_err.contains(consumer.to_str().unwrap()),
+        "verify pins errors should print concise repo-relative paths ({expected_rel}): {unpinned_err}"
+    );
 
     // 2. `git bolt lock` creates `.bolt/pins.lock` (`# git-bolt-pins-v2`, `tree:blake3:...`) without touching YAML!
     let lk = bolt(&consumer, &home, &["lock", "--map", &map_arg]);

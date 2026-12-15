@@ -18,13 +18,16 @@ compatible.
 - **`git bolt tag <name>` now creates a signed tag named `<name>`** (delegating to
   `git tag -s`) carrying `Bolt-Tree:` and `Bolt-Commit:` trailers on plain or carrying
   commits. Pass `--digest-name` for the `1.3` `<name>+blake3-<64-hex>` tag-name form.
+  Existing 1.x tags that carry only `Bolt-Commit` (no `Bolt-Tree`) verify under `commit`
+  scope (`signed-tag <owner/repo> commit` or `--full-history`), or can be re-tagged with
+  v2 `git bolt tag` for the default shallow `tree` scope.
 - **`check`, `fsck`, `policy`, and `coverage` remain supported as aliases.**
 
 ### Added
 - **256-way sharded local BLAKE3 collision Notebook (`#118`, `#122`, `#123`, `#130`, `#133`):**
   `~/.local/share/git-bolt/notebook/<00..ff>.tsv` (with single-file `.tsv` support) records
-  `(kind, git_oid) -> blake3` atomically under kernel-released advisory per-shard locks,
-  rejecting both same-kind digest mismatches and cross-type object-ID reuse (exit code `2`)
+  `(kind, git_oid) -> blake3` atomically under a kernel-released single directory advisory
+  lock, rejecting both same-kind digest mismatches and cross-type object-ID reuse (exit code `2`)
   before writing any shard. Under `git bolt enable`, the `reference-transaction` hook checks
   and records every verified session commit, tree, and blob (plus direct tree/blob refs);
   `git bolt scan` and `git bolt fetch` additionally inspect `FETCH_HEAD`.
