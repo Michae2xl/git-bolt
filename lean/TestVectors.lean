@@ -3,6 +3,7 @@ import GitBolt.Anchor
 import GitBolt.CommitHeader
 import GitBolt.Pin
 import GitBolt.Notebook
+import GitBolt.Policy
 
 /-!
 # L3 differential conformance vectors (#30)
@@ -355,6 +356,43 @@ def emitNotebookMerge (c : NotebookMergeCase) : String :=
     ++ "OBS " ++ obsStr ++ "\n"
     ++ "NOTEBOOK_MERGE_EXPECTED " ++ verdict ++ "\n"
 
+-- §6.3 Workflow-pin remote specifier security gate cases (src/pins/policy.rs)
+structure RemoteSpecCase where
+  id : String
+  spec : String
+  allowCustom : Bool
+
+def remoteSpecCases : List RemoteSpecCase := [
+  ⟨"valid_github_slug", "actions/checkout", false⟩,
+  ⟨"valid_slug_dots_hyphens", "servil-software-factory/git-bolt.rs", false⟩,
+  ⟨"empty_rejected", "", true⟩,
+  ⟨"leading_dash_option_injection_rejected", "--upload-pack=evil", true⟩,
+  ⟨"leading_dash_owner_rejected", "-owner/repo", true⟩,
+  ⟨"leading_dash_repo_rejected", "owner/-repo", true⟩,
+  ⟨"short_dash_flag_rejected", "-o", true⟩,
+  ⟨"embedded_space_rejected", "actions/check out", true⟩,
+  ⟨"embedded_newline_rejected", "actions/checkout\n", true⟩,
+  ⟨"https_url_blocked_by_default", "https://github.com/actions/checkout", false⟩,
+  ⟨"https_url_allowed_with_flag", "https://github.com/actions/checkout", true⟩,
+  ⟨"file_url_blocked_by_default", "file:///etc/passwd", false⟩,
+  ⟨"file_url_allowed_with_flag", "file:///srv/git/mirror", true⟩,
+  ⟨"ssh_url_blocked_by_default", "ssh://git@example.org/repo", false⟩,
+  ⟨"dotdot_owner_traversal_rejected", "../evil", true⟩,
+  ⟨"dotdot_repo_traversal_rejected", "owner/..", true⟩,
+  ⟨"extra_slash_rejected", "owner/repo/subpath", false⟩,
+  ⟨"non_ascii_slug_rejected", "owner/répô", false⟩
+]
+
+def emitRemoteSpec (c : RemoteSpecCase) : String :=
+  let verdict :=
+    match GitBolt.Policy.validateRemoteSpec c.spec c.allowCustom with
+    | .ok () => "OK"
+    | .error _ => "ERR"
+  "REMOTE_SPEC_CASE " ++ c.id ++ "\n"
+    ++ "ALLOW_CUSTOM " ++ (if c.allowCustom then "true" else "false") ++ "\n"
+    ++ "RAW " ++ esc c.spec ++ "\n"
+    ++ "REMOTE_SPEC_EXPECTED " ++ verdict ++ "\n"
+
 def main : IO Unit := do
   IO.print (String.join (cases.map emit))
   IO.print (String.join (anchorCases.map emitAnchor))
@@ -362,6 +400,7 @@ def main : IO Unit := do
   IO.print (String.join (pinCases.map emitPin))
   IO.print (String.join (notebookCases.map emitNotebook))
   IO.print (String.join (notebookMergeCases.map emitNotebookMerge))
+  IO.print (String.join (remoteSpecCases.map emitRemoteSpec))
 
 end GitBolt.L3
 

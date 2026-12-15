@@ -3,9 +3,9 @@
 Lean 4 proofs linking `git-bolt`'s shipped behavior to `SPEC.md`, following
 the Servil Software Factory Manual's spec-first discipline: the spec stands
 alone, assumptions are explicit, and the commit canonicalization, commit header
-validation, signed anchor tag, digest-pin parser, and collision Notebook models
-are kept from drifting by L3 differential conformance tests regenerated and
-diffed in CI.
+validation, signed anchor tag, digest-pin parser, collision Notebook, and
+workflow-pin remote specifier models are kept from drifting by L3 differential
+conformance tests regenerated and diffed in CI.
 
 ## L1 — canonical object model (`GitBolt/Canonical.lean`)
 
@@ -125,37 +125,61 @@ Proved (`lake build`; standard axioms only):
   truncated 0-byte files, missing/wrong `# git-bolt-notebook-v1` headers,
   unsupported `tag` rows, and extra tab columns fail closed.
 
+## Workflow-pin policy & remote specifier gate (`GitBolt/Policy.lean`, §6.3)
+
+Models `src/pins/policy.rs::validate_remote_spec` and the additive personal
+policy overlay merge (`src/pins/mod.rs::{effective_unlisted, RepoPolicy::resolve}`).
+Proved (`lake build`; standard axioms only):
+
+- `validateRemoteSpec_rejects_empty` / `validateRemoteSpec_rejects_leading_dash` /
+  `validateRemoteSpec_rejects_control_or_ws` — empty strings, Git CLI option
+  injections starting with `'-'` (`--upload-pack=...`), and ASCII control or
+  whitespace bytes always fail closed, even when `allowCustom = true`.
+- `validateRemoteSpec_blocks_urls_by_default` — `https://`, `http://`, `file://`,
+  and `ssh://` URLs fail closed when `allowCustom = false`.
+- `validateRemoteSpec_rejects_dot_owner` / `validateRemoteSpec_rejects_dot_repo` /
+  `validateRemoteSpec_rejects_extra_slash` / `validateRemoteSpec_valid_slug_ok` —
+  `.`/`..` traversal and extra slashes fail closed; valid `owner/repo` slugs succeed.
+- `effectiveUnlisted_empty_is_error` / `effectiveUnlisted_additive_never_weakens` /
+  `resolve_additive_preserves_signed_tag` / `resolve_additive_preserves_required_pin` /
+  `resolve_additive_scope_monotone` — **additive personal policy overlays can only
+  tighten requirements** (never weakening `unlisted = error`, never dropping a
+  `signed-tag` or `pin` rule, and never downgrading `commit` scope to `tree`).
+
 ## L3 — Rust↔Lean differential conformance (`TestVectors.lean`)
 
-`lean/TestVectors.lean` emits `lean/test-vectors.txt`: 61 differential
+`lean/TestVectors.lean` emits `lean/test-vectors.txt`: 79 differential
 conformance cases (11 canonical commit shapes, 9 signed anchor tag shapes,
 8 pre-canonicalization commit header shapes, 18 digest-pin refname shapes
 including multi-byte UTF-8 byte-length boundary cases, 10 Notebook TSV parse
-shapes, and 5 atomic Notebook batch-merge shapes). The Rust test
-`tests/lean_conformance.rs` runs shipped `build_canonical_commit`,
+shapes, 5 atomic Notebook batch-merge shapes, and 18 remote specifier shapes).
+The Rust test `tests/lean_conformance.rs` runs shipped `build_canonical_commit`,
 `parse_anchor_tag_object`, `parse_commit_tree_and_parents_oid`,
-`extract_blake3_pin_from_refname`, `Notebook::parse`, and
-`Notebook::merge_observations` on each case and requires exact parity with the
-Lean models (plus zero mutation on failed merges); CI regenerates the golden
-file and diffs it. This already caught one real model error: the body-absent
-rule for newline-terminated header blocks nets to the unmodified base (the
-copied blank line and the stripped newline cancel), which the model now states
-directly. The unterminated-header-block shape (only constructible via
-`hash-object --literally`) is outside the grouped model and is covered on the
-Rust side by `vectors/v1.json` instead.
+`extract_blake3_pin_from_refname`, `Notebook::parse`,
+`Notebook::merge_observations`, and `validate_remote_spec` on each case and
+requires exact parity with the Lean models (plus full sorted mapping parity and
+zero mutation on failed merges); CI regenerates the golden file and diffs it.
+This already caught one real model error: the body-absent rule for
+newline-terminated header blocks nets to the unmodified base (the copied blank
+line and the stripped newline cancel), which the model now states directly. The
+unterminated-header-block shape (only constructible via `hash-object --literally`)
+is outside the grouped model and is covered on the Rust side by `vectors/v1.json`
+instead.
 
 ## Honest boundary
 
 The Lean models cover grouped commit canonicalization (§2.3), pre-canonicalization
 header structure (§2.3), tree entry/gitlink encoding (§2.2), token-level chain
 soundness (§3.2, under `Function.Injective hash`), signed anchor tag parsing
-(§6.1), `+blake3-<64-hex>` digest-pin extraction (§4), and local Notebook
-parsing / collision detection / atomic merge (§6.2). Standalone tree encoding
-and chain verification are checked against Rust via `vectors/v1.json` and
-integration tests rather than `TestVectors.lean`. File locking / sharded disk
-I/O, low-level UTF-8/byte decoding, Git subprocess I/O, signature cryptography
-(delegated to stock `git verify-tag`), and BLAKE3 compression itself (proved
-separately in `BLAKE3`) remain outside these models.
+(§6.1), `+blake3-<64-hex>` digest-pin extraction (§4), local Notebook parsing /
+collision detection / atomic merge (§6.2), and workflow-pin remote specifier
+validation + additive policy overlay monotonicity (§6.3). Standalone tree
+encoding, chain verification, and additive multi-layer policy evaluation are
+checked against Rust via `vectors/v1.json` and integration tests rather than
+`TestVectors.lean`. File locking / sharded disk I/O, low-level UTF-8/byte
+decoding, Git subprocess I/O, signature cryptography (delegated to stock
+`git verify-tag`), and BLAKE3 compression itself (proved separately in `BLAKE3`)
+remain outside these models.
 
 ## Build (pinned toolchain in `lean/lean-toolchain`)
 

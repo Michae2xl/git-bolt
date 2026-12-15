@@ -10,6 +10,7 @@ use git_bolt::canonical::build_canonical_commit;
 use git_bolt::git::{GitOid, ObjKind, ObjectFormat, parse_commit_tree_and_parents_oid};
 use git_bolt::hex::{decode_lower_hex, extract_blake3_pin_from_refname, to_hex};
 use git_bolt::notebook::Notebook;
+use git_bolt::pins::validate_remote_spec;
 use std::fs;
 
 fn unescape(s: &str) -> Vec<u8> {
@@ -44,8 +45,10 @@ fn lean_model_canonical_bytes_match_rust() {
     let mut pin_cases = 0usize;
     let mut nb_cases = 0usize;
     let mut nb_merge_cases = 0usize;
+    let mut remote_spec_cases = 0usize;
     let mut id = String::new();
     let mut oid_len = 40usize;
+    let mut allow_custom = false;
     let mut tree = [0u8; 32];
     let mut parents: Vec<[u8; 32]> = Vec::new();
     let mut raw: Vec<u8> = Vec::new();
@@ -63,6 +66,10 @@ fn lean_model_canonical_bytes_match_rust() {
             id = rest.to_owned();
         } else if let Some(rest) = line.strip_prefix("NOTEBOOK_MERGE_CASE ") {
             id = rest.to_owned();
+        } else if let Some(rest) = line.strip_prefix("REMOTE_SPEC_CASE ") {
+            id = rest.to_owned();
+        } else if let Some(rest) = line.strip_prefix("ALLOW_CUSTOM ") {
+            allow_custom = rest == "true";
         } else if let Some(rest) = line.strip_prefix("OBS ") {
             obs = rest
                 .split(';')
@@ -194,6 +201,11 @@ fn lean_model_canonical_bytes_match_rust() {
             };
             assert_eq!(actual, rest, "L3 notebook merge case {id}: Lean model and Rust Notebook::merge_observations disagree");
             nb_merge_cases += 1;
+        } else if let Some(rest) = line.strip_prefix("REMOTE_SPEC_EXPECTED ") {
+            let spec = std::str::from_utf8(&raw).expect("UTF-8 remote spec");
+            let actual = if validate_remote_spec(spec, allow_custom).is_ok() { "OK" } else { "ERR" };
+            assert_eq!(actual, rest, "L3 remote spec case {id}: Lean model and Rust validate_remote_spec disagree");
+            remote_spec_cases += 1;
         }
     }
     assert_eq!(canon_cases, 11, "expected all 11 Lean L3 canonical cases");
@@ -202,4 +214,5 @@ fn lean_model_canonical_bytes_match_rust() {
     assert_eq!(pin_cases, 18, "expected all 18 Lean L3 digest-pin cases");
     assert_eq!(nb_cases, 10, "expected all 10 Lean L3 notebook parse cases");
     assert_eq!(nb_merge_cases, 5, "expected all 5 Lean L3 notebook merge cases");
+    assert_eq!(remote_spec_cases, 18, "expected all 18 Lean L3 remote specifier cases");
 }
