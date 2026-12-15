@@ -1,4 +1,5 @@
 import GitBolt.Canonical
+import GitBolt.Tree
 import GitBolt.Anchor
 import GitBolt.CommitHeader
 import GitBolt.Pin
@@ -393,6 +394,72 @@ def emitRemoteSpec (c : RemoteSpecCase) : String :=
     ++ "RAW " ++ esc c.spec ++ "\n"
     ++ "REMOTE_SPEC_EXPECTED " ++ verdict ++ "\n"
 
+-- §2.2 Canonical tree encoding differential conformance cases (`encode_canonical_tree_oid`)
+def hexDigit (n : Nat) : Char :=
+  match n with
+  | 0 => '0' | 1 => '1' | 2 => '2' | 3 => '3' | 4 => '4' | 5 => '5' | 6 => '6' | 7 => '7'
+  | 8 => '8' | 9 => '9' | 10 => 'a' | 11 => 'b' | 12 => 'c' | 13 => 'd' | 14 => 'e' | _ => 'f'
+
+def bytesToHex (bs : List Nat) : String :=
+  String.ofList (bs.flatMap fun b => [hexDigit (b / 16), hexDigit (b % 16)])
+
+def asciiBytes (s : String) : List Nat :=
+  s.toList.map Char.toNat
+
+def repByte (b n : Nat) : List Nat :=
+  List.replicate n b
+
+structure TreeCase where
+  id : String
+  entries : List GitBolt.Entry
+
+def b3_11 : List Nat := repByte 0x11 32
+def b3_22 : List Nat := repByte 0x22 32
+def b3_33 : List Nat := repByte 0x33 32
+def sha1_aa : List Nat := repByte 0xaa 20
+def sha256_bb : List Nat := repByte 0xbb 32
+
+def treeCases : List TreeCase := [
+  ⟨"empty_tree", []⟩,
+  ⟨"single_blob",
+    [⟨asciiBytes "100644", asciiBytes "README.md", .blob b3_11⟩]⟩,
+  ⟨"git_dir_sort_order_mixed_modes",
+    [⟨asciiBytes "100644", asciiBytes "a-file", .blob b3_11⟩,
+     ⟨asciiBytes "40000", asciiBytes "a", .tree b3_22⟩,
+     ⟨asciiBytes "100755", asciiBytes "a0", .blob b3_33⟩,
+     ⟨asciiBytes "120000", asciiBytes "link", .blob b3_11⟩]⟩,
+  ⟨"gitlink_legacy_sha1_tag_01",
+    [⟨asciiBytes "160000", asciiBytes "sub", .gitlinkLegacy sha1_aa⟩]⟩,
+  ⟨"gitlink_asserted_blake3_tag_02",
+    [⟨asciiBytes "160000", asciiBytes "sub", .gitlinkB3 b3_22⟩]⟩,
+  ⟨"gitlink_legacy_sha256_tag_03",
+    [⟨asciiBytes "160000", asciiBytes "sub", .gitlinkLegacySha256 sha256_bb⟩]⟩,
+  ⟨"combined_all_target_kinds",
+    [⟨asciiBytes "100644", asciiBytes "file.txt", .blob b3_11⟩,
+     ⟨asciiBytes "40000", asciiBytes "pkg", .tree b3_22⟩,
+     ⟨asciiBytes "160000", asciiBytes "sub-b3", .gitlinkB3 b3_33⟩,
+     ⟨asciiBytes "160000", asciiBytes "sub-sha1", .gitlinkLegacy sha1_aa⟩,
+     ⟨asciiBytes "160000", asciiBytes "sub-sha256", .gitlinkLegacySha256 sha256_bb⟩]⟩
+]
+
+def renderTreeEntrySpec (e : GitBolt.Entry) : String :=
+  let modeStr := String.ofList (e.mode.map Char.ofNat)
+  let nameStr := String.ofList (e.name.map Char.ofNat)
+  let tgtStr :=
+    match e.target with
+    | .blob d => "blob:" ++ bytesToHex d
+    | .tree d => "tree:" ++ bytesToHex d
+    | .gitlinkLegacy s => "gl1:" ++ bytesToHex s
+    | .gitlinkB3 d => "gl2:" ++ bytesToHex d
+    | .gitlinkLegacySha256 s => "gl3:" ++ bytesToHex s
+  modeStr ++ "," ++ nameStr ++ "," ++ tgtStr
+
+def emitTree (c : TreeCase) : String :=
+  let spec := if c.entries.isEmpty then "-" else String.intercalate ";" (c.entries.map renderTreeEntrySpec)
+  "TREE_CASE " ++ c.id ++ "\n"
+    ++ "TREE_ENTRIES " ++ spec ++ "\n"
+    ++ "TREE_EXPECTED " ++ bytesToHex (GitBolt.canonicalTree c.entries) ++ "\n"
+
 def main : IO Unit := do
   IO.print (String.join (cases.map emit))
   IO.print (String.join (anchorCases.map emitAnchor))
@@ -401,6 +468,7 @@ def main : IO Unit := do
   IO.print (String.join (notebookCases.map emitNotebook))
   IO.print (String.join (notebookMergeCases.map emitNotebookMerge))
   IO.print (String.join (remoteSpecCases.map emitRemoteSpec))
+  IO.print (String.join (treeCases.map emitTree))
 
 end GitBolt.L3
 

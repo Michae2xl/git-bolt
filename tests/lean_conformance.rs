@@ -6,7 +6,7 @@
 include!("../tools/require_nextest.rs");
 
 use git_bolt::anchor::parse_anchor_tag_object;
-use git_bolt::canonical::build_canonical_commit;
+use git_bolt::canonical::{CanonicalTreeEntryOid, CanonicalTreeTargetOid, GitlinkTargetOid, build_canonical_commit, encode_canonical_tree_oid};
 use git_bolt::git::{GitOid, ObjKind, ObjectFormat, parse_commit_tree_and_parents_oid};
 use git_bolt::hex::{decode_lower_hex, extract_blake3_pin_from_refname, to_hex};
 use git_bolt::notebook::Notebook;
@@ -46,6 +46,7 @@ fn lean_model_canonical_bytes_match_rust() {
     let mut nb_cases = 0usize;
     let mut nb_merge_cases = 0usize;
     let mut remote_spec_cases = 0usize;
+    let mut tree_cases = 0usize;
     let mut id = String::new();
     let mut oid_len = 40usize;
     let mut allow_custom = false;
@@ -53,6 +54,7 @@ fn lean_model_canonical_bytes_match_rust() {
     let mut parents: Vec<[u8; 32]> = Vec::new();
     let mut raw: Vec<u8> = Vec::new();
     let mut obs: Vec<(ObjKind, GitOid, [u8; 32])> = Vec::new();
+    let mut tree_entries: Vec<CanonicalTreeEntryOid> = Vec::new();
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("CASE ") {
             id = rest.to_owned();
@@ -68,6 +70,30 @@ fn lean_model_canonical_bytes_match_rust() {
             id = rest.to_owned();
         } else if let Some(rest) = line.strip_prefix("REMOTE_SPEC_CASE ") {
             id = rest.to_owned();
+        } else if let Some(rest) = line.strip_prefix("TREE_CASE ") {
+            id = rest.to_owned();
+        } else if let Some(rest) = line.strip_prefix("TREE_ENTRIES ") {
+            tree_entries = if rest == "-" {
+                Vec::new()
+            } else {
+                rest.split(';')
+                    .map(|item| {
+                        let p: Vec<&str> = item.split(',').collect();
+                        assert_eq!(p.len(), 3, "TREE_ENTRIES item {item}");
+                        let mode_val = u32::from_str_radix(p[0], 8).expect("octal mode");
+                        let (kind, hex) = p[2].split_once(':').expect("kind:hex");
+                        let target = match kind {
+                            "blob" => CanonicalTreeTargetOid::Blob(decode_lower_hex::<32>(hex).unwrap()),
+                            "tree" => CanonicalTreeTargetOid::Tree(decode_lower_hex::<32>(hex).unwrap()),
+                            "gl1" => CanonicalTreeTargetOid::Gitlink(GitlinkTargetOid::LegacySha1(decode_lower_hex::<20>(hex).unwrap())),
+                            "gl2" => CanonicalTreeTargetOid::Gitlink(GitlinkTargetOid::Blake3(decode_lower_hex::<32>(hex).unwrap())),
+                            "gl3" => CanonicalTreeTargetOid::Gitlink(GitlinkTargetOid::LegacySha256(decode_lower_hex::<32>(hex).unwrap())),
+                            other => panic!("unsupported tree target kind {other}"),
+                        };
+                        CanonicalTreeEntryOid { mode: p[0].as_bytes().to_vec(), mode_val, name: p[1].as_bytes().to_vec(), target }
+                    })
+                    .collect()
+            };
         } else if let Some(rest) = line.strip_prefix("ALLOW_CUSTOM ") {
             allow_custom = rest == "true";
         } else if let Some(rest) = line.strip_prefix("OBS ") {
@@ -206,6 +232,10 @@ fn lean_model_canonical_bytes_match_rust() {
             let actual = if validate_remote_spec(spec, allow_custom).is_ok() { "OK" } else { "ERR" };
             assert_eq!(actual, rest, "L3 remote spec case {id}: Lean model and Rust validate_remote_spec disagree");
             remote_spec_cases += 1;
+        } else if let Some(rest) = line.strip_prefix("TREE_EXPECTED ") {
+            let actual_bytes = encode_canonical_tree_oid(&tree_entries).expect("valid tree entries");
+            assert_eq!(to_hex(&actual_bytes), rest, "L3 tree case {id}: Lean model and Rust encode_canonical_tree_oid disagree");
+            tree_cases += 1;
         }
     }
     assert_eq!(canon_cases, 11, "expected all 11 Lean L3 canonical cases");
@@ -215,4 +245,5 @@ fn lean_model_canonical_bytes_match_rust() {
     assert_eq!(nb_cases, 10, "expected all 10 Lean L3 notebook parse cases");
     assert_eq!(nb_merge_cases, 5, "expected all 5 Lean L3 notebook merge cases");
     assert_eq!(remote_spec_cases, 18, "expected all 18 Lean L3 remote specifier cases");
+    assert_eq!(tree_cases, 7, "expected all 7 Lean L3 canonical tree cases");
 }

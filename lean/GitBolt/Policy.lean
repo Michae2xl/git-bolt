@@ -24,8 +24,9 @@ conformance vectors (`TestVectors.lean` / `tests/lean_conformance.rs`):
 2. **Additive personal policy overlay monotonicity (`effectiveUnlisted`,
    `RepoPolicy.resolve`):**
    - `effectiveUnlisted_empty_is_error` — empty layers fail closed (`error`).
-   - `effectiveUnlisted_additive_never_weakens` — appending any personal overlay
-     layer never weakens `unlisted = error` to `ignore`.
+   - `effectiveUnlisted_additive_never_weakens` — for nonempty base layers
+     (without a CLI override), appending any personal overlay layer never
+     weakens `unlisted = error` to `ignore`.
    - `resolve_additive_preserves_signed_tag` — appending any personal overlay
      layer preserves every existing `signed-tag` requirement.
    - `resolve_additive_preserves_required_pin` — appending any personal overlay
