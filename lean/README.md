@@ -2,8 +2,9 @@
 
 Lean 4 proofs linking `git-bolt`'s shipped behavior to `SPEC.md`, following
 the Servil Software Factory Manual's spec-first discipline: the spec stands
-alone, assumptions are explicit, and every proved model is kept from drifting
-by L3 differential conformance tests regenerated and diffed in CI.
+alone, assumptions are explicit, and the commit canonicalization, commit header
+validation, signed anchor tag, and digest-pin parser models are kept from
+drifting by L3 differential conformance tests regenerated and diffed in CI.
 
 ## L1 — canonical object model (`GitBolt/Canonical.lean`)
 
@@ -78,29 +79,53 @@ Proved (`lake build`; standard axioms only):
   fail closed, and `"tag "` lines inside the message body never alter or
   conflict with the signed `tag ` header name.
 
+## Digest-bound refname pin parser (`GitBolt/Pin.lean`, §4)
+
+Models `+blake3-<64-hex>` digest-pin extraction (`src/hex.rs::extract_blake3_pin_from_refname`).
+Proved (`lake build`; standard axioms only):
+
+- `agree_same` / `agree_conflict` / `agree_comm` / `agree_ok_preserves_some` —
+  equal pins agree, distinct pins fail closed, and agreement is commutative.
+- `scanToken_rejects_uppercase_prefix` / `scanTokens_rejects_uppercase_token` —
+  non-lowercase ASCII variants (`+BLAKE3-...`, `/Blake3-...`) fail closed so
+  case-insensitive filesystems (APFS/NTFS) cannot alias pinned refs.
+- `scanToken_rejects_bad_64byte_payload` / `scanToken_rejects_truncated_hex_pin` —
+  non-lowercase-hex 64-UTF-8-byte pins (including multi-byte UTF-8) and
+  truncated/wrong-length hex pins (`len >= 8, != 64`) fail closed rather than
+  silently falling back to unpinned.
+- `scanToken_valid_pin` / `scanTokens_rejects_conflicting_pins` — valid 64-hex
+  pins extract cleanly; distinct valid pins in the same refname fail closed.
+- `extractPin_rejects_walk_op` / `extractPin_rejects_misplaced` — revspec walk
+  operators (`^`, `~`, `:`, `..`, `@{`) on pinned refs and misplaced hyphen-glued
+  hex pins (`v2.0.0-blake3-...`) always fail closed.
+
 ## L3 — Rust↔Lean differential conformance (`TestVectors.lean`)
 
-`lean/TestVectors.lean` emits `lean/test-vectors.txt`: 28 differential
+`lean/TestVectors.lean` emits `lean/test-vectors.txt`: 46 differential
 conformance cases (11 canonical commit shapes, 9 signed anchor tag shapes,
-and 8 pre-canonicalization commit header shapes). The Rust test
-`tests/lean_conformance.rs` runs shipped `build_canonical_commit`,
-`parse_anchor_tag_object`, and `parse_commit_tree_and_parents_oid` on each
-case and requires exact parity with the Lean models; CI regenerates the
-golden file and diffs it. This already caught one real model error: the
-body-absent rule for newline-terminated header blocks nets to the
-unmodified base (the copied blank line and the stripped newline cancel),
-which the model now states directly. The unterminated-header-block shape
-(only constructible via `hash-object --literally`) is outside the grouped
+8 pre-canonicalization commit header shapes, and 18 digest-pin refname shapes
+including multi-byte UTF-8 byte-length boundary cases).
+The Rust test `tests/lean_conformance.rs` runs shipped `build_canonical_commit`,
+`parse_anchor_tag_object`, `parse_commit_tree_and_parents_oid`, and
+`extract_blake3_pin_from_refname` on each case and requires exact parity with
+the Lean models; CI regenerates the golden file and diffs it. This already caught
+one real model error: the body-absent rule for newline-terminated header blocks
+nets to the unmodified base (the copied blank line and the stripped newline
+cancel), which the model now states directly. The unterminated-header-block
+shape (only constructible via `hash-object --literally`) is outside the grouped
 model and is covered on the Rust side by `vectors/v1.json` instead.
 
 ## Honest boundary
 
 The Lean models cover grouped commit canonicalization (§2.3), pre-canonicalization
 header structure (§2.3), tree entry/gitlink encoding (§2.2), token-level chain
-soundness (§3.2, under `Function.Injective hash`), and signed anchor tag
-parsing (§6.1). Low-level UTF-8/byte decoding, Git subprocess I/O, signature
-cryptography (delegated to stock `git verify-tag`), and BLAKE3 compression
-itself (proved separately in `BLAKE3`) remain outside these models.
+soundness (§3.2, under `Function.Injective hash`), signed anchor tag parsing
+(§6.1), and `+blake3-<64-hex>` digest-pin extraction (§4). Standalone tree
+encoding and chain verification are checked against Rust via `vectors/v1.json`
+and integration tests rather than `TestVectors.lean`. Low-level UTF-8/byte
+decoding, Git subprocess I/O, signature cryptography (delegated to stock
+`git verify-tag`), and BLAKE3 compression itself (proved separately in `BLAKE3`)
+remain outside these models.
 
 ## Build (pinned toolchain in `lean/lean-toolchain`)
 

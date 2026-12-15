@@ -8,7 +8,7 @@ include!("../tools/require_nextest.rs");
 use git_bolt::anchor::parse_anchor_tag_object;
 use git_bolt::canonical::build_canonical_commit;
 use git_bolt::git::{ObjectFormat, parse_commit_tree_and_parents_oid};
-use git_bolt::hex::{decode_lower_hex, to_hex};
+use git_bolt::hex::{decode_lower_hex, extract_blake3_pin_from_refname, to_hex};
 use std::fs;
 
 fn unescape(s: &str) -> Vec<u8> {
@@ -39,6 +39,7 @@ fn lean_model_canonical_bytes_match_rust() {
     let mut canon_cases = 0usize;
     let mut anchor_cases = 0usize;
     let mut hdr_cases = 0usize;
+    let mut pin_cases = 0usize;
     let mut id = String::new();
     let mut oid_len = 40usize;
     let mut tree = [0u8; 32];
@@ -50,6 +51,8 @@ fn lean_model_canonical_bytes_match_rust() {
         } else if let Some(rest) = line.strip_prefix("ANCHOR_CASE ") {
             id = rest.to_owned();
         } else if let Some(rest) = line.strip_prefix("COMMIT_HDR_CASE ") {
+            id = rest.to_owned();
+        } else if let Some(rest) = line.strip_prefix("PIN_CASE ") {
             id = rest.to_owned();
         } else if let Some(rest) = line.strip_prefix("OID_LEN ") {
             oid_len = rest.parse().expect("OID_LEN integer");
@@ -90,9 +93,19 @@ fn lean_model_canonical_bytes_match_rust() {
             };
             assert_eq!(actual, rest, "L3 commit header case {id}: Lean model and Rust parse_commit_tree_and_parents_oid disagree");
             hdr_cases += 1;
+        } else if let Some(rest) = line.strip_prefix("PIN_EXPECTED ") {
+            let refname = std::str::from_utf8(&raw).expect("UTF-8 pin refname");
+            let actual = match extract_blake3_pin_from_refname(refname) {
+                Err(_) => "ERR".to_owned(),
+                Ok(None) => "NONE".to_owned(),
+                Ok(Some(d)) => format!("OK {}", to_hex(&d)),
+            };
+            assert_eq!(actual, rest, "L3 pin case {id}: Lean model and Rust extract_blake3_pin_from_refname disagree");
+            pin_cases += 1;
         }
     }
     assert_eq!(canon_cases, 11, "expected all 11 Lean L3 canonical cases");
     assert_eq!(anchor_cases, 9, "expected all 9 Lean L3 anchor tag cases");
     assert_eq!(hdr_cases, 8, "expected all 8 Lean L3 commit header cases");
+    assert_eq!(pin_cases, 18, "expected all 18 Lean L3 digest-pin cases");
 }

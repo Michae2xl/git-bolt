@@ -1,6 +1,7 @@
 import GitBolt.Canonical
 import GitBolt.Anchor
 import GitBolt.CommitHeader
+import GitBolt.Pin
 
 /-!
 # L3 differential conformance vectors (#30)
@@ -231,10 +232,47 @@ def emitCommitHdr (c : CommitHdrCase) : String :=
     ++ "RAW " ++ esc raw ++ "\n"
     ++ "COMMIT_HDR_EXPECTED " ++ verdict ++ "\n"
 
+-- §4 Digest-bound refname pin parser differential conformance cases (src/hex.rs)
+structure PinCase where
+  id : String
+  refname : String
+
+def pinCases : List PinCase := [
+  ⟨"valid_plus_tag_pin", "v2.0.0+blake3-" ++ treeHex⟩,
+  ⟨"valid_slash_ref_pin", "refs/tags/v2.0.0+blake3-" ++ treeHex⟩,
+  ⟨"valid_dot_delim_pin", "release.blake3-" ++ parentHex1⟩,
+  ⟨"valid_duplicate_identical_pins", "v2.0.0+blake3-" ++ treeHex ++ "+blake3-" ++ treeHex⟩,
+  ⟨"plain_unpinned_tag", "v2.0.0"⟩,
+  ⟨"descriptive_hyphenated_branch_allowed", "blake3-migrate-hashing-subsystem-to-new-streaming-api"⟩,
+  ⟨"uppercase_prefix_apfs_alias_rejected", "v2.0.0+BLAKE3-" ++ treeHex⟩,
+  ⟨"mixed_case_prefix_rejected", "refs/tags/Blake3-" ++ treeHex⟩,
+  ⟨"bad_64char_uppercase_hex_rejected", "v2.0.0+blake3-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"⟩,
+  ⟨"bad_64char_non_hex_rejected", "v2.0.0+blake3-zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"⟩,
+  ⟨"truncated_hex_pin_rejected", "v2.0.0+blake3-deadbeef0123"⟩,
+  ⟨"conflicting_pins_rejected", "v2.0.0+blake3-" ++ treeHex ++ "+blake3-" ++ parentHex1⟩,
+  ⟨"misplaced_hyphen_pin_typo_rejected", "v2.0.0-blake3-" ++ treeHex⟩,
+  ⟨"revspec_walk_caret_rejected", "v2.0.0+blake3-" ++ treeHex ++ "^"⟩,
+  ⟨"revspec_walk_tilde_rejected", "v2.0.0+blake3-" ++ treeHex ++ "~1"⟩,
+  ⟨"revspec_walk_range_rejected", "main..v2.0.0+blake3-" ++ treeHex⟩,
+  ⟨"utf8_40byte_nonhyphen_rejected", "v2.0.0+blake3-" ++ String.ofList (List.replicate 20 'é')⟩,
+  ⟨"utf8_64byte_hyphenated_rejected", "v2.0.0+blake3-" ++ String.ofList (List.replicate 31 'é') ++ "-x"⟩
+]
+
+def emitPin (c : PinCase) : String :=
+  let verdict :=
+    match GitBolt.Pin.extractPin c.refname with
+    | .error _ => "ERR"
+    | .ok none => "NONE"
+    | .ok (some d) => "OK " ++ d
+  "PIN_CASE " ++ c.id ++ "\n"
+    ++ "RAW " ++ esc c.refname ++ "\n"
+    ++ "PIN_EXPECTED " ++ verdict ++ "\n"
+
 def main : IO Unit := do
   IO.print (String.join (cases.map emit))
   IO.print (String.join (anchorCases.map emitAnchor))
   IO.print (String.join (commitHdrCases.map emitCommitHdr))
+  IO.print (String.join (pinCases.map emitPin))
 
 end GitBolt.L3
 
