@@ -12,6 +12,10 @@
 
 Open an issue or pull request describing the problem and the proposed change. Reviews may include automated or cross-family AI review passes alongside maintainer review.
 
+This repository uses [commit stamping](ADVANCED.md#1-stamp-headers-into-every-commit---stamp-commits-off-by-default). Enable it with `git bolt enable --local --stamp-commits` before committing. After a rebase, check the resulting commit with `git bolt check HEAD --strict --no-shallow`. Use `git rev-parse HEAD` for the final ID, not the one printed by `git commit`.
+
+Maintainers: fast-forward `main` to the exact reviewed commit that passed CI. If `main` has moved, ask for a rebase and check the new commit again. GitHub's **Rebase and merge** creates a different commit, even for a one-commit PR.
+
 Contributions are accepted under the repository's four-license choice ([MIT](LICENSE-MIT), [Apache-2.0](LICENSE-APACHE), [TGPPL-1.0](LICENSE-TGPPL), or [BOSL-1.0](LICENSE-BOSL.txt)).
 
 ## Required checks
