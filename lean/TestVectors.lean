@@ -2,6 +2,7 @@ import GitBolt.Canonical
 import GitBolt.Anchor
 import GitBolt.CommitHeader
 import GitBolt.Pin
+import GitBolt.Notebook
 
 /-!
 # L3 differential conformance vectors (#30)
@@ -89,9 +90,9 @@ def cases : List Case := [
     some "sha256 carrying\n"⟩
 ]
 
-/-- Minimal JSON-style string escaping (backslash, quote, newline, carriage return). -/
+/-- Minimal JSON-style string escaping (backslash, quote, newline, carriage return, tab). -/
 def esc (s : String) : String :=
-  "\"" ++ (((s.replace "\\" "\\\\").replace "\"" "\\\"").replace "\n" "\\n").replace "\r" "\\r" ++ "\""
+  "\"" ++ ((((s.replace "\\" "\\\\").replace "\"" "\\\"").replace "\n" "\\n").replace "\r" "\\r").replace "\t" "\\t" ++ "\""
 
 def emit (c : Case) : String :=
   "CASE " ++ c.id ++ "\n"
@@ -268,11 +269,99 @@ def emitPin (c : PinCase) : String :=
     ++ "RAW " ++ esc c.refname ++ "\n"
     ++ "PIN_EXPECTED " ++ verdict ++ "\n"
 
+-- §6.2 Local collision Notebook differential conformance cases (src/notebook.rs)
+structure NotebookCase where
+  id : String
+  raw : String
+
+def notebookCases : List NotebookCase := [
+  ⟨"valid_header_only", "# git-bolt-notebook-v1\n"⟩,
+  ⟨"valid_mixed_sha1_sha256_comments_crlf",
+    "# git-bolt-notebook-v1\r\n\r\n# comment\r\nblob\t" ++ sha1Tree ++ "\t" ++ treeHex ++ "\r\n"
+    ++ "commit\t" ++ parentHex1 ++ "\t" ++ parentHex2 ++ "\n"⟩,
+  ⟨"valid_idempotent_duplicate_row",
+    "# git-bolt-notebook-v1\ntree\t" ++ sha1Tree ++ "\t" ++ treeHex ++ "\n"
+    ++ "tree\t" ++ sha1Tree ++ "\t" ++ treeHex ++ "\n"⟩,
+  ⟨"truncated_empty_file_rejected", ""⟩,
+  ⟨"bad_header_rejected", "# wrong-header\nblob\t" ++ sha1Tree ++ "\t" ++ treeHex ++ "\n"⟩,
+  ⟨"tag_kind_rejected", "# git-bolt-notebook-v1\ntag\t" ++ sha1Tree ++ "\t" ++ treeHex ++ "\n"⟩,
+  ⟨"extra_tab_column_rejected", "# git-bolt-notebook-v1\nblob\t" ++ sha1Tree ++ "\t" ++ treeHex ++ "\textra\n"⟩,
+  ⟨"uppercase_hex_rejected", "# git-bolt-notebook-v1\nblob\t" ++ sha1Tree ++ "\t"
+    ++ "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n"⟩,
+  ⟨"internal_digest_collision_rejected",
+    "# git-bolt-notebook-v1\nblob\t" ++ sha1Tree ++ "\t" ++ treeHex ++ "\n"
+    ++ "blob\t" ++ sha1Tree ++ "\t" ++ parentHex1 ++ "\n"⟩,
+  ⟨"internal_cross_type_collision_rejected",
+    "# git-bolt-notebook-v1\nblob\t" ++ sha1Tree ++ "\t" ++ treeHex ++ "\n"
+    ++ "tree\t" ++ sha1Tree ++ "\t" ++ treeHex ++ "\n"⟩
+]
+
+def kindStr : GitBolt.Notebook.ObjKind → String
+  | .blob => "blob"
+  | .tree => "tree"
+  | .commit => "commit"
+  | .tag => "tag"
+
+def renderEntries (es : GitBolt.Notebook.Entries) : String :=
+  let sorted := es.mergeSort (fun a b => a.1 ≤ b.1)
+  if sorted.isEmpty then "-"
+  else String.intercalate ";" (sorted.map fun (oid, (k, b3)) => kindStr k ++ "," ++ oid ++ "," ++ b3)
+
+def emitNotebook (c : NotebookCase) : String :=
+  let verdict :=
+    match GitBolt.Notebook.parseNotebook c.raw with
+    | .error _ => "ERR"
+    | .ok entries => "OK " ++ toString entries.length ++ " " ++ renderEntries entries
+  "NOTEBOOK_CASE " ++ c.id ++ "\n"
+    ++ "RAW " ++ esc c.raw ++ "\n"
+    ++ "NOTEBOOK_EXPECTED " ++ verdict ++ "\n"
+
+structure NotebookMergeCase where
+  id : String
+  baseRaw : String
+  obs : List (GitBolt.Notebook.ObjKind × String × String)
+
+def baseNbRaw : String :=
+  "# git-bolt-notebook-v1\nblob\t" ++ sha1Tree ++ "\t" ++ treeHex ++ "\n"
+
+def notebookMergeCases : List NotebookMergeCase := [
+  ⟨"clean_add_and_match_and_ignore_tag", baseNbRaw,
+    [(.blob, sha1Tree, treeHex),
+     (.commit, sha1Par1, parentHex1),
+     (.tag, sha1Tree, parentHex2)]⟩,
+  ⟨"existing_digest_collision_rejected", baseNbRaw,
+    [(.commit, sha1Par1, parentHex1),
+     (.blob, sha1Tree, parentHex1)]⟩,
+  ⟨"existing_cross_type_collision_rejected", baseNbRaw,
+    [(.tree, sha1Tree, treeHex)]⟩,
+  ⟨"intra_batch_digest_collision_rejected", baseNbRaw,
+    [(.commit, sha1Par1, parentHex1),
+     (.commit, sha1Par1, parentHex2)]⟩,
+  ⟨"intra_batch_cross_type_collision_rejected", baseNbRaw,
+    [(.blob, sha1Par1, parentHex1),
+     (.tree, sha1Par1, parentHex1)]⟩
+]
+
+def emitNotebookMerge (c : NotebookMergeCase) : String :=
+  let base := match GitBolt.Notebook.parseNotebook c.baseRaw with | .ok e => e | .error _ => []
+  let obsStr := String.intercalate ";" (c.obs.map fun (k, o, d) => kindStr k ++ "," ++ o ++ "," ++ d)
+  let verdict :=
+    match GitBolt.Notebook.mergeObservations base c.obs with
+    | .error _ => "ERR"
+    | .ok (nb', added, matched) =>
+      "OK " ++ toString added ++ " " ++ toString matched ++ " " ++ toString nb'.length ++ " " ++ renderEntries nb'
+  "NOTEBOOK_MERGE_CASE " ++ c.id ++ "\n"
+    ++ "RAW " ++ esc c.baseRaw ++ "\n"
+    ++ "OBS " ++ obsStr ++ "\n"
+    ++ "NOTEBOOK_MERGE_EXPECTED " ++ verdict ++ "\n"
+
 def main : IO Unit := do
   IO.print (String.join (cases.map emit))
   IO.print (String.join (anchorCases.map emitAnchor))
   IO.print (String.join (commitHdrCases.map emitCommitHdr))
   IO.print (String.join (pinCases.map emitPin))
+  IO.print (String.join (notebookCases.map emitNotebook))
+  IO.print (String.join (notebookMergeCases.map emitNotebookMerge))
 
 end GitBolt.L3
 

@@ -7,8 +7,9 @@ include!("../tools/require_nextest.rs");
 
 use git_bolt::anchor::parse_anchor_tag_object;
 use git_bolt::canonical::build_canonical_commit;
-use git_bolt::git::{ObjectFormat, parse_commit_tree_and_parents_oid};
+use git_bolt::git::{GitOid, ObjKind, ObjectFormat, parse_commit_tree_and_parents_oid};
 use git_bolt::hex::{decode_lower_hex, extract_blake3_pin_from_refname, to_hex};
+use git_bolt::notebook::Notebook;
 use std::fs;
 
 fn unescape(s: &str) -> Vec<u8> {
@@ -20,6 +21,7 @@ fn unescape(s: &str) -> Vec<u8> {
             match chars.next().expect("escape") {
                 'n' => out.push(b'\n'),
                 'r' => out.push(b'\r'),
+                't' => out.push(b'\t'),
                 '\\' => out.push(b'\\'),
                 '"' => out.push(b'"'),
                 other => panic!("unsupported escape \\{other}"),
@@ -40,11 +42,14 @@ fn lean_model_canonical_bytes_match_rust() {
     let mut anchor_cases = 0usize;
     let mut hdr_cases = 0usize;
     let mut pin_cases = 0usize;
+    let mut nb_cases = 0usize;
+    let mut nb_merge_cases = 0usize;
     let mut id = String::new();
     let mut oid_len = 40usize;
     let mut tree = [0u8; 32];
     let mut parents: Vec<[u8; 32]> = Vec::new();
     let mut raw: Vec<u8> = Vec::new();
+    let mut obs: Vec<(ObjKind, GitOid, [u8; 32])> = Vec::new();
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("CASE ") {
             id = rest.to_owned();
@@ -54,6 +59,27 @@ fn lean_model_canonical_bytes_match_rust() {
             id = rest.to_owned();
         } else if let Some(rest) = line.strip_prefix("PIN_CASE ") {
             id = rest.to_owned();
+        } else if let Some(rest) = line.strip_prefix("NOTEBOOK_CASE ") {
+            id = rest.to_owned();
+        } else if let Some(rest) = line.strip_prefix("NOTEBOOK_MERGE_CASE ") {
+            id = rest.to_owned();
+        } else if let Some(rest) = line.strip_prefix("OBS ") {
+            obs = rest
+                .split(';')
+                .filter(|s| !s.is_empty())
+                .map(|item| {
+                    let parts: Vec<&str> = item.split(',').collect();
+                    assert_eq!(parts.len(), 3, "OBS tuple {item}");
+                    let kind = match parts[0] {
+                        "blob" => ObjKind::Blob,
+                        "tree" => ObjKind::Tree,
+                        "commit" => ObjKind::Commit,
+                        "tag" => ObjKind::Tag,
+                        other => panic!("unsupported OBS kind {other}"),
+                    };
+                    (kind, GitOid::from_hex_auto(parts[1]).unwrap(), decode_lower_hex::<32>(parts[2]).unwrap())
+                })
+                .collect();
         } else if let Some(rest) = line.strip_prefix("OID_LEN ") {
             oid_len = rest.parse().expect("OID_LEN integer");
         } else if let Some(rest) = line.strip_prefix("TREE ") {
@@ -102,10 +128,78 @@ fn lean_model_canonical_bytes_match_rust() {
             };
             assert_eq!(actual, rest, "L3 pin case {id}: Lean model and Rust extract_blake3_pin_from_refname disagree");
             pin_cases += 1;
+        } else if let Some(rest) = line.strip_prefix("NOTEBOOK_EXPECTED ") {
+            let text_raw = std::str::from_utf8(&raw).expect("UTF-8 notebook raw");
+            let actual = match Notebook::parse(text_raw) {
+                Err(_) => "ERR".to_owned(),
+                Ok(nb) => {
+                    let mut parts = rest.splitn(3, ' ');
+                    let _tag = parts.next();
+                    let _cnt = parts.next();
+                    let expected_map = parts.next().unwrap_or("-");
+                    let mut rebuilt = Vec::new();
+                    if expected_map != "-" {
+                        for item in expected_map.split(';') {
+                            let f: Vec<&str> = item.split(',').collect();
+                            let kind = match f[0] {
+                                "blob" => ObjKind::Blob,
+                                "tree" => ObjKind::Tree,
+                                "commit" => ObjKind::Commit,
+                                other => panic!("unexpected kind {other}"),
+                            };
+                            let oid = GitOid::from_hex_auto(f[1]).unwrap();
+                            let got = nb.get(kind, &oid).map(|d| to_hex(&d));
+                            assert_eq!(got.as_deref(), Some(f[2]), "L3 notebook case {id}: mapping mismatch for {item}");
+                            rebuilt.push(item.to_owned());
+                        }
+                    }
+                    let rendered = if rebuilt.is_empty() { "-".to_owned() } else { rebuilt.join(";") };
+                    format!("OK {} {rendered}", nb.len())
+                }
+            };
+            assert_eq!(actual, rest, "L3 notebook case {id}: Lean model and Rust Notebook::parse disagree");
+            nb_cases += 1;
+        } else if let Some(rest) = line.strip_prefix("NOTEBOOK_MERGE_EXPECTED ") {
+            let text_raw = std::str::from_utf8(&raw).expect("UTF-8 notebook base");
+            let mut nb = Notebook::parse(text_raw).expect("valid base notebook");
+            let before = nb.clone();
+            let actual = match nb.merge_observations(&obs) {
+                Err(_) => {
+                    assert_eq!(nb, before, "L3 notebook merge case {id}: failed merge mutated Notebook");
+                    "ERR".to_owned()
+                }
+                Ok((added, matched)) => {
+                    let mut parts = rest.splitn(5, ' ');
+                    let (_t, _a, _m, _l) = (parts.next(), parts.next(), parts.next(), parts.next());
+                    let expected_map = parts.next().unwrap_or("-");
+                    let mut rebuilt = Vec::new();
+                    if expected_map != "-" {
+                        for item in expected_map.split(';') {
+                            let f: Vec<&str> = item.split(',').collect();
+                            let kind = match f[0] {
+                                "blob" => ObjKind::Blob,
+                                "tree" => ObjKind::Tree,
+                                "commit" => ObjKind::Commit,
+                                other => panic!("unexpected kind {other}"),
+                            };
+                            let oid = GitOid::from_hex_auto(f[1]).unwrap();
+                            let got = nb.get(kind, &oid).map(|d| to_hex(&d));
+                            assert_eq!(got.as_deref(), Some(f[2]), "L3 notebook merge case {id}: mapping mismatch for {item}");
+                            rebuilt.push(item.to_owned());
+                        }
+                    }
+                    let rendered = if rebuilt.is_empty() { "-".to_owned() } else { rebuilt.join(";") };
+                    format!("OK {added} {matched} {} {rendered}", nb.len())
+                }
+            };
+            assert_eq!(actual, rest, "L3 notebook merge case {id}: Lean model and Rust Notebook::merge_observations disagree");
+            nb_merge_cases += 1;
         }
     }
     assert_eq!(canon_cases, 11, "expected all 11 Lean L3 canonical cases");
     assert_eq!(anchor_cases, 9, "expected all 9 Lean L3 anchor tag cases");
     assert_eq!(hdr_cases, 8, "expected all 8 Lean L3 commit header cases");
     assert_eq!(pin_cases, 18, "expected all 18 Lean L3 digest-pin cases");
+    assert_eq!(nb_cases, 10, "expected all 10 Lean L3 notebook parse cases");
+    assert_eq!(nb_merge_cases, 5, "expected all 5 Lean L3 notebook merge cases");
 }

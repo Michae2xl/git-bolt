@@ -3,8 +3,9 @@
 Lean 4 proofs linking `git-bolt`'s shipped behavior to `SPEC.md`, following
 the Servil Software Factory Manual's spec-first discipline: the spec stands
 alone, assumptions are explicit, and the commit canonicalization, commit header
-validation, signed anchor tag, and digest-pin parser models are kept from
-drifting by L3 differential conformance tests regenerated and diffed in CI.
+validation, signed anchor tag, digest-pin parser, and collision Notebook models
+are kept from drifting by L3 differential conformance tests regenerated and
+diffed in CI.
 
 ## L1 — canonical object model (`GitBolt/Canonical.lean`)
 
@@ -99,33 +100,62 @@ Proved (`lake build`; standard axioms only):
   operators (`^`, `~`, `:`, `..`, `@{`) on pinned refs and misplaced hyphen-glued
   hex pins (`v2.0.0-blake3-...`) always fail closed.
 
+## Local collision Notebook (`GitBolt/Notebook.lean`, §6.2)
+
+Models the append-only local `GitOid -> (ObjKind, B3Digest)` collision Notebook
+(`src/notebook.rs::Notebook::{parse, check_and_record, merge_observations}`).
+Proved (`lake build`; standard axioms only):
+
+- `checkAndRecord_idempotent` — re-observing an existing `(kind, oid, b3)`
+  matches without modifying the Notebook.
+- `checkAndRecord_rejects_digest_collision` / `checkAndRecord_rejects_cross_type` —
+  re-observing a recorded Git OID with a different BLAKE3 digest OR a different
+  object kind (`blob`/`tree`/`commit` sharing one OID, even with matching
+  digests) always fails closed.
+- `checkAndRecord_preserves_existing` / `mergeObservations_preserves_existing` —
+  **monotonicity / never-overwrite:** existing commitments are never erased or
+  altered by any successful single or batch update.
+- `mergeObservations_rejects_existing_conflict` /
+  `mergeObservations_rejects_intra_batch_conflict` — any conflict against
+  recorded state or between two entries inside the same observation batch fails
+  closed atomically without mutating the Notebook.
+- `parseNotebook_rejects_oversized` / `parseNotebook_rejects_empty` /
+  `parseNotebook_rejects_bad_header` / `parseEntryLine_rejects_tag_kind` /
+  `parseEntryLine_rejects_extra_column` — inputs exceeding 256 MiB UTF-8,
+  truncated 0-byte files, missing/wrong `# git-bolt-notebook-v1` headers,
+  unsupported `tag` rows, and extra tab columns fail closed.
+
 ## L3 — Rust↔Lean differential conformance (`TestVectors.lean`)
 
-`lean/TestVectors.lean` emits `lean/test-vectors.txt`: 46 differential
+`lean/TestVectors.lean` emits `lean/test-vectors.txt`: 61 differential
 conformance cases (11 canonical commit shapes, 9 signed anchor tag shapes,
-8 pre-canonicalization commit header shapes, and 18 digest-pin refname shapes
-including multi-byte UTF-8 byte-length boundary cases).
-The Rust test `tests/lean_conformance.rs` runs shipped `build_canonical_commit`,
-`parse_anchor_tag_object`, `parse_commit_tree_and_parents_oid`, and
-`extract_blake3_pin_from_refname` on each case and requires exact parity with
-the Lean models; CI regenerates the golden file and diffs it. This already caught
-one real model error: the body-absent rule for newline-terminated header blocks
-nets to the unmodified base (the copied blank line and the stripped newline
-cancel), which the model now states directly. The unterminated-header-block
-shape (only constructible via `hash-object --literally`) is outside the grouped
-model and is covered on the Rust side by `vectors/v1.json` instead.
+8 pre-canonicalization commit header shapes, 18 digest-pin refname shapes
+including multi-byte UTF-8 byte-length boundary cases, 10 Notebook TSV parse
+shapes, and 5 atomic Notebook batch-merge shapes). The Rust test
+`tests/lean_conformance.rs` runs shipped `build_canonical_commit`,
+`parse_anchor_tag_object`, `parse_commit_tree_and_parents_oid`,
+`extract_blake3_pin_from_refname`, `Notebook::parse`, and
+`Notebook::merge_observations` on each case and requires exact parity with the
+Lean models (plus zero mutation on failed merges); CI regenerates the golden
+file and diffs it. This already caught one real model error: the body-absent
+rule for newline-terminated header blocks nets to the unmodified base (the
+copied blank line and the stripped newline cancel), which the model now states
+directly. The unterminated-header-block shape (only constructible via
+`hash-object --literally`) is outside the grouped model and is covered on the
+Rust side by `vectors/v1.json` instead.
 
 ## Honest boundary
 
 The Lean models cover grouped commit canonicalization (§2.3), pre-canonicalization
 header structure (§2.3), tree entry/gitlink encoding (§2.2), token-level chain
 soundness (§3.2, under `Function.Injective hash`), signed anchor tag parsing
-(§6.1), and `+blake3-<64-hex>` digest-pin extraction (§4). Standalone tree
-encoding and chain verification are checked against Rust via `vectors/v1.json`
-and integration tests rather than `TestVectors.lean`. Low-level UTF-8/byte
-decoding, Git subprocess I/O, signature cryptography (delegated to stock
-`git verify-tag`), and BLAKE3 compression itself (proved separately in `BLAKE3`)
-remain outside these models.
+(§6.1), `+blake3-<64-hex>` digest-pin extraction (§4), and local Notebook
+parsing / collision detection / atomic merge (§6.2). Standalone tree encoding
+and chain verification are checked against Rust via `vectors/v1.json` and
+integration tests rather than `TestVectors.lean`. File locking / sharded disk
+I/O, low-level UTF-8/byte decoding, Git subprocess I/O, signature cryptography
+(delegated to stock `git verify-tag`), and BLAKE3 compression itself (proved
+separately in `BLAKE3`) remain outside these models.
 
 ## Build (pinned toolchain in `lean/lean-toolchain`)
 
