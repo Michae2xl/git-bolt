@@ -4,9 +4,9 @@ use git_bolt::chain::{ChainError, ChainErrorKind, CommitmentStatus, compute_comm
 use git_bolt::git::{GitOid, GitRepo, resolve_real_git, scrubbed_git_cmd};
 use git_bolt::hex::{decode_lower_hex, to_hex};
 use git_bolt::hooks::{
-    MissingPolicy, coverage_report_verbose, create_bolt_tag, disable_bolt, doctor_report, enable_bolt, enable_bolt_read_only, format_bolt_tag,
-    format_verify_report_oid_human, format_verify_report_oid_json, fsck_repo_with_options, inspect_revision_oid, run_post_commit_hook, run_post_merge_hook,
-    run_post_rewrite_hook, run_reference_transaction_hook, set_missing_policy, status_report,
+    MissingPolicy, coverage_report_verbose, create_bolt_tag, disable_bolt, doctor_report, doctor_report_json, enable_bolt, enable_bolt_read_only,
+    format_bolt_tag, format_verify_report_oid_human, format_verify_report_oid_json, fsck_repo_with_options, inspect_revision_oid, run_post_commit_hook,
+    run_post_merge_hook, run_post_rewrite_hook, run_reference_transaction_hook, set_missing_policy, status_report, status_report_json,
 };
 use git_bolt::notebook::{Notebook, scan_repo_to_path};
 use git_bolt::pins::{
@@ -31,8 +31,8 @@ Commands:
   git bolt scan [options]               read-only scan & verify against your local BLAKE3 notebook
   git bolt fetch [options] [-- ...]     zero-hook `git fetch` + immediate notebook & tag verification
   git bolt id [<rev>] [--tree|--commit] print a commit's 64-hex BLAKE3 digest (default: --commit)
-  git bolt status                       show active hooks, notebook, policy, and lockfile summary
-  git bolt doctor                       diagnose Git version, hooks, policy, and repo compatibility
+  git bolt status [--json]              show active hooks, notebook, policy, and lockfile summary
+  git bolt doctor [--json]              diagnose Git version, hooks, policy, and repo compatibility
 
 Exit codes: 0 = verified, 1 = missing pin / policy / usage error, 2 = COLLISION / DIGEST MISMATCH.
 Run `git bolt help <command>` (or `git bolt <command> --help`) for options.
@@ -115,8 +115,8 @@ fn subcommand_help(cmd: &str) -> Option<&'static str> {
         "id" => {
             "usage: git bolt id [<rev>] [--commit | --tree]\n\nPrint a commit's canonical 64-hex BLAKE3 commit digest (default: --commit) or shallow-friendly tree digest (--tree).\n"
         }
-        "status" => "usage: git bolt status\n\nPrint a concise summary of active hooks, local notebook, policy, lockfile, and current repository.\n",
-        "doctor" => "usage: git bolt doctor\n\nRead-only check of Git 2.54+ availability, hook setup, policy, and repository compatibility.\n",
+        "status" => "usage: git bolt status [--json]\n\nPrint a concise summary of active hooks, local notebook, policy, lockfile, and current repository.\n",
+        "doctor" => "usage: git bolt doctor [--json]\n\nRead-only check of Git 2.54+ availability, hook setup, policy, and repository compatibility.\n",
         "check" => "usage: git bolt check [<rev>] [--expect <64-hex>] [--no-shallow] [--strict] [--verify-submodules] [--json]\n",
         "verify history" => {
             "usage: git bolt verify history [<rev>] [--expect <64-hex>] [--no-shallow] [--strict] [--verify-submodules] [--all-refs] [--json]\n"
@@ -941,6 +941,10 @@ fn cmd_fetch(args: &[String]) -> CliResult {
 }
 
 fn cmd_status(args: &[String]) -> CliResult {
+    if args == ["--json"] {
+        println!("{}", status_report_json()?);
+        return Ok(());
+    }
     no_args(args, "status", || {
         println!("{}", status_report()?);
         Ok(())
@@ -948,6 +952,11 @@ fn cmd_status(args: &[String]) -> CliResult {
 }
 
 fn cmd_doctor(args: &[String]) -> CliResult {
+    if args == ["--json"] {
+        let (ok, json) = doctor_report_json();
+        println!("{json}");
+        return if ok { Ok(()) } else { Err("doctor found one or more problems".into()) };
+    }
     no_args(args, "doctor", || {
         let report = doctor_report();
         for line in &report.lines {

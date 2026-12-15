@@ -191,3 +191,128 @@ fn enable_and_doctor_report_git_254_requirement() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+fn assert_cli_version(json: &str) {
+    let field = format!(r#""version":"{}""#, env!("CARGO_PKG_VERSION"));
+    assert_eq!(json.matches(&field).count(), 1, "missing or inconsistent CLI version");
+}
+
+#[test]
+fn status_json_covers_first_commit_local_modes_and_ambiguous_settings() {
+    let root = temp_dir("json-status");
+    let home = root.join("home");
+    let repo = root.join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    assert!(git(&repo, &home, &["init", "-b", "main"]).status.success());
+    let inspect = || {
+        let before = fs::read(repo.join(".git/config")).unwrap();
+        let result = bolt(&repo, &home, &["status", "--json"]);
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        assert_eq!(before, fs::read(repo.join(".git/config")).unwrap());
+        let json = String::from_utf8(result.stdout).unwrap();
+        assert!(json.starts_with(r#"{"schema_version":1,"command":"status","#));
+        assert_cli_version(&json);
+        assert!(!json.contains(root.to_str().unwrap()));
+        assert_eq!(json.lines().count(), 1);
+        json
+    };
+    assert!(inspect().contains(r#""hook_mode":"off","scope":null"#));
+    assert!(inspect().contains(r#""head":"unborn""#));
+    assert!(bolt(&repo, &home, &["enable", "--local"]).status.success());
+    assert!(inspect().contains(r#""hook_mode":"verify","scope":"local""#));
+    assert!(git(&repo, &home, &["commit", "--allow-empty", "-m", "plain"]).status.success());
+    assert!(inspect().contains(r#""head":"plain""#));
+    assert!(bolt(&repo, &home, &["enable", "--local", "--stamp-commits"]).status.success());
+    assert!(inspect().contains(r#""hook_mode":"stamp","scope":"local""#));
+    assert!(git(&repo, &home, &["commit", "--allow-empty", "-m", "next"]).status.success());
+    assert!(inspect().contains(r#""head":"carrying""#));
+    assert!(git(&repo, &home, &["config", "hook.bolt-post-commit.enabled", "false"]).status.success());
+    assert!(inspect().contains(r#""hook_mode":"review""#));
+    assert!(git(&repo, &home, &["config", "--unset", "hook.bolt-post-commit.enabled"]).status.success());
+    assert!(git(&repo, &home, &["config", "--unset", "hook.bolt-post-commit.event"]).status.success());
+    assert!(inspect().contains(r#""hook_mode":"review""#));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn onboarding_json_preserves_doctor_exit_and_rejects_extra_flags() {
+    let root = temp_dir("json-doctor");
+    let home = root.join("redacted-home");
+    let repo = root.join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    let outside = bolt(&root, &home, &["status", "--json"]);
+    assert!(outside.status.success());
+    assert_cli_version(&String::from_utf8_lossy(&outside.stdout));
+    assert!(String::from_utf8_lossy(&outside.stdout).contains(r#""repository":null"#));
+    assert!(git(&repo, &home, &["init", "-b", "main"]).status.success());
+    for cmd in ["doctor", "status"] {
+        let extra = bolt(&repo, &home, &[cmd, "--json", "--other"]);
+        assert!(!extra.status.success());
+        assert!(extra.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&bolt(&repo, &home, &[cmd, "--help"]).stdout).contains("--json"));
+    }
+    let good = bolt(&repo, &home, &["doctor", "--json"]);
+    assert!(good.status.success());
+    let out = String::from_utf8(good.stdout).unwrap();
+    assert!(out.starts_with(r#"{"schema_version":1,"command":"doctor","#));
+    assert_cli_version(&out);
+    assert!(out.contains(r#""ok":true,"checks":["#));
+    assert!(!out.contains("redacted-home"));
+    assert!(git(&repo, &home, &["config", "bolt.missing", "private-bad-value"]).status.success());
+    let bad = bolt(&repo, &home, &["doctor", "--json"]);
+    assert_eq!(bad.status.code(), Some(1));
+    let out = String::from_utf8(bad.stdout).unwrap();
+    assert_cli_version(&out);
+    assert!(out.contains(r#""ok":false"#));
+    assert!(out.contains(r#""code":"policy.missing","level":"FAIL""#));
+    assert!(!out.contains("private-bad-value"));
+    assert_eq!(out.lines().count(), 1);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn doctor_json_requires_a_complete_verification_hook() {
+    let root = temp_dir("json-verify");
+    let home = root.join("home");
+    let repo = root.join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    assert!(git(&repo, &home, &["init", "-b", "main"]).status.success());
+    assert!(bolt(&repo, &home, &["enable", "--local"]).status.success());
+    let diagnose = || {
+        let result = bolt(&repo, &home, &["doctor", "--json"]);
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        let json = String::from_utf8(result.stdout).unwrap();
+        assert!(json.contains(r#""ok":true"#), "{json}");
+        json
+    };
+
+    let healthy = diagnose();
+    assert!(healthy.contains(r#""code":"hooks.verify","level":"PASS""#), "{healthy}");
+    assert!(!healthy.contains("hooks.review"));
+
+    assert!(git(&repo, &home, &["config", "--local", "--unset", "hook.bolt-reference-transaction.event"]).status.success());
+    let incomplete = diagnose();
+    assert!(incomplete.contains(r#""code":"hooks.review","level":"WARN""#), "{incomplete}");
+    assert!(!incomplete.contains("hooks.verify"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn status_json_does_not_assume_inherited_and_duplicate_hooks_are_local() {
+    let root = temp_dir("json-scope");
+    let home = root.join("home");
+    let repo = root.join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    assert!(git(&repo, &home, &["init", "-b", "main"]).status.success());
+    assert!(bolt(&repo, &home, &["enable", "--global"]).status.success());
+    let out = bolt(&repo, &home, &["status", "--json"]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains(r#""hook_mode":"verify","scope":"global""#));
+    assert!(git(&repo, &home, &["config", "--local", "hook.bolt-reference-transaction.event", "reference-transaction"]).status.success());
+    let out = bolt(&repo, &home, &["status", "--json"]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains(r#""hook_mode":"review""#));
+    fs::remove_dir_all(root).unwrap();
+}
