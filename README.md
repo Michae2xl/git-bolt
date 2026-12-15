@@ -17,6 +17,8 @@ Every ordinary `git fetch`, `git pull`, and `git clone` now checks the objects t
 
 The hook is global and read-only. No commit changes. No signature breaks. Nobody else on your team has to install a thing.
 
+**Large repository?** Even an empty commit or a new branch can make the hook walk the entire history of commits without `bolt-*` headers. The cost can grow with the number of reachable commits, even after `git bolt scan`. To try it in just one repository, run `git bolt enable --local` there **instead of** enabling it globally.
+
 **On older Git**, install as above, then run this once in each repository you care about:
 
 ```sh
@@ -66,6 +68,8 @@ To seed the Notebook for repositories you already have on disk, run `git bolt sc
 ```sh
 git bolt verify
 ```
+
+The Notebook records what you saw, not where the next check can stop. The hook's local cache can reuse tree and blob digests and skip previously verified ancestry for eligible packed commits carrying `bolt-*` headers. It does not use plain commits as stopping points: a plain commit can have a parent that carries headers. Explicit `git bolt verify` and `git bolt scan` read objects afresh rather than using the hook's disk cache.
 
 The first time you see an object, the Notebook has nothing to compare it with. If that first copy already carries malware, recording it won't tell you so. A signed release tag gives you an independent point of comparison.
 

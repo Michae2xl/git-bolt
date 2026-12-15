@@ -179,12 +179,12 @@ Starting from a target object (peeling up to 64 annotated tag layers, validating
 
 In the `prepared` phase, Git passes lines of the form `<old_id> <new_id> <refname>` separated by exact ASCII spaces (`0x20`) on stdin (capped at 64 MiB), where `<old_id>` and `<new_id>` are each either a lowercase hex `<git_oid>` matching the repository's object format (40 hex for SHA-1, 64 hex for SHA-256) or `ref:<non-empty-target>`. Malformed lines or format mismatches MUST fail the transaction. (*Note:* when `bolt.notebook = true`, the hook also records and checks every verified commit, tree, and blob in the session — plus direct tree/blob refs — against the local Notebook per §6.2.)
 
-Read `bolt.missing` verbatim from repository config (stripping only Git's trailing line terminator; surrounding whitespace is rejected). Default is `ignore`; valid values are `ignore`, `warn`, and `error`; any other value fails. For each update whose target is a non-zero object ID:
+Read `bolt.missing` verbatim from repository config (stripping only Git's trailing line terminator; surrounding whitespace is rejected). Default is `ignore`; valid values are `ignore`, `warn`, and `error`; any other value fails. For each update whose target changes to a non-zero object ID:
 
 1. Extract any optional digest pin from `<refname>` (§4).
-2. Define a local/operational ref as `HEAD`, `*_HEAD`, `AUTO_MERGE`, `refs/heads/*`, `refs/stash`, `refs/notes/*`, `refs/bisect/*`, or `refs/rewritten/*` in a non-bare repository (`refs/replace/*` is NEVER exempted). During `reference-transaction`, if the ref is a local/operational ref with no digest pin, `bolt.missing == ignore`, and the peeled tip commit is `Plain`, skip verification so local plain commits do not re-walk history unnecessarily (carrying, stale, or malformed tips are still verified). (`git bolt fsck` verifies all refs, including local branches, in one pass.)
+2. In a non-bare repository, local/operational refs are `HEAD`, `AUTO_MERGE`, names ending in `_HEAD` with no `/`, `refs/heads/*`, `refs/stash`, `refs/notes/*`, `refs/bisect/*`, `refs/rewritten/*`, and `refs/jj/*`. No other refs are local/operational. This distinction affects only the missing-header policy in step 5, not digest pins or chain verification.
 3. Peel the target object to a commit. If peeling reports a non-commit target (`NotACommit`), fail if a digest pin is present and otherwise ignore. Any other peel error (such as a tag type mismatch, tag cycle, or missing object) MUST fail.
-4. Run chain verification (§3.2) with `allow_shallow = true`.
+4. Run chain verification (§3.2) with `allow_shallow = true`. A plain tip does not exempt its ancestors from verification, even for a local branch with `bolt.missing = ignore`. A previous Notebook observation of a Git object ID alone is not evidence that verification can stop there.
 5. If the peeled tip commit is not a carrying commit and the ref is NOT a local/operational ref (that is, any remote-tracking ref `refs/remotes/*`, tag `refs/tags/*`, `refs/replace/*`, or any ref in a bare repository):
    - `ignore`: allow.
    - `warn`: print a warning to stderr and allow.

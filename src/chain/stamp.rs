@@ -144,7 +144,7 @@ pub(crate) fn stamp_parsed_commit_in_cache(
     if !parsed.parents.is_empty() {
         // Verify every parent commit chain before deriving `bolt-parent` digests so
         // a forged syntactically-`Carrying` parent can never propagate bogus digests
-        // into new child commits. Reuses `cache` so already-verified ancestors stay O(1).
+        // into new child commits. Reuse eligible packed carrying ancestors across runs.
         cache.seed_verified_from_disk(repo);
         for p in &parsed.parents {
             let rep = verify_tip(repo, &ctx, p, None, true, cache, true)?;

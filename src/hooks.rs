@@ -512,7 +512,7 @@ fn verify_single_ref_inner(
     }
 
     // Always verify reachable carrying ancestors even when a local ref's tip is plain
-    // under `bolt.missing=ignore`. Previously verified ancestors stay O(1) via DiskCache.
+    // under `bolt.missing=ignore`. A Notebook record is not a stopping point for the walk.
     let report = verify_ref_commit_in_session(repo, ctx, &safe_ref, &commit_oid, b3_pin.as_ref(), compute_plain_digest, session)?;
 
     if !report.tip_carries_lines

@@ -26,7 +26,7 @@ Trade-offs before opting into `--stamp-commits`:
 
 ## 2. Measuring coverage and enforcing `bolt-*` headers
 
-Under default `bolt.missing = ignore`, commits without `bolt-*` headers pass silently so teammates without `git-bolt` are never blocked. Once contributors and automation on a repository have installed `git-bolt`, you can enforce incoming header coverage as a **coverage and hygiene policy**:
+The default `bolt.missing = ignore` allows a tip without `bolt-*` headers. It does not skip checks on earlier commits. Even a local branch update can revisit the entire reachable history when the commits are plain. Once contributors and automation on a repository have installed `git-bolt`, you can enforce incoming header coverage as a **coverage and hygiene policy**:
 
 ```sh
 git bolt coverage                    # count ref tips carrying BLAKE3 headers

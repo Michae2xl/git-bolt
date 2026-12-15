@@ -294,8 +294,8 @@ impl Notebook {
     /// else `$HOME/.local/share/git-bolt/notebook` (on Windows:
     /// `%LOCALAPPDATA%\git-bolt\notebook` or `%USERPROFILE%\.local\share\git-bolt\notebook`).
     ///
-    /// Both a 256-way sharded directory (`<dir>/<00..ff>.tsv`, O(1) incremental hook
-    /// lookups even at 500k+ objects) and an explicit single `.tsv` file path are supported.
+    /// Supports a 256-way sharded directory (`<dir>/<00..ff>.tsv`) or a single `.tsv` file.
+    /// A merge loads each shard touched by the observations, even if every entry matches.
     pub fn default_path() -> Result<PathBuf, String> {
         if let Some(p) = env::var_os("GIT_BOLT_NOTEBOOK").filter(|v| !v.is_empty()) {
             return Ok(PathBuf::from(p));

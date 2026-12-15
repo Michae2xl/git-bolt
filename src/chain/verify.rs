@@ -273,8 +273,8 @@ impl VerifySession {
     /// Create a verification session lazily backed by the pack/loose-bound local disk cache
     /// (`<common_dir>/bolt-cache`). Used strictly by hook paths (`verify_ref_batch`), never
     /// by `fsck` or `check`. The disk cache is opened only if a ref update actually requires
-    /// chain inspection (skipping all cache/index I/O on deletes, symbolic updates, and
-    /// fast-skipped plain local commits).
+    /// chain inspection. A local branch pointing to a plain commit still needs
+    /// inspection; deletes, symbolic updates and unchanged targets do not.
     pub(crate) fn new_with_disk_cache(allow_shallow: bool) -> Self {
         Self { cache: DigestCache::memory_only(), allow_shallow, binding: RepoBinding::Unbound { open_disk: true } }
     }

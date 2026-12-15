@@ -145,6 +145,35 @@ fn v2_verify_lock_fetch_and_status_protect_plain_repos_end_to_end() {
 }
 
 #[test]
+fn local_branch_records_plain_ancestry_even_with_a_warm_hook_cache() {
+    let root = temp_dir("plain-branch");
+    let home = root.join("home");
+    let repo = root.join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    git_ok(&repo, &home, &["init", "-b", "main"]);
+    git_ok(&repo, &home, &["commit", "--allow-empty", "-m", "root"]);
+    git_ok(&repo, &home, &["commit", "--allow-empty", "-m", "tip"]);
+    git_ok(&repo, &home, &["gc", "--quiet"]);
+    let history = git_ok(&repo, &home, &["rev-list", "HEAD"]);
+    assert_eq!(history.lines().count(), 2);
+    let enabled = bolt(&repo, &home, &["enable", "--local"]);
+    assert!(enabled.status.success(), "{}", String::from_utf8_lossy(&enabled.stderr));
+
+    // Same tip, different Notebook. Check the visible result, not a particular number of reads.
+    let notebook = home.join(".local/share/git-bolt/notebook");
+    git_ok(&repo, &home, &["branch", "warm"]);
+    fs::rename(&notebook, root.join("first-notebook")).unwrap();
+    git_ok(&repo, &home, &["branch", "again"]);
+    for oid in history.lines() {
+        let shard = fs::read_to_string(notebook.join(format!("{}.tsv", &oid[..2]))).unwrap_or_else(|e| panic!("missing plain commit {oid}: {e}"));
+        let prefix = format!("commit\t{oid}\t");
+        assert!(shard.lines().any(|line| line.starts_with(&prefix)), "missing plain commit {oid}");
+    }
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn v2_default_enable_is_read_only_records_sharded_notebook_and_aborts_collision_on_git_fetch() {
     let root = temp_dir("enable-ro");
     let home = root.join("home");
