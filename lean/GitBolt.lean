@@ -1,3 +1,5 @@
 import GitBolt.Canonical
 import GitBolt.Tree
 import GitBolt.Chain
+import GitBolt.Anchor
+import GitBolt.CommitHeader

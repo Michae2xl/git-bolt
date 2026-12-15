@@ -1,4 +1,6 @@
 import GitBolt.Canonical
+import GitBolt.Anchor
+import GitBolt.CommitHeader
 
 /-!
 # L3 differential conformance vectors (#30)
@@ -86,9 +88,9 @@ def cases : List Case := [
     some "sha256 carrying\n"⟩
 ]
 
-/-- Minimal JSON-style string escaping (backslash, quote, newline). -/
+/-- Minimal JSON-style string escaping (backslash, quote, newline, carriage return). -/
 def esc (s : String) : String :=
-  "\"" ++ ((s.replace "\\" "\\\\").replace "\"" "\\\"").replace "\n" "\\n" ++ "\""
+  "\"" ++ (((s.replace "\\" "\\\\").replace "\"" "\\\"").replace "\n" "\\n").replace "\r" "\\r" ++ "\""
 
 def emit (c : Case) : String :=
   "CASE " ++ c.id ++ "\n"
@@ -97,8 +99,142 @@ def emit (c : Case) : String :=
     ++ "RAW " ++ esc (rawCommit c.treeLine c.parentLines c.headers c.body) ++ "\n"
     ++ "EXPECTED " ++ esc (canonicalCommit c.treeLine c.parentLines c.headers c.body) ++ "\n"
 
+-- §6.1 Signed anchor tag differential conformance cases
+structure AnchorCase where
+  id : String
+  headers : List String
+  body : Option (List String)
+
+def rawTag (headers : List String) (body : Option (List String)) : String :=
+  let h := String.intercalate "\n" headers
+  match body with
+  | none => h ++ "\n"
+  | some bl => h ++ "\n\n" ++ String.intercalate "\n" bl ++ "\n"
+
+def tagObjHeader : List String :=
+  ["object 4444444444444444444444444444444444444444",
+   "type commit",
+   "tag v2.0.0",
+   "tagger Alice <alice@example.org> 1795850000 +0000"]
+
+def anchorCases : List AnchorCase := [
+  ⟨"valid_both_trailers", tagObjHeader,
+    some ["Release v2.0.0", "",
+          "Bolt-Tree: blake3:" ++ treeHex,
+          "Bolt-Commit: blake3:" ++ parentHex1]⟩,
+  ⟨"valid_crlf_trailers", tagObjHeader,
+    some ["Release v2.0.0\r", "\r",
+          "Bolt-Tree: blake3:" ++ treeHex ++ "\r",
+          "Bolt-Commit: blake3:" ++ parentHex1 ++ "\r"]⟩,
+  ⟨"armor_spoof_pgp_ignored", tagObjHeader,
+    some ["Release v2.0.0", "",
+          "Bolt-Tree: blake3:" ++ treeHex,
+          "-----BEGIN PGP SIGNATURE-----",
+          "Bolt-Tree: blake3:" ++ parentHex2,
+          "Bolt-Commit: blake3:" ++ parentHex2,
+          "-----END PGP SIGNATURE-----"]⟩,
+  ⟨"armor_spoof_ssh_ignored", tagObjHeader,
+    some ["Plain signed tag",
+          "-----BEGIN SSH SIGNATURE-----",
+          "Bolt-Tree: blake3:" ++ parentHex2,
+          "-----END SSH SIGNATURE-----"]⟩,
+  ⟨"dup_bolt_tree_rejected", tagObjHeader,
+    some ["Release v2.0.0",
+          "Bolt-Tree: blake3:" ++ treeHex,
+          "Bolt-Tree: blake3:" ++ treeHex]⟩,
+  ⟨"dup_bolt_commit_rejected", tagObjHeader,
+    some ["Release v2.0.0",
+          "Bolt-Commit: blake3:" ++ parentHex1,
+          "Bolt-Commit: blake3:" ++ parentHex2]⟩,
+  ⟨"missing_tag_header_rejected",
+    ["object 4444444444444444444444444444444444444444",
+     "type commit",
+     "tagger Alice <alice@example.org> 1795850000 +0000"],
+    some ["Bolt-Tree: blake3:" ++ treeHex]⟩,
+  ⟨"dup_tag_header_rejected",
+    ["object 4444444444444444444444444444444444444444",
+     "type commit",
+     "tag v2.0.0",
+     "tag v2.0.1",
+     "tagger Alice <alice@example.org> 1795850000 +0000"],
+    some ["Bolt-Tree: blake3:" ++ treeHex]⟩,
+  ⟨"body_tag_line_isolated", tagObjHeader,
+    some ["tag forged-in-body",
+          "Bolt-Tree: blake3:" ++ treeHex]⟩
+]
+
+def emitAnchor (c : AnchorCase) : String :=
+  let verdict :=
+    match GitBolt.Anchor.parseAnchorTag c.headers c.body with
+    | .error _ => "ERR"
+    | .ok a =>
+      let td := a.treeDigest.getD "-"
+      let cd := a.commitDigest.getD "-"
+      "OK " ++ a.innerName ++ " " ++ td ++ " " ++ cd
+  "ANCHOR_CASE " ++ c.id ++ "\n"
+    ++ "RAW " ++ esc (rawTag c.headers c.body) ++ "\n"
+    ++ "ANCHOR_EXPECTED " ++ verdict ++ "\n"
+
+-- §2.3 Pre-canonicalization commit header differential conformance cases (#148)
+structure CommitHdrCase where
+  id : String
+  oidLen : Nat
+  headers : List String
+
+def sha1Tree : String := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+def sha1Par1 : String := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+def sha1Par2 : String := "cccccccccccccccccccccccccccccccccccccccc"
+
+def commitHdrCases : List CommitHdrCase := [
+  ⟨"valid_sha1_root", 40,
+    ["tree " ++ sha1Tree,
+     "author Alice <alice@example.org> 1795850000 +0000",
+     "committer Alice <alice@example.org> 1795850000 +0000"]⟩,
+  ⟨"valid_sha1_merge", 40,
+    ["tree " ++ sha1Tree,
+     "parent " ++ sha1Par1,
+     "parent " ++ sha1Par2,
+     "author Alice <alice@example.org> 1795850000 +0000",
+     "committer Alice <alice@example.org> 1795850000 +0000"]⟩,
+  ⟨"valid_sha256_root", 64,
+    ["tree " ++ treeHex,
+     "author Alice <alice@example.org> 1795850000 +0000",
+     "committer Alice <alice@example.org> 1795850000 +0000"]⟩,
+  ⟨"leading_continuation_rejected", 40,
+    [" leading continuation",
+     "tree " ++ sha1Tree,
+     "author Alice <alice@example.org> 1795850000 +0000"]⟩,
+  ⟨"author_before_tree_rejected", 40,
+    ["author Alice <alice@example.org> 1795850000 +0000",
+     "tree " ++ sha1Tree]⟩,
+  ⟨"dup_tree_rejected", 40,
+    ["tree " ++ sha1Tree,
+     "tree " ++ sha1Par1,
+     "author Alice <alice@example.org> 1795850000 +0000"]⟩,
+  ⟨"non_contiguous_parent_rejected", 40,
+    ["tree " ++ sha1Tree,
+     "author Alice <alice@example.org> 1795850000 +0000",
+     "parent " ++ sha1Par1]⟩,
+  ⟨"empty_header_rejected", 40, []⟩
+]
+
+def emitCommitHdr (c : CommitHdrCase) : String :=
+  let raw := if c.headers.isEmpty then "" else String.intercalate "\n" c.headers ++ "\n\nmsg\n"
+  let verdict :=
+    match GitBolt.CommitHeader.validateCommitHeaders c.oidLen c.headers with
+    | .error _ => "ERR"
+    | .ok (t, ps) =>
+      let pstr := if ps.isEmpty then "-" else String.intercalate "," ps
+      "OK " ++ t ++ " " ++ pstr
+  "COMMIT_HDR_CASE " ++ c.id ++ "\n"
+    ++ "OID_LEN " ++ toString c.oidLen ++ "\n"
+    ++ "RAW " ++ esc raw ++ "\n"
+    ++ "COMMIT_HDR_EXPECTED " ++ verdict ++ "\n"
+
 def main : IO Unit := do
   IO.print (String.join (cases.map emit))
+  IO.print (String.join (anchorCases.map emitAnchor))
+  IO.print (String.join (commitHdrCases.map emitCommitHdr))
 
 end GitBolt.L3
 
